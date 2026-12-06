@@ -16,7 +16,8 @@ import { TGALoader } from 'three/addons/loaders/TGALoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { unzipSync } from 'three/addons/libs/fflate.module.js';
 import { extOf, baseName, stripExt, yieldUI } from '../core/util.js';
-import { initSplat } from '../points/splat-tools.js';
+import { parseSplatPLY, parseCompressedPLY, parseSplatFile } from './splat-formats.js';
+import { translateSplat } from '../points/splat-tools.js';
 import { weldExact } from '../core/geom.js';
 import { toStandard, finalizeMaterial, fillTextureFromFile, loadTextureFile, detectSlot, assignTexture, slotByKey, SLOTS } from '../scene/materials.js';
 export const MODEL_FORMATS = {
@@ -27,6 +28,7 @@ fbx: 'Autodesk FBX',
 dae: 'Collada',
 stl: 'STL',
 ply: 'PLY',
+splat: 'Гауссовы сплаты',
 '3ds': '3D Studio',
 '3mf': '3MF',
 pcd: 'PCD (облако точек)',
@@ -222,62 +224,15 @@ const hasColor = !!g.attributes.color;
 const mat = new THREE.MeshStandardMaterial({ name: 'STL', color: hasColor ? 0xffffff : 0xb9bec7, roughness: 0.6, metalness: 0.1, vertexColors: hasColor });
 return new THREE.Mesh(g, mat);
 }
-function parseSplatPLY(buf, name, isOwn) {
-const bytes = new Uint8Array(buf);
-const text = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 8192)));
-const endIdx = text.indexOf('end_header');
-if (endIdx < 0) return null;
-const header = text.slice(0, endIdx);
-if (!/format\s+binary_little_endian/.test(header)) return null;
-const nl = text.indexOf('\n', endIdx) + 1;
-const count = parseInt((header.match(/element vertex (\d+)/) || [])[1], 10);
-if (!count) return null;
-const SIZE = { float: 4, float32: 4, double: 8, float64: 8, uchar: 1, uint8: 1, char: 1, int8: 1, ushort: 2, uint16: 2, short: 2, int16: 2, uint: 4, uint32: 4, int: 4, int32: 4 };
-const vertexPart = header.split(/element /).find((b) => b.startsWith('vertex')) || '';
-const props = [];
-let off = 0;
-for (const m of vertexPart.matchAll(/property\s+(\w+)\s+(\w+)/g)) {
-props.push({ type: m[1], name: m[2], off });
-off += SIZE[m[1]] || 4;
-}
-const stride = off;
-const P = Object.fromEntries(props.map((q) => [q.name, q]));
-if (!P.f_dc_0 || !P.x) return null;
-const dv = new DataView(buf, nl);
-const rd = (q, i) => (q.type === 'double' || q.type === 'float64' ? dv.getFloat64(i * stride + q.off, true) : dv.getFloat32(i * stride + q.off, true));
-const SH0 = 0.28209479177387814;
-const lin = (c) => Math.pow(Math.max(0, Math.min(1, c)), 2.2);
-const cap = 1500000;
-const step = Math.max(1, count / cap);
-const pos = new Float32Array(Math.min(count, cap + 1) * 3);
-const col = new Float32Array(pos.length);
-const opa = new Float32Array(pos.length / 3);
-const flip = isOwn ? 1 : -1;
-let k = 0;
-for (let f = 0; f < count && k * 3 < pos.length; f += step) {
-const i = Math.floor(f);
-opa[k] = P.opacity ? 1 / (1 + Math.exp(-rd(P.opacity, i))) : 1;
-pos[k * 3] = rd(P.x, i);
-pos[k * 3 + 1] = rd(P.y, i) * flip;
-pos[k * 3 + 2] = rd(P.z, i) * flip;
-col[k * 3] = lin(0.5 + SH0 * rd(P.f_dc_0, i));
-col[k * 3 + 1] = lin(0.5 + SH0 * rd(P.f_dc_1, i));
-col[k * 3 + 2] = lin(0.5 + SH0 * rd(P.f_dc_2, i));
-k++;
-}
-if (!k) return null;
-const g = new THREE.BufferGeometry();
-g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
-const pts = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.01, vertexColors: true, sizeAttenuation: true }));
-pts.name = 'Сплаты ' + name;
-initSplat(pts, { total: count, pos: pos.slice(0, k * 3), col: col.slice(0, k * 3), op: opa.slice(0, k) });
-return pts;
-}
 async function loadPLY(file) {
 const buf = await file.arrayBuffer();
 const head = new TextDecoder('latin1').decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 4096)));
 if (head.includes('f_dc_0')) {
 const pts = parseSplatPLY(buf, stripExt(file.name), head.includes('Point Bloom'));
+if (pts) return pts;
+}
+if (head.includes('packed_position') && head.includes('element chunk')) {
+const pts = parseCompressedPLY(buf, stripExt(file.name).replace(/\.compressed$/, ''));
 if (pts) return pts;
 }
 const g = new PLYLoader().parse(buf);
@@ -289,6 +244,11 @@ return new THREE.Mesh(g, new THREE.MeshStandardMaterial({ name: 'PLY', color: ha
 }
 void hasFaces;
 return new THREE.Points(g, new THREE.PointsMaterial({ size: 0.01, vertexColors: hasColor, color: hasColor ? 0xffffff : 0xdddddd }));
+}
+async function loadSplat(file) {
+const pts = parseSplatFile(await file.arrayBuffer(), stripExt(file.name));
+if (!pts) throw new Error('Файл сплатов пустой или повреждён');
+return pts;
 }
 async function loadPCD(file) {
 return new PCDLoader().parse(await file.arrayBuffer());
@@ -342,6 +302,7 @@ amf: loadAMF,
 usdz: loadUSDZ,
 stl: loadSTL,
 ply: loadPLY,
+splat: loadSplat,
 pcd: loadPCD,
 xyz: loadXYZ,
 off: loadOFF,
@@ -353,6 +314,7 @@ const c = box.getCenter(new THREE.Vector3());
 if (c.lengthSq() < 1e-18) return;
 if (obj.isMesh || obj.isPoints) {
 obj.geometry.translate(-c.x, -c.y, -c.z);
+if (obj.userData.splat) translateSplat(obj, -c.x, -c.y, -c.z);
 obj.position.add(c);
 } else {
 for (const k of obj.children) k.position.sub(c);

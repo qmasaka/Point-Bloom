@@ -14,6 +14,24 @@ import { FX_GROUP_NAMES, FX_ACTIONS, FX_LAYERS } from '../state/layers.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
 import { FX_PALETTES, BANDS, COLOR_BY_UI, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
+function worldCov(e, sp, i, out, o, fill) {
+const si = sp.idx[i];
+const c = sp.cov;
+const v = si * 6;
+const S = [c[v], c[v + 1], c[v + 2], c[v + 1], c[v + 3], c[v + 4], c[v + 2], c[v + 4], c[v + 5]];
+const M = [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
+const T = new Array(9);
+for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) T[r * 3 + q] = M[r * 3] * S[q] + M[r * 3 + 1] * S[3 + q] + M[r * 3 + 2] * S[6 + q];
+const W = (r, q) => (T[r * 3] * M[q * 3] + T[r * 3 + 1] * M[q * 3 + 1] + T[r * 3 + 2] * M[q * 3 + 2]) * fill;
+out[o] = W(0, 0);
+out[o + 1] = W(0, 1);
+out[o + 2] = W(0, 2);
+out[o + 3] = W(1, 1);
+out[o + 4] = W(1, 2);
+out[o + 5] = W(2, 2);
+out[o + 6] = sp.op[si] ?? 1;
+out[o + 7] = 1;
+}
 export function makeModelProvider(app) {
 const root = app.viewport.root;
 const shown = (o) => {
@@ -40,6 +58,13 @@ let k = 0;
 let seen = 0;
 let next = 0;
 const animated = list.some((o) => o.userData.animPts);
+const splatOf = (o) => {
+const S = o.userData.splat;
+const idx = o.geometry.attributes.aSplat;
+return S && S.src.cov && idx && S.cfg.view !== 'points' ? { cov: S.src.cov, op: S.src.op, idx: idx.array } : null;
+};
+const splat = list.some(splatOf) ? new Float32Array(n * 8) : null;
+const fill = Math.min(2, Math.sqrt(Math.max(1, total / n)));
 const A = animated ? { parts: [], part: new Uint8Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: new Float32Array(n * 3) } : null;
 for (const o of list) {
 o.updateWorldMatrix(true, false);
@@ -53,6 +78,8 @@ else A.parts.push({ mesh: o, skinned: false });
 }
 const cnt = g.position.count;
 const nm = new THREE.Matrix3().getNormalMatrix(o.matrixWorld);
+const sp = splat && splatOf(o);
+const wm = sp ? o.matrixWorld.elements : null;
 for (let i = 0; i < cnt && k < n; i++, seen++) {
 if (seen < Math.floor(next)) continue;
 next += step;
@@ -78,10 +105,12 @@ v.fromBufferAttribute(g.normal, i).applyMatrix3(nm).normalize();
 normals.set([v.x, v.y, v.z], k * 3);
 } else normals[k * 3 + 1] = 1;
 if (g.color) colors.set([g.color.getX(i), g.color.getY(i), g.color.getZ(i)], k * 3);
+if (sp) worldCov(wm, sp, i, splat, k * 8, fill);
 k++;
 }
 }
 const out = { positions: positions.slice(0, k * 3), normals: normals.slice(0, k * 3), colors: colors.slice(0, k * 3), count: k };
+if (splat) out.splat = splat.slice(0, k * 8);
 if (A && A.parts.some((q) => q.skinned) && app.anim.has) out.animBox = app.anim.animatedBounds();
 if (A && A.parts.some((q) => q.skinned)) out.anim = { parts: A.parts, part: A.part.slice(0, k), bp: A.bp.slice(0, k * 3), bi: A.bi.slice(0, k * 4), bw: A.bw.slice(0, k * 4), bn: A.bn.slice(0, k * 3) };
 return out;

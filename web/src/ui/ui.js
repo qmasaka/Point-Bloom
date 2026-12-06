@@ -1128,7 +1128,7 @@ const ab = app.anim.animatedBounds();
 if (!ab.isEmpty()) app.nav.frameBox(ab, true, true);
 }
 const st = app.model.stats();
-this.toast(`Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris || st.points)}`, 'ok');
+this.toast(st.tris ? `Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris)}` : `Загружено: ${r.models.join(', ')}. Точек: ${formatInt(st.points || 0)}`, 'ok');
 const hasTex = app.model.materials().some((m) => m.map);
 if (!hasTex && st.tris) {
 setTimeout(() => this.toast('Текстур нет. Перетащите картинку на модель или нажмите «Текстура» вверху', 'info', 6500), 1200);

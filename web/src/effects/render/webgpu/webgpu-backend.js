@@ -133,8 +133,11 @@ this.pts.setCloud(attrs, g.attributes.aOrigin.count, layer);
 S.geo = g;
 S.versions = {};
 for (const k of ATTRS) S.versions[k] = g.attributes[k].version;
+S.order = null;
+this._syncOrder(g, S, layer);
 return true;
 }
+this._syncOrder(g, S, layer);
 const changed = [];
 for (const k of ATTRS) {
 const v = g.attributes[k].version;
@@ -145,6 +148,14 @@ changed.push(k);
 }
 if (changed.length) this.pts.updateAttributes(changed, layer);
 return true;
+}
+_syncOrder(g, S, layer) {
+const ix = layer === 'main' ? g.index : null;
+const key = ix ? ix.array : null;
+if (S.order === key && (!ix || S.orderVer === ix.version)) return;
+S.order = key;
+S.orderVer = ix ? ix.version : -1;
+this.pts.setOrder(key, layer);
 }
 _syncTextures() {
 const e = this.engine;
@@ -161,6 +172,12 @@ const spec = e.specTex;
 if (spec && S.spec !== spec.version) {
 S.spec = spec.version;
 pts.setSpectrum(spec.image.data);
+}
+const sp = sh.uSplatTex?.value;
+if (sh.uSplat?.value.x > 0.5 && sp?.image?.data instanceof Float32Array && (S.splat !== sp || S.splatVer !== sp.version)) {
+S.splat = sp;
+S.splatVer = sp.version;
+pts.setSplatTex(sp.image.data, sp.image.width, sp.image.height);
 }
 const piece = e.pieceTex;
 if (piece && S.piece !== piece.version) {

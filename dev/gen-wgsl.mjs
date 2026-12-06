@@ -39,6 +39,7 @@ const TEXTURES_VERT = {
 	uSortTex: { name: 'sortTex', mode: 'load' },
 	uExperimentField: { name: 'experimentField', mode: 'load' },
 	uExperimentShapes: { name: 'experimentShapes', mode: 'load' },
+	uSplatTex: { name: 'splatTex', mode: 'load' },
 };
 const TEXTURES_FRAG = { uAtlas: { name: 'atlasTex', mode: 'sample', sampler: 'linSamp' } };
 
@@ -172,7 +173,8 @@ const TEX_DECL = `@group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(20) var slitTex: texture_2d_array<f32>;
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
-@group(0) @binding(23) var experimentShapes: texture_2d<f32>;`;
+@group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;`;
 const makeCompute = (progV, resV) => `${frameStruct}
 @group(0) @binding(0) var<uniform> fr: Frame;
 
@@ -183,6 +185,7 @@ const makeCompute = (progV, resV) => `${frameStruct}
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 ${TEX_DECL}
 
 ${privDecl(progV.attributes)}
@@ -221,6 +224,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;
 const computeWGSL = makeCompute(progV, resV);
@@ -240,6 +244,8 @@ const makeRender = (progF, resF) => `${frameStruct}
 @group(0) @binding(3) var<storage, read> outC: array<vec4f>;
 @group(0) @binding(4) var atlasTex: texture_2d<f32>;
 @group(0) @binding(5) var linSamp: sampler;
+@group(0) @binding(6) var<storage, read> outD: array<vec4f>;
+@group(0) @binding(7) var<storage, read> order: array<u32>;
 
 ${progF.attributes.concat(progV.varyings).map((a) => `var<private> ${a.name}: ${TYPE_WGSL[a.type]};`).join('\n')}
 var<private> gl_FragColor: vec4f;
@@ -254,15 +260,17 @@ struct VOut {
 	@location(1) misc: vec3f,
 	@location(2) gl: f32,
 	@location(3) pc: vec2f,
+	@location(4) sp: vec4f,
 }
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
 	var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
 	let corner = corners[vi];
-	let a = outA[ii];
-	let b = outB[ii];
-	let c = outC[ii];
+	let id = order[ii];
+	let a = outA[id];
+	let b = outB[id];
+	let c = outC[id];
 	var clip = a;
 
 	clip.z = (clip.z + clip.w) * 0.5;
@@ -274,6 +282,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 	o.misc = vec3f(c.x, c.y, c.z);
 	o.gl = c.w;
 	o.pc = vec2f(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+	o.sp = outD[id];
 	return o;
 }
 
@@ -284,6 +293,7 @@ fn setup_in(in: VOut) {
 	vCoc = in.misc.z;
 	vGl = in.gl;
 	gl_PointCoord = in.pc;
+	vSp = in.sp;
 }
 
 @fragment

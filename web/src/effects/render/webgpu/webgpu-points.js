@@ -101,6 +101,7 @@ this.slitTex = D.createTexture({ size: [1, 1, 1], format: 'rgba8unorm-srgb', usa
 this.sortTex = this._tex2d(1, 1, 'rg32float');
 this.experimentField = this._tex2d(1, 1, 'rgba32float');
 this.experimentShapes = this._tex2d(1, 1, 'rgba32float');
+this.splatTex = this._tex2d(1, 1, 'rgba32float');
 D.queue.writeTexture({ texture: this.scrTex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
 const C = GPUShaderStage.COMPUTE;
 const V = GPUShaderStage.VERTEX;
@@ -110,7 +111,7 @@ this.computeBGL = D.createBindGroupLayout({
 entries: [
 { binding: 0, visibility: C, buffer: { type: 'uniform' } },
 ...[1, 2, 3, 4].map((binding) => ({ binding, visibility: C, buffer: ro })),
-...[9, 10, 11].map((binding) => ({ binding, visibility: C, buffer: { type: 'storage' } })),
+...[8, 9, 10, 11].map((binding) => ({ binding, visibility: C, buffer: { type: 'storage' } })),
 ...this.texLayout(),
 ],
 });
@@ -122,6 +123,8 @@ entries: [
 { binding: 3, visibility: V, buffer: ro },
 { binding: 4, visibility: F, texture: { sampleType: 'float' } },
 { binding: 5, visibility: F, sampler: { type: 'filtering' } },
+{ binding: 6, visibility: V, buffer: ro },
+{ binding: 7, visibility: V, buffer: ro },
 ],
 });
 this.dummyBuf = D.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
@@ -148,6 +151,7 @@ t(20, 'unfilterable-float', '2d-array'),
 t(21, 'unfilterable-float'),
 t(22, 'unfilterable-float'),
 t(23, 'unfilterable-float'),
+t(24, 'unfilterable-float'),
 ];
 }
 texEntries() {
@@ -164,6 +168,7 @@ return [
 { binding: 21, resource: this.sortTex.createView() },
 { binding: 22, resource: this.experimentField.createView() },
 { binding: 23, resource: this.experimentShapes.createView() },
+{ binding: 24, resource: this.splatTex.createView() },
 ];
 }
 _resize(key, w, h, format, external) {
@@ -193,10 +198,27 @@ L.bufs[k]?.destroy();
 L.bufs[k] = D.createBuffer({ size: n * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 }
 for (const g of GROUPS) this._writeGroup(L, g);
-for (const k of ['outA', 'outB', 'outC']) {
+for (const k of ['outA', 'outB', 'outC', 'outD']) {
 L.bufs[k]?.destroy();
 L.bufs[k] = D.createBuffer({ size: n * 16, usage: GPUBufferUsage.STORAGE | (k === 'outA' ? GPUBufferUsage.COPY_SRC : 0) });
 }
+L.bufs.order?.destroy();
+L.bufs.order = D.createBuffer({ size: Math.max(16, n * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+this.setOrder(null, layer);
+}
+setOrder(order, layer = 'main') {
+const L = this.layers[layer];
+if (!L) return;
+let o = order && order.length === L.count ? order : null;
+if (!o) {
+o = new Uint32Array(L.count);
+for (let i = 0; i < L.count; i++) o[i] = i;
+}
+this.device.queue.writeBuffer(L.bufs.order, 0, o.buffer, o.byteOffset, L.count * 4);
+}
+setSplatTex(data, w, h) {
+const tex = this._resize('splatTex', w, h, 'rgba32float');
+this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 16 }, [w, h]);
 }
 _writeGroup(L, g) {
 const [b, half] = PAIR[g];
@@ -233,12 +255,13 @@ e(4, b.in3),
 e(9, b.outA),
 e(10, b.outB),
 e(11, b.outC),
+e(8, b.outD),
 ...this.texEntries(),
 ],
 });
 const renderGroup = D.createBindGroup({
 layout: this.renderBGL,
-entries: [e(0, it.buf), e(1, b.outA), e(2, b.outB), e(3, b.outC), { binding: 4, resource: this.atlasTex.createView() }, { binding: 5, resource: this.sampler }],
+entries: [e(0, it.buf), e(1, b.outA), e(2, b.outB), e(3, b.outC), { binding: 4, resource: this.atlasTex.createView() }, { binding: 5, resource: this.sampler }, e(6, b.outD), e(7, b.order)],
 });
 return (it.groups[layer] = { computeGroup, renderGroup, ver: L.ver, tex: this.texVersion });
 }
@@ -374,11 +397,12 @@ this.pipelines.compute = p;
 }
 const renderLayout = D.createPipelineLayout({ bindGroupLayouts: [this.renderBGL] });
 const renderModule = D.createShaderModule({ code: pointsRenderWGSL });
-for (const key of ['add', 'normal', 'add-rt', 'normal-rt']) {
+for (const key of ['add', 'normal', 'splat', 'add-rt', 'normal-rt', 'splat-rt']) {
 const mode = key;
 if (this.pipelines['points-' + mode]) continue;
 const module = renderModule;
 const add = key.startsWith('add');
+const soft = key.startsWith('splat');
 const rt = key.endsWith('-rt');
 jobs.push(
 D.createRenderPipelineAsync({
@@ -390,12 +414,12 @@ entryPoint: rt ? 'fs_raw' : 'fs',
 targets: [
 {
 format: rt ? RT_FORMAT : this.format,
-blend: add ? BLEND_ADD : undefined,
+blend: add ? BLEND_ADD : soft ? BLEND_NORMAL : undefined,
 },
 ],
 },
 primitive: { topology: 'triangle-strip' },
-depthStencil: { format: 'depth24plus', depthWriteEnabled: !add, depthCompare: 'less-equal' },
+depthStencil: { format: 'depth24plus', depthWriteEnabled: !add && !soft, depthCompare: 'less-equal' },
 }).then((p) => {
 this.pipelines['points-' + mode] = p;
 })
@@ -483,7 +507,8 @@ const depth = this._depthFor(w, h);
 const add = shared.uAdd.value > 0.5;
 const enc = opts.encoder || D.createCommandEncoder();
 const view = opts.view || this.ctx.getCurrentTexture().createView();
-const pipeMain = this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
+const soft = !add && shared.uSplat?.value.x > 0.5;
+const pipeMain = (soft && this.pipelines['points-splat' + (rt ? '-rt' : '')]) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
 let first = !opts.noClear;
 let slot = 1;
 list.forEach((own, i) => {
@@ -566,7 +591,7 @@ dispose() {
 for (const L of Object.values(this.layers)) for (const b of Object.values(L.bufs)) b.destroy();
 this.layers = {};
 for (const it of this.insts) it.buf.destroy();
-for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes]) t.destroy();
+for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex]) t.destroy();
 this.dummyBuf.destroy();
 this.pick?.buf?.destroy();
 this.depth?.destroy();

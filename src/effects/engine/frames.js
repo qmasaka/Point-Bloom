@@ -654,7 +654,7 @@ export class FramesPart {
 		u.uHeroTex.value = this._heroTex;
 		u.uHero.value.set(cols, rows, count, 1);
 		this.hero.visible = true;
-		this.hero.material.blending = this.material.blending;
+		this.hero.material.blending = this.material.blending === THREE.CustomBlending ? THREE.NormalBlending : this.material.blending;
 	}
 
 	_framesFollow(F, fr) {

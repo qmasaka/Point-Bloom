@@ -3,6 +3,7 @@ import * as G from '../core/geom.js';
 import { triangleCount } from '../core/geom.js';
 import { Display } from './display.js';
 import { SimplifyModifier } from 'three/addons/modifiers/SimplifyModifier.js';
+import { cloneSplatData } from '../points/splat-tools.js';
 const snapOf = (o) => ({ p: o.position.clone(), q: o.quaternion.clone(), s: o.scale.clone() });
 const restoreSnap = (o, s) => {
 o.position.copy(s.p);
@@ -318,8 +319,19 @@ const pair = (a, b) => {
 pairs.push([a, b]);
 for (let i = 0; i < a.children.length; i++) pair(a.children[i], b.children[i]);
 };
-const clone = src.clone(true);
+const splats = new Map();
+src.traverse((o) => {
+if (o.userData.splat) splats.set(o, o.userData.splat);
+});
+for (const o of splats.keys()) delete o.userData.splat;
+let clone;
+try {
+clone = src.clone(true);
+} finally {
+for (const [o, S] of splats) o.userData.splat = S;
+}
 pair(src, clone);
+for (const [a, b] of pairs) if (splats.has(a)) b.userData.splat = cloneSplatData(splats.get(a));
 for (const [a, b] of pairs) {
 if (a.isMesh || a.isPoints) {
 const orig = display.getOriginal(a);

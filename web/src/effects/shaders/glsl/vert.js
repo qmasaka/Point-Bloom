@@ -50,11 +50,15 @@ uniform vec3 uP1;
 uniform vec3 uP2;
 uniform vec3 uSliceC;
 uniform vec3 uMarkC;
+uniform vec4 uSplat;
+uniform highp sampler2D uSplatTex;
+uniform vec2 uPx;
 varying vec3 vColor;
 varying float vD;
 varying float vDk;
 varying float vCoc;
 varying float vGl;
+varying vec4 vSp;
 ` + common + `
 #ifdef VSHOOT
 
@@ -1062,6 +1066,7 @@ void main() {
 	s *= 1.0 - 0.85 * gHypF;
 	s *= (1.0 + gScopeT * uScopeQ.y + gScopeG * uScopeQ.z * 2.5 + gDepthG * 0.8) * (1.0 - gScopeD);
 
+	float sMod = s * experimentScale * (1.0 - 0.45 * gCrumbleFade) / max(uSize * uPR, 0.0001);
 	s *= uAtt > 0.001 ? 0.73 * uAtt / max(-mv.z, uAtt * 0.1) : 0.73;
 	s *= 1.0 + 0.5 * uLookP3.z;
 #ifndef SHADOW
@@ -1071,6 +1076,48 @@ void main() {
 	s *= mix(1.0, 2.8, uShd.y);
 #endif
 	gl_PointSize = clamp(s * experimentScale * (1.0 - 0.45 * gCrumbleFade), 1.0, 95.0);
+	vSp = vec4(0.0);
+#ifndef SHADOW
+#ifndef HERO
+	if (uSplat.x > 0.5) {
+		int si = int(aIdx * uSplat.w + 0.5) * 2;
+		ivec2 sst = ivec2(si % 2048, si / 2048);
+		vec4 sca = texelFetch(uSplatTex, sst, 0);
+		vec4 scb = texelFetch(uSplatTex, sst + ivec2(1, 0), 0);
+		if (scb.w > 0.5) {
+			float sk = sMod * uSplat.y;
+			vec3 sr0 = vec3(sca.x, sca.y, sca.z) * (sk * sk);
+			vec3 sr1 = vec3(sca.y, sca.w, scb.x) * (sk * sk);
+			vec3 sr2 = vec3(sca.z, scb.x, scb.y) * (sk * sk);
+			vec2 sfoc = vec2(projectionMatrix[0][0], projectionMatrix[1][1]) * 0.5 * uPx;
+			vec3 j0 = vec3(sfoc.x, 0.0, 0.0);
+			vec3 j1 = vec3(0.0, sfoc.y, 0.0);
+			if (projectionMatrix[3][3] < 0.5) {
+				float siz = 1.0 / mv.z;
+				j0 = vec3(sfoc.x * siz, 0.0, -sfoc.x * mv.x * siz * siz);
+				j1 = vec3(0.0, sfoc.y * siz, -sfoc.y * mv.y * siz * siz);
+			}
+			vec3 mc0 = modelViewMatrix[0].xyz;
+			vec3 mc1 = modelViewMatrix[1].xyz;
+			vec3 mc2 = modelViewMatrix[2].xyz;
+			vec3 t0 = vec3(dot(mc0, j0), dot(mc1, j0), dot(mc2, j0));
+			vec3 t1 = vec3(dot(mc0, j1), dot(mc1, j1), dot(mc2, j1));
+			vec3 v0 = vec3(dot(sr0, t0), dot(sr1, t0), dot(sr2, t0));
+			vec3 v1 = vec3(dot(sr0, t1), dot(sr1, t1), dot(sr2, t1));
+			float qa = dot(t0, v0) + 0.3;
+			float qd = dot(t1, v1) + 0.3;
+			float qb = dot(t0, v1);
+			float qdet = qa * qd - qb * qb;
+			float qmid = 0.5 * (qa + qd);
+			float qside = 2.0 * sqrt(8.0 * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
+			if (qdet > 0.0) {
+				gl_PointSize = clamp(qside, 1.0, uSplat.z);
+				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
+			}
+		}
+	}
+#endif
+#endif
 	if (gScopeD > 0.97 || dkv > 0.97 || gDrop > 0.5 || gGrow < 0.03 || gHypF > 0.97 || bite > 0.97) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;

@@ -16,6 +16,12 @@ out.bw[i * 4 + k] = a.bw[j * 4 + k];
 }
 return out;
 }
+export function reorderSplat(s, src) {
+if (!s) return undefined;
+const out = new Float32Array(src.length * 8);
+for (let i = 0; i < src.length; i++) out.set(s.subarray(src[i] * 8, src[i] * 8 + 8), i * 8);
+return out;
+}
 export function fitCount(c, n) {
 if (c.count === n) return c;
 const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Float32Array(n * 3);
@@ -29,7 +35,7 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, splat: reorderSplat(c.splat, src) };
 }
 export function normalizeCloud(c) {
 const p = c.positions;
@@ -51,7 +57,13 @@ out[i] = (p[i] - cx) * k;
 out[i + 1] = (p[i + 1] - cy) * k;
 out[i + 2] = (p[i + 2] - cz) * k;
 }
-return { positions: out, normals: c.normals, colors: c.colors, count: c.count, anim: c.anim, norm: { cx, cy, cz, k, floorY: (miny - cy) * k } };
+let splat;
+if (c.splat) {
+splat = new Float32Array(c.splat);
+const k2 = k * k;
+for (let i = 0; i < splat.length; i += 8) for (let j = 0; j < 6; j++) splat[i + j] *= k2;
+}
+return { positions: out, normals: c.normals, colors: c.colors, count: c.count, anim: c.anim, norm: { cx, cy, cz, k, floorY: (miny - cy) * k }, splat };
 }
 export function shuffleCloud(c) {
 const n = c.count;
@@ -79,7 +91,7 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, animBox: c.animBox };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, animBox: c.animBox, splat: reorderSplat(c.splat, src) };
 }
 export function mortonSort(c) {
 const n = c.count;
@@ -118,5 +130,5 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, splat: reorderSplat(c.splat, src) };
 }

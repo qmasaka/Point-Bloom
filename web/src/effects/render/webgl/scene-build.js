@@ -112,12 +112,14 @@ this._materialNorm = c.norm;
 this.morph = 1;
 this.morphing = false;
 this.app.viewport.scene.add(pts);
+this._applySplat(c);
 this._computeLinks();
 }
 _disposePoints() {
 if (!this.points) return;
 this._disposeExperiments();
 this._disposeMaterialGeometry();
+this._disposeSplat();
 this.app.viewport.scene.remove(this.points);
 this.points.traverse((o) => {
 if (o.geometry && o !== this.points) o.geometry.dispose();

@@ -4,6 +4,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Grid } from './grid.js';
 import { perf } from '../core/perf.js';
 import { screenRect } from '../core/util.js';
+import { SplatView } from '../points/splat-view.js';
 export const LAYER = { MESH: 1, POINTS: 2, WIRE: 3, FACES: 4 };
 export const BACKGROUNDS = {
 dark: { label: 'Тёмный градиент', css: 'radial-gradient(ellipse at 50% 25%, #3d4149 0%, #24272d 62%, #1b1d22 100%)', solid: '#2a2d33', light: false, paint: { type: 'radial', at: [0.5, 0.25], stops: [[0, '#3d4149'], [0.62, '#24272d'], [1, '#1b1d22']] } },
@@ -113,6 +114,7 @@ this.scene.add(this.perspCam, this.orthoCam);
 this.root = new THREE.Group();
 this.root.name = 'Model';
 this.scene.add(this.root);
+this.splatView = new SplatView(this);
 this.grid = new Grid();
 this.scene.add(this.grid);
 const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -259,6 +261,7 @@ this.headlight.position.copy(nav.target).add(off);
 this.headlight.target.position.copy(nav.target);
 this.headlight.target.updateMatrixWorld();
 }
+this.splatView.update(this.camera);
 if (this.renderHook) this.renderHook(this.renderer, this.scene, this.camera);
 else this.renderer.render(this.scene, this.camera);
 const now = performance.now();

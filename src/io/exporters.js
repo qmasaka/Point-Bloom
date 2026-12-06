@@ -667,7 +667,7 @@ function estimateSpacing(pos, count) {
 	return d[Math.floor(d.length / 2)];
 }
 
-function splatPLY(pos, rgb, count, radius, flat = false) {
+function splatPLY(pos, rgb, count, radius, flat = false, nrm = null) {
 	const header =
 		'ply\nformat binary_little_endian 1.0\ncomment Point Bloom splats\n' +
 		`element vertex ${count}\n` +
@@ -684,9 +684,9 @@ function splatPLY(pos, rgb, count, radius, flat = false) {
 		dv.setFloat32(o, pos[i * 3], true);
 		dv.setFloat32(o + 4, pos[i * 3 + 1], true);
 		dv.setFloat32(o + 8, pos[i * 3 + 2], true);
-		dv.setFloat32(o + 12, 0, true);
-		dv.setFloat32(o + 16, 0, true);
-		dv.setFloat32(o + 20, 0, true);
+		dv.setFloat32(o + 12, nrm ? nrm[i * 3] : 0, true);
+		dv.setFloat32(o + 16, nrm ? nrm[i * 3 + 1] : 0, true);
+		dv.setFloat32(o + 20, nrm ? nrm[i * 3 + 2] : 0, true);
 		dv.setFloat32(o + 24, (rgb[i * 3] - 0.5) / SH0, true);
 		dv.setFloat32(o + 28, (rgb[i * 3 + 1] - 0.5) / SH0, true);
 		dv.setFloat32(o + 32, (rgb[i * 3 + 2] - 0.5) / SH0, true);
@@ -707,16 +707,30 @@ function exportSplats(scene) {
 	scene.updateMatrixWorld(true);
 	const P = [];
 	const C = [];
+	const N = [];
 	let total = 0;
 	scene.traverse((n) => {
 		if (!n.isPoints) return;
 		const g = n.geometry;
 		const pos = g.attributes.position;
 		const col = g.attributes.color;
+		const nr = g.attributes.normal;
 		const e = n.matrixWorld.elements;
+		const nm = new THREE.Matrix3().getNormalMatrix(n.matrixWorld).elements;
 		const p = new Float32Array(pos.count * 3);
 		const c = new Float32Array(pos.count * 3);
+		const q = nr ? new Float32Array(pos.count * 3) : null;
 		for (let i = 0; i < pos.count; i++) {
+			if (q) {
+				const lx = nr.getX(i), ly = nr.getY(i), lz = nr.getZ(i);
+				const gx = nm[0] * lx + nm[3] * ly + nm[6] * lz;
+				const gy = nm[1] * lx + nm[4] * ly + nm[7] * lz;
+				const gz = nm[2] * lx + nm[5] * ly + nm[8] * lz;
+				const l = Math.hypot(gx, gy, gz) || 1;
+				q[i * 3] = gx / l;
+				q[i * 3 + 1] = gy / l;
+				q[i * 3 + 2] = gz / l;
+			}
 			const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
 			p[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
 			p[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
@@ -727,15 +741,18 @@ function exportSplats(scene) {
 		}
 		P.push(p);
 		C.push(c);
+		N.push(q);
 		total += pos.count;
 	});
 	if (!total) throw new Error('В сцене нет точек для сплатов');
 	const pos = new Float32Array(total * 3);
 	const rgb = new Float32Array(total * 3);
+	const nrm = N.some(Boolean) ? new Float32Array(total * 3) : null;
 	let o = 0;
 	for (let k = 0; k < P.length; k++) {
 		pos.set(P[k], o);
 		rgb.set(C[k], o);
+		if (nrm && N[k]) nrm.set(N[k], o);
 		o += P[k].length;
 	}
 	let ps = 0;
@@ -743,7 +760,7 @@ function exportSplats(scene) {
 		if (n.isPoints && n.userData.pointSize > ps) ps = n.userData.pointSize;
 	});
 	const radius = ps > 0 ? ps * 0.5 : estimateSpacing(pos, total) * 0.65;
-	return { blob: splatPLY(pos, rgb, total, radius), count: total };
+	return { blob: splatPLY(pos, rgb, total, radius, false, nrm), count: total };
 }
 
 export async function exportSplatSequence(app, o, progress) {

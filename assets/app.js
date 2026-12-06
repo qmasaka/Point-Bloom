@@ -35187,6 +35187,403 @@ maxFps: mobile || software ? 60 : 0,
 if (tier !== 'high') document.documentElement.classList.add('perf-lite');
 if (windows) document.documentElement.classList.add('os-win');
 };
+__defs['src/points/depth-sorter.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'DepthSorter', () => DepthSorter);
+function makeSorter() {
+let centers = null;
+let depth = null;
+let keys = null;
+const counts = new Uint32Array(65536);
+const starts = new Uint32Array(65536);
+return {
+load(c) {
+centers = c;
+const n = c.length / 3;
+depth = new Float32Array(n);
+keys = new Uint16Array(n);
+},
+sort(row, out) {
+const n = depth.length;
+const a = row[0];
+const b = row[1];
+const c = row[2];
+const w = row[3];
+let lo = Infinity;
+let hi = -Infinity;
+for (let i = 0; i < n; i++) {
+const z = a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2] + w;
+depth[i] = z;
+if (z < lo) lo = z;
+if (z > hi) hi = z;
+}
+const scale = 65535 / (hi - lo || 1);
+counts.fill(0);
+for (let i = 0; i < n; i++) {
+const k = ((depth[i] - lo) * scale) | 0;
+keys[i] = k;
+counts[k]++;
+}
+starts[0] = 0;
+for (let k = 1; k < 65536; k++) starts[k] = starts[k - 1] + counts[k - 1];
+for (let i = 0; i < n; i++) out[starts[keys[i]]++] = i;
+return out;
+},
+};
+}
+function startSortWorker() {
+if (typeof Worker === 'undefined') return null;
+const code = `const sorter = (${makeSorter.toString()})();
+self.onmessage = (e) => {
+	const d = e.data;
+	if (d.centers) {
+		sorter.load(d.centers);
+		return;
+	}
+	const out = d.out && d.out.length === d.n ? d.out : new self[d.type](d.n);
+	sorter.sort(d.row, out);
+	self.postMessage({ id: d.id, out }, [out.buffer]);
+};`;
+try {
+const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+const w = new Worker(url);
+URL.revokeObjectURL(url);
+return w;
+} catch (e) {
+return null;
+}
+}
+class DepthSorter {
+constructor(onSorted, Type = Float32Array) {
+this.onSorted = onSorted;
+this.Type = Type;
+this.worker = startSortWorker();
+this.local = this.worker ? null : makeSorter();
+if (this.worker) this.worker.onmessage = (e) => this._done(e.data);
+this.count = 0;
+this.id = 0;
+this.pending = false;
+this.wanted = null;
+this.lastRow = null;
+this.spare = null;
+}
+load(centers) {
+const copy = new Float32Array(centers);
+this.count = copy.length / 3;
+this.id++;
+this.pending = false;
+this.wanted = null;
+this.lastRow = null;
+this.spare = null;
+if (this.worker) this.worker.postMessage({ centers: copy }, [copy.buffer]);
+else this.local.load(copy);
+}
+want(row) {
+if (!this.count) return;
+const len = Math.hypot(row[0], row[1], row[2]) || 1;
+const unit = [row[0] / len, row[1] / len, row[2] / len, row[3] / len];
+const last = this.lastRow;
+if (last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
+this.wanted = { row, unit };
+this._send();
+}
+recycle(arr) {
+if (arr && arr.length === this.count && arr instanceof this.Type) this.spare = arr;
+}
+_send() {
+if (!this.wanted || this.pending) return;
+const { row, unit } = this.wanted;
+this.wanted = null;
+this.lastRow = unit;
+if (!this.worker) {
+const out = this.spare || new this.Type(this.count);
+this.spare = null;
+this.onSorted(this.local.sort(row, out));
+return;
+}
+this.pending = true;
+const out = this.spare;
+this.spare = null;
+this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name }, out ? [out.buffer] : []);
+}
+_done(d) {
+this.pending = false;
+if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out);
+this._send();
+}
+dispose() {
+if (this.worker) this.worker.terminate();
+this.worker = null;
+this.count = 0;
+}
+}
+};
+__defs['src/points/splat-view.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'SplatView', () => SplatView);
+const THREE = __req('vendor/three/build/three.module.js');
+const { DepthSorter } = __req('src/points/depth-sorter.js');
+const TEX_W = 2048;
+const splatVert = `
+precision highp float;
+precision highp int;
+uniform highp sampler2D uCenters;
+uniform highp sampler2D uCovA;
+uniform highp sampler2D uCovB;
+uniform vec2 uViewport;
+uniform float uOpacity;
+attribute float splatIndex;
+varying vec4 vColor;
+varying vec2 vPos;
+
+void hideSplat() {
+	gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+}
+
+void main() {
+	int i = int(splatIndex + 0.5);
+	ivec2 uv = ivec2(i % ${TEX_W}, i / ${TEX_W});
+	vec4 c = texelFetch(uCenters, uv, 0);
+	vec4 ca = texelFetch(uCovA, uv, 0);
+	vec4 cb = texelFetch(uCovB, uv, 0);
+	vec4 viewCenter = modelViewMatrix * vec4(c.xyz, 1.0);
+	vec4 clipCenter = projectionMatrix * viewCenter;
+	float lim = 1.2 * clipCenter.w;
+	if (clipCenter.w <= 0.0 || clipCenter.z < -clipCenter.w || abs(clipCenter.x) > lim || abs(clipCenter.y) > lim) {
+		hideSplat();
+		return;
+	}
+	bool ortho = projectionMatrix[3][3] > 0.5;
+	vec2 focal = vec2(projectionMatrix[0][0], projectionMatrix[1][1]) * 0.5 * uViewport;
+	mat3 J;
+	if (ortho) {
+		J = mat3(focal.x, 0.0, 0.0, 0.0, focal.y, 0.0, 0.0, 0.0, 0.0);
+	} else {
+		float s = 1.0 / (viewCenter.z * viewCenter.z);
+		J = mat3(focal.x / viewCenter.z, 0.0, -(focal.x * viewCenter.x) * s, 0.0, focal.y / viewCenter.z, -(focal.y * viewCenter.y) * s, 0.0, 0.0, 0.0);
+	}
+	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y);
+	mat3 W = transpose(mat3(modelViewMatrix));
+	mat3 T = W * J;
+	mat3 cov2 = transpose(T) * Vrk * T;
+	float a = cov2[0][0] + 0.3;
+	float d = cov2[1][1] + 0.3;
+	float b = cov2[0][1];
+	float det = a * d - b * b;
+	float half_ = 0.5 * (a + d);
+	float term = sqrt(max(0.0, half_ * half_ - det));
+	float l1 = half_ + term;
+	float l2 = half_ - term;
+	if (l2 <= 0.0) {
+		hideSplat();
+		return;
+	}
+	vec2 dir = vec2(b, l1 - a);
+	vec2 e1 = dot(dir, dir) > 1e-12 ? normalize(dir) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+	vec2 e2 = vec2(e1.y, -e1.x);
+	const float sqrt8 = 2.8284271;
+	vec2 v1 = e1 * min(sqrt8 * sqrt(l1), 1024.0);
+	vec2 v2 = e2 * min(sqrt8 * sqrt(l2), 1024.0);
+	vec3 ndc = clipCenter.xyz / clipCenter.w;
+	vec2 off = (position.x * v1 + position.y * v2) / uViewport * 2.0;
+	gl_Position = vec4(ndc.xy + off, ndc.z, 1.0);
+	float p = cb.z;
+	float r = floor(p / 65536.0);
+	float g = floor((p - r * 65536.0) / 256.0);
+	float bl = p - r * 65536.0 - g * 256.0;
+	vColor = vec4(vec3(r, g, bl) / 255.0, c.w * uOpacity);
+	vPos = position.xy * sqrt8;
+}
+`;
+const splatFrag = `
+precision highp float;
+varying vec4 vColor;
+varying vec2 vPos;
+
+void main() {
+	float A = dot(vPos, vPos);
+	if (A > 8.0) discard;
+	float alpha = exp(-0.5 * A) * vColor.a;
+	if (alpha < 1.0 / 255.0) discard;
+	gl_FragColor = vec4(vColor.rgb, alpha);
+}
+`;
+function floatTexture(data, rows) {
+const t = new THREE.DataTexture(data, TEX_W, rows, THREE.RGBAFormat, THREE.FloatType);
+t.minFilter = THREE.NearestFilter;
+t.magFilter = THREE.NearestFilter;
+t.generateMipmaps = false;
+t.needsUpdate = true;
+return t;
+}
+const toSrgb = (c) => Math.round(Math.pow(Math.max(0, Math.min(1, c)), 1 / 2.2) * 255);
+class SplatMesh {
+constructor(owner, pts) {
+this.owner = owner;
+this.pts = pts;
+this.sig = '';
+this.mesh = null;
+this.sorter = new DepthSorter((out) => this._onSorted(out));
+}
+signature() {
+const g = this.pts.geometry;
+const a = g.attributes;
+return g.uuid + ':' + a.position.version + ':' + (a.color ? a.color.version : 0) + ':' + a.position.count;
+}
+rebuild() {
+const g = this.pts.geometry.attributes;
+const S = this.pts.userData.splat;
+const src = S.src;
+const n = g.position.count;
+const rows = Math.max(1, Math.ceil(n / TEX_W));
+const size = TEX_W * rows * 4;
+const centers = new Float32Array(size);
+const covA = new Float32Array(size);
+const covB = new Float32Array(size);
+const centers3 = new Float32Array(n * 3);
+const idx = g.aSplat ? g.aSplat.array : null;
+const P = g.position.array;
+const C = g.color ? g.color.array : null;
+for (let k = 0; k < n; k++) {
+const si = idx ? idx[k] : k;
+const o = k * 4;
+centers[o] = centers3[k * 3] = P[k * 3];
+centers[o + 1] = centers3[k * 3 + 1] = P[k * 3 + 1];
+centers[o + 2] = centers3[k * 3 + 2] = P[k * 3 + 2];
+centers[o + 3] = src.op[si] ?? 1;
+const v = si * 6;
+covA[o] = src.cov[v];
+covA[o + 1] = src.cov[v + 1];
+covA[o + 2] = src.cov[v + 2];
+covA[o + 3] = src.cov[v + 3];
+covB[o] = src.cov[v + 4];
+covB[o + 1] = src.cov[v + 5];
+covB[o + 2] = C ? toSrgb(C[k * 3]) * 65536 + toSrgb(C[k * 3 + 1]) * 256 + toSrgb(C[k * 3 + 2]) : 0xffffff;
+}
+this.disposeMesh();
+const geo = new THREE.InstancedBufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
+geo.setIndex([0, 1, 2, 0, 2, 3]);
+const order = new Float32Array(n);
+for (let i = 0; i < n; i++) order[i] = i;
+const attr = new THREE.InstancedBufferAttribute(order, 1);
+attr.setUsage(THREE.DynamicDrawUsage);
+geo.setAttribute('splatIndex', attr);
+geo.instanceCount = n;
+const mat = new THREE.ShaderMaterial({
+vertexShader: splatVert,
+fragmentShader: splatFrag,
+uniforms: {
+uCenters: { value: floatTexture(centers, rows) },
+uCovA: { value: floatTexture(covA, rows) },
+uCovB: { value: floatTexture(covB, rows) },
+uViewport: { value: new THREE.Vector2(1, 1) },
+uOpacity: { value: 1 },
+},
+transparent: true,
+depthWrite: false,
+depthTest: true,
+blending: THREE.NormalBlending,
+side: THREE.DoubleSide,
+toneMapped: false,
+});
+mat.name = '__splats';
+this.mesh = new THREE.Mesh(geo, mat);
+this.mesh.name = '__splats';
+this.mesh.frustumCulled = false;
+this.mesh.matrixAutoUpdate = false;
+this.mesh.userData.helper = true;
+this.owner.group.add(this.mesh);
+this.count = n;
+this.sorter.load(centers3);
+this.sig = this.signature();
+}
+update(camera, viewport, show) {
+if (show && this.signature() !== this.sig) this.rebuild();
+if (!this.mesh) return;
+this.mesh.visible = show;
+if (!show) return;
+this.mesh.matrix.copy(this.pts.matrixWorld);
+this.mesh.matrixWorld.copy(this.pts.matrixWorld);
+this.mesh.material.uniforms.uViewport.value.copy(viewport);
+const mv = new THREE.Matrix4().multiplyMatrices(camera.matrixWorldInverse, this.pts.matrixWorld).elements;
+this.sorter.want([mv[2], mv[6], mv[10], mv[14]]);
+}
+_onSorted(out) {
+const attr = this.mesh?.geometry.attributes.splatIndex;
+if (!attr || out.length !== attr.array.length) return;
+this.sorter.recycle(attr.array);
+attr.array = out;
+attr.needsUpdate = true;
+this.owner.viewport.invalidate();
+}
+disposeMesh() {
+if (!this.mesh) return;
+this.mesh.removeFromParent();
+this.mesh.geometry.dispose();
+const u = this.mesh.material.uniforms;
+u.uCenters.value.dispose();
+u.uCovA.value.dispose();
+u.uCovB.value.dispose();
+this.mesh.material.dispose();
+this.mesh = null;
+}
+dispose() {
+this.disposeMesh();
+this.sorter.dispose();
+}
+}
+class SplatView {
+constructor(viewport) {
+this.viewport = viewport;
+this.group = new THREE.Group();
+this.group.name = '__splatView';
+this.group.userData.helper = true;
+viewport.scene.add(this.group);
+this.items = new Map();
+this.hiddenMat = new THREE.PointsMaterial({ visible: false });
+this.hiddenMat.name = '__splatHidden';
+this._vp = new THREE.Vector2();
+}
+wantsSplats(o) {
+const S = o.userData.splat;
+if (!S || S.cfg.view !== 'splats' || !S.src.cov) return false;
+const app = this.viewport.app;
+if (app.pointEdit?.isPointTool && app.model.selected === o) return false;
+return true;
+}
+update(camera) {
+const vp = this.viewport;
+const found = new Set();
+vp.root.traverse((o) => {
+if (o.isPoints && o.userData.splat) found.add(o);
+});
+for (const [o, item] of this.items) {
+if (!found.has(o) || !o.parent) {
+item.dispose();
+this.items.delete(o);
+}
+}
+vp.renderer.getDrawingBufferSize(this._vp);
+for (const o of found) {
+const on = this.wantsSplats(o);
+const pointMat = vp.app.display?.pointMat;
+if (on && o.material !== this.hiddenMat && (o.material === pointMat || o.material?.isPointsMaterial)) o.material = this.hiddenMat;
+if (!on && o.material === this.hiddenMat) o.material = pointMat || o.material;
+let item = this.items.get(o);
+if (!on) {
+if (item) item.update(camera, this._vp, false);
+continue;
+}
+if (!item) {
+item = new SplatMesh(this, o);
+this.items.set(o, item);
+}
+item.update(camera, this._vp, !vp.fxHide && vp.isVisibleInTree(o));
+}
+}
+}
+};
 __defs['src/scene/viewport.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'LAYER', () => LAYER);
@@ -35199,6 +35596,7 @@ const { RoomEnvironment } = __req('vendor/three/addons/environments/RoomEnvironm
 const { Grid } = __req('src/scene/grid.js');
 const { perf } = __req('src/core/perf.js');
 const { screenRect } = __req('src/core/util.js');
+const { SplatView } = __req('src/points/splat-view.js');
 const LAYER = { MESH: 1, POINTS: 2, WIRE: 3, FACES: 4 };
 const BACKGROUNDS = {
 dark: { label: 'Тёмный градиент', css: 'radial-gradient(ellipse at 50% 25%, #3d4149 0%, #24272d 62%, #1b1d22 100%)', solid: '#2a2d33', light: false, paint: { type: 'radial', at: [0.5, 0.25], stops: [[0, '#3d4149'], [0.62, '#24272d'], [1, '#1b1d22']] } },
@@ -35308,6 +35706,7 @@ this.scene.add(this.perspCam, this.orthoCam);
 this.root = new THREE.Group();
 this.root.name = 'Model';
 this.scene.add(this.root);
+this.splatView = new SplatView(this);
 this.grid = new Grid();
 this.scene.add(this.grid);
 const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -35454,6 +35853,7 @@ this.headlight.position.copy(nav.target).add(off);
 this.headlight.target.position.copy(nav.target);
 this.headlight.target.updateMatrixWorld();
 }
+this.splatView.update(this.camera);
 if (this.renderHook) this.renderHook(this.renderer, this.scene, this.camera);
 else this.renderer.render(this.scene, this.camera);
 const now = performance.now();
@@ -39387,6 +39787,66 @@ return simplifiedGeometry;
 }
 }
 };
+__defs['src/points/splat-tools.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'initSplat', () => initSplat);
+__def(__exports, 'translateSplat', () => translateSplat);
+__def(__exports, 'cloneSplatData', () => cloneSplatData);
+__def(__exports, 'applySplat', () => applySplat);
+const THREE = __req('vendor/three/build/three.module.js');
+function initSplat(pts, src) {
+pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats' }, depthApplied: 1 };
+applySplat(pts);
+}
+function translateSplat(pts, dx, dy, dz) {
+const pos = pts.userData.splat?.src.pos;
+if (!pos) return;
+for (let i = 0; i < pos.length; i += 3) {
+pos[i] += dx;
+pos[i + 1] += dy;
+pos[i + 2] += dz;
+}
+}
+function cloneSplatData(S) {
+return { ...S, cfg: { ...S.cfg } };
+}
+function applySplat(pts) {
+const S = pts.userData.splat;
+const { pos, col, op, nrm } = S.src;
+const n = pos.length / 3;
+const keep = [];
+for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp) keep.push(i);
+const want = Math.max(1000, Math.min(Math.round(S.cfg.count), keep.length));
+const step = keep.length / want;
+const m = Math.min(want, keep.length);
+const P = new Float32Array(m * 3);
+const C = new Float32Array(m * 3);
+const N = nrm ? new Float32Array(m * 3) : null;
+const I = new Float32Array(m);
+for (let k = 0; k < m; k++) {
+const i = keep[Math.floor(k * step)];
+I[k] = i;
+for (let c = 0; c < 3; c++) {
+P[k * 3 + c] = pos[i * 3 + c];
+C[k * 3 + c] = col[i * 3 + c];
+if (N) N[k * 3 + c] = nrm[i * 3 + c];
+}
+}
+const old = pts.geometry;
+const g = new THREE.BufferGeometry();
+g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+g.setAttribute('color', new THREE.BufferAttribute(C, 3));
+if (N) g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+g.setAttribute('aSplat', new THREE.BufferAttribute(I, 1));
+pts.geometry = g;
+old.dispose();
+const prevDepth = S.depthApplied || 1;
+pts.scale.z = (pts.scale.z / prevDepth) * S.cfg.depth;
+S.depthApplied = S.cfg.depth;
+S.shown = m;
+S.available = keep.length;
+}
+};
 __defs['src/scene/ops.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'Ops', () => Ops);
@@ -39397,6 +39857,7 @@ const G = __req('src/core/geom.js');
 const { triangleCount } = __req('src/core/geom.js');
 const { Display } = __req('src/scene/display.js');
 const { SimplifyModifier } = __req('vendor/three/addons/modifiers/SimplifyModifier.js');
+const { cloneSplatData } = __req('src/points/splat-tools.js');
 const snapOf = (o) => ({ p: o.position.clone(), q: o.quaternion.clone(), s: o.scale.clone() });
 const restoreSnap = (o, s) => {
 o.position.copy(s.p);
@@ -39712,8 +40173,19 @@ const pair = (a, b) => {
 pairs.push([a, b]);
 for (let i = 0; i < a.children.length; i++) pair(a.children[i], b.children[i]);
 };
-const clone = src.clone(true);
+const splats = new Map();
+src.traverse((o) => {
+if (o.userData.splat) splats.set(o, o.userData.splat);
+});
+for (const o of splats.keys()) delete o.userData.splat;
+let clone;
+try {
+clone = src.clone(true);
+} finally {
+for (const [o, S] of splats) o.userData.splat = S;
+}
 pair(src, clone);
+for (const [a, b] of pairs) if (splats.has(a)) b.userData.splat = cloneSplatData(splats.get(a));
 for (const [a, b] of pairs) {
 if (a.isMesh || a.isPoints) {
 const orig = display.getOriginal(a);
@@ -41012,53 +41484,13 @@ this.draw();
 }
 }
 };
-__defs['src/points/splat-tools.js'] = function (__exports, __req) {
-'use strict';
-__def(__exports, 'initSplat', () => initSplat);
-__def(__exports, 'applySplat', () => applySplat);
-const THREE = __req('vendor/three/build/three.module.js');
-function initSplat(pts, src) {
-pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1 } };
-applySplat(pts);
-}
-function applySplat(pts) {
-const S = pts.userData.splat;
-const { pos, col, op } = S.src;
-const n = pos.length / 3;
-const keep = [];
-for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp) keep.push(i);
-const want = Math.max(1000, Math.min(Math.round(S.cfg.count), keep.length));
-const step = keep.length / want;
-const m = Math.min(want, keep.length);
-const P = new Float32Array(m * 3);
-const C = new Float32Array(m * 3);
-for (let k = 0; k < m; k++) {
-const i = keep[Math.floor(k * step)];
-P[k * 3] = pos[i * 3];
-P[k * 3 + 1] = pos[i * 3 + 1];
-P[k * 3 + 2] = pos[i * 3 + 2];
-C[k * 3] = col[i * 3];
-C[k * 3 + 1] = col[i * 3 + 1];
-C[k * 3 + 2] = col[i * 3 + 2];
-}
-const old = pts.geometry;
-const g = new THREE.BufferGeometry();
-g.setAttribute('position', new THREE.BufferAttribute(P, 3));
-g.setAttribute('color', new THREE.BufferAttribute(C, 3));
-pts.geometry = g;
-old.dispose();
-pts.scale.z = S.cfg.depth;
-S.shown = m;
-S.available = keep.length;
-}
-};
 __defs['src/ui/panels/scene.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'createScenePanel', () => createScenePanel);
 const THREE = __req('vendor/three/build/three.module.js');
 const { h, fmt, formatInt, deg } = __req('src/core/util.js');
 const { icon } = __req('src/ui/icons.js');
-const { section, field, numberField, fxSlider: slider, button, iconButton, empty, switchRow } = __req('src/ui/ui-kit.js');
+const { section, field, numberField, fxSlider: slider, button, iconButton, empty, switchRow, segmented } = __req('src/ui/ui-kit.js');
 const { triangleCount } = __req('src/core/geom.js');
 const { applySplat } = __req('src/points/splat-tools.js');
 const compact = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
@@ -41295,8 +41727,9 @@ for (const b of need.slice(-3)) b.classList.add('btn-block');
 const splatInfo = h('div', { class: 'field-hint' });
 const splatCount = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => splatApply({ count: v }), onChange: () => {} });
 const splatOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => splatApply({ minOp: v }) });
-const splatDepth = slider({ min: 0.1, max: 4, step: 0.05, value: 1, onInput: (v) => splatApply({ depth: v }) });
-const splatBody = h('div', { class: 'sec-body', style: { padding: 0 } }, splatInfo, field('Сколько точек оставить', splatCount.el), field('Отсечь прозрачные', splatOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }), field('Глубина', splatDepth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }));
+const splatDepth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => splatApply({ depth: v }) });
+const splatView = segmented({ label: 'Показывать как', options: [{ value: 'splats', label: 'Сплаты', title: 'Мягкие пятна, как в настоящем скане' }, { value: 'points', label: 'Точки', title: 'Обычное облако точек' }], value: 'splats', onChange: (v) => splatSetView(v) });
+const splatBody = h('div', { class: 'sec-body', style: { padding: 0 } }, splatInfo, field('Показывать как', splatView.el, { hint: 'Так же и в режиме «Эффекты»' }), field('Сколько точек оставить', splatCount.el), field('Отсечь прозрачные', splatOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }), field('Глубина', splatDepth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }));
 const secSplat = section('Сплаты', { key: 'splat' }, splatBody);
 let splatTimer = 0;
 function splatObj() {
@@ -41317,6 +41750,14 @@ const S = o.userData.splat;
 splatInfo.textContent = `В файле ${formatInt(S.total)} сплатов, сейчас точек: ${formatInt(S.shown || 0)}`;
 }, 60);
 }
+function splatSetView(v) {
+const o = splatObj();
+if (!o) return;
+o.userData.splat.cfg.view = v;
+app.display.apply();
+app.viewport.invalidate();
+app.bus.emit('scene');
+}
 function refreshSplat() {
 const o = splatObj();
 secSplat.el.hidden = !o;
@@ -41327,6 +41768,7 @@ splatCount.setRange && splatCount.setRange(2000, total);
 splatCount.set(S.cfg.count);
 splatOp.set(S.cfg.minOp);
 splatDepth.set(S.cfg.depth);
+splatView.set(S.cfg.view || 'points');
 splatInfo.textContent = `В файле ${formatInt(S.total)} сплатов, сейчас точек: ${formatInt(S.shown || 0)}`;
 }
 const secTools = section('Правка', { key: 'tools' }, toolsBody);
@@ -49932,6 +50374,316 @@ for ( let i = from, j = 0; i < to; i ++, j ++ ) {
 a[ j ] = b[ i ];
 }
 return a;
+}
+};
+__defs['vendor/three/addons/loaders/TGALoader.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'TGALoader', () => TGALoader);
+const { DataTextureLoader, LinearMipmapLinearFilter } = __req('vendor/three/build/three.module.js');
+class TGALoader extends DataTextureLoader {
+constructor( manager ) {
+super( manager );
+}
+parse( buffer ) {
+function tgaCheckHeader( header ) {
+switch ( header.image_type ) {
+case TGA_TYPE_INDEXED:
+case TGA_TYPE_RLE_INDEXED:
+if ( header.colormap_length > 256 || header.colormap_size !== 24 || header.colormap_type !== 1 ) {
+throw new Error( 'THREE.TGALoader: Invalid type colormap data for indexed type.' );
+}
+break;
+case TGA_TYPE_RGB:
+case TGA_TYPE_GREY:
+case TGA_TYPE_RLE_RGB:
+case TGA_TYPE_RLE_GREY:
+if ( header.colormap_type ) {
+throw new Error( 'THREE.TGALoader: Invalid type colormap data for colormap type.' );
+}
+break;
+case TGA_TYPE_NO_DATA:
+throw new Error( 'THREE.TGALoader: No data.' );
+default:
+throw new Error( 'THREE.TGALoader: Invalid type ' + header.image_type );
+}
+if ( header.width <= 0 || header.height <= 0 ) {
+throw new Error( 'THREE.TGALoader: Invalid image size.' );
+}
+if ( header.pixel_size !== 8 && header.pixel_size !== 16 &&
+header.pixel_size !== 24 && header.pixel_size !== 32 ) {
+throw new Error( 'THREE.TGALoader: Invalid pixel size ' + header.pixel_size );
+}
+}
+function tgaParse( use_rle, use_pal, header, offset, data ) {
+let pixel_data,
+palettes;
+const pixel_size = header.pixel_size >> 3;
+const pixel_total = header.width * header.height * pixel_size;
+if ( use_pal ) {
+palettes = data.subarray( offset, offset += header.colormap_length * ( header.colormap_size >> 3 ) );
+}
+if ( use_rle ) {
+pixel_data = new Uint8Array( pixel_total );
+let c, count, i;
+let shift = 0;
+const pixels = new Uint8Array( pixel_size );
+while ( shift < pixel_total ) {
+c = data[ offset ++ ];
+count = ( c & 0x7f ) + 1;
+if ( c & 0x80 ) {
+for ( i = 0; i < pixel_size; ++ i ) {
+pixels[ i ] = data[ offset ++ ];
+}
+for ( i = 0; i < count; ++ i ) {
+pixel_data.set( pixels, shift + i * pixel_size );
+}
+shift += pixel_size * count;
+} else {
+count *= pixel_size;
+for ( i = 0; i < count; ++ i ) {
+pixel_data[ shift + i ] = data[ offset ++ ];
+}
+shift += count;
+}
+}
+} else {
+pixel_data = data.subarray(
+offset, offset += ( use_pal ? header.width * header.height : pixel_total )
+);
+}
+return {
+pixel_data: pixel_data,
+palettes: palettes
+};
+}
+function tgaGetImageData8bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image, palettes ) {
+const colormap = palettes;
+let color, i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i ++ ) {
+color = image[ i ];
+imageData[ ( x + width * y ) * 4 + 3 ] = 255;
+imageData[ ( x + width * y ) * 4 + 2 ] = colormap[ ( color * 3 ) + 0 ];
+imageData[ ( x + width * y ) * 4 + 1 ] = colormap[ ( color * 3 ) + 1 ];
+imageData[ ( x + width * y ) * 4 + 0 ] = colormap[ ( color * 3 ) + 2 ];
+}
+}
+return imageData;
+}
+function tgaGetImageData16bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
+let color, i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i += 2 ) {
+color = image[ i + 0 ] + ( image[ i + 1 ] << 8 );
+imageData[ ( x + width * y ) * 4 + 0 ] = ( color & 0x7C00 ) >> 7;
+imageData[ ( x + width * y ) * 4 + 1 ] = ( color & 0x03E0 ) >> 2;
+imageData[ ( x + width * y ) * 4 + 2 ] = ( color & 0x001F ) << 3;
+imageData[ ( x + width * y ) * 4 + 3 ] = ( color & 0x8000 ) ? 0 : 255;
+}
+}
+return imageData;
+}
+function tgaGetImageData24bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
+let i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i += 3 ) {
+imageData[ ( x + width * y ) * 4 + 3 ] = 255;
+imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
+imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 1 ];
+imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 2 ];
+}
+}
+return imageData;
+}
+function tgaGetImageData32bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
+let i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i += 4 ) {
+imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
+imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 1 ];
+imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 2 ];
+imageData[ ( x + width * y ) * 4 + 3 ] = image[ i + 3 ];
+}
+}
+return imageData;
+}
+function tgaGetImageDataGrey8bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
+let color, i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i ++ ) {
+color = image[ i ];
+imageData[ ( x + width * y ) * 4 + 0 ] = color;
+imageData[ ( x + width * y ) * 4 + 1 ] = color;
+imageData[ ( x + width * y ) * 4 + 2 ] = color;
+imageData[ ( x + width * y ) * 4 + 3 ] = 255;
+}
+}
+return imageData;
+}
+function tgaGetImageDataGrey16bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
+let i = 0, x, y;
+const width = header.width;
+for ( y = y_start; y !== y_end; y += y_step ) {
+for ( x = x_start; x !== x_end; x += x_step, i += 2 ) {
+imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 0 ];
+imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 0 ];
+imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
+imageData[ ( x + width * y ) * 4 + 3 ] = image[ i + 1 ];
+}
+}
+return imageData;
+}
+function getTgaRGBA( data, width, height, image, palette ) {
+let x_start,
+y_start,
+x_step,
+y_step,
+x_end,
+y_end;
+switch ( ( header.flags & TGA_ORIGIN_MASK ) >> TGA_ORIGIN_SHIFT ) {
+default:
+case TGA_ORIGIN_UL:
+x_start = 0;
+x_step = 1;
+x_end = width;
+y_start = 0;
+y_step = 1;
+y_end = height;
+break;
+case TGA_ORIGIN_BL:
+x_start = 0;
+x_step = 1;
+x_end = width;
+y_start = height - 1;
+y_step = - 1;
+y_end = - 1;
+break;
+case TGA_ORIGIN_UR:
+x_start = width - 1;
+x_step = - 1;
+x_end = - 1;
+y_start = 0;
+y_step = 1;
+y_end = height;
+break;
+case TGA_ORIGIN_BR:
+x_start = width - 1;
+x_step = - 1;
+x_end = - 1;
+y_start = height - 1;
+y_step = - 1;
+y_end = - 1;
+break;
+}
+if ( use_grey ) {
+switch ( header.pixel_size ) {
+case 8:
+tgaGetImageDataGrey8bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
+break;
+case 16:
+tgaGetImageDataGrey16bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
+break;
+default:
+throw new Error( 'THREE.TGALoader: Format not supported.' );
+}
+} else {
+switch ( header.pixel_size ) {
+case 8:
+tgaGetImageData8bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image, palette );
+break;
+case 16:
+tgaGetImageData16bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
+break;
+case 24:
+tgaGetImageData24bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
+break;
+case 32:
+tgaGetImageData32bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
+break;
+default:
+throw new Error( 'THREE.TGALoader: Format not supported.' );
+}
+}
+return data;
+}
+const TGA_TYPE_NO_DATA = 0,
+TGA_TYPE_INDEXED = 1,
+TGA_TYPE_RGB = 2,
+TGA_TYPE_GREY = 3,
+TGA_TYPE_RLE_INDEXED = 9,
+TGA_TYPE_RLE_RGB = 10,
+TGA_TYPE_RLE_GREY = 11,
+TGA_ORIGIN_MASK = 0x30,
+TGA_ORIGIN_SHIFT = 0x04,
+TGA_ORIGIN_BL = 0x00,
+TGA_ORIGIN_BR = 0x01,
+TGA_ORIGIN_UL = 0x02,
+TGA_ORIGIN_UR = 0x03;
+if ( buffer.length < 19 ) throw new Error( 'THREE.TGALoader: Not enough data to contain header.' );
+let offset = 0;
+const content = new Uint8Array( buffer ),
+header = {
+id_length: content[ offset ++ ],
+colormap_type: content[ offset ++ ],
+image_type: content[ offset ++ ],
+colormap_index: content[ offset ++ ] | content[ offset ++ ] << 8,
+colormap_length: content[ offset ++ ] | content[ offset ++ ] << 8,
+colormap_size: content[ offset ++ ],
+origin: [
+content[ offset ++ ] | content[ offset ++ ] << 8,
+content[ offset ++ ] | content[ offset ++ ] << 8
+],
+width: content[ offset ++ ] | content[ offset ++ ] << 8,
+height: content[ offset ++ ] | content[ offset ++ ] << 8,
+pixel_size: content[ offset ++ ],
+flags: content[ offset ++ ]
+};
+tgaCheckHeader( header );
+if ( header.id_length + offset > buffer.length ) {
+throw new Error( 'THREE.TGALoader: No data.' );
+}
+offset += header.id_length;
+let use_rle = false,
+use_pal = false,
+use_grey = false;
+switch ( header.image_type ) {
+case TGA_TYPE_RLE_INDEXED:
+use_rle = true;
+use_pal = true;
+break;
+case TGA_TYPE_INDEXED:
+use_pal = true;
+break;
+case TGA_TYPE_RLE_RGB:
+use_rle = true;
+break;
+case TGA_TYPE_RGB:
+break;
+case TGA_TYPE_RLE_GREY:
+use_rle = true;
+use_grey = true;
+break;
+case TGA_TYPE_GREY:
+use_grey = true;
+break;
+}
+const imageData = new Uint8Array( header.width * header.height * 4 );
+const result = tgaParse( use_rle, use_pal, header, offset, content );
+getTgaRGBA( imageData, header.width, header.height, result.pixel_data, result.palettes );
+return {
+data: imageData,
+width: header.width,
+height: header.height,
+flipY: true,
+generateMipmaps: true,
+minFilter: LinearMipmapLinearFilter,
+};
+}
 }
 };
 __defs['vendor/three/addons/loaders/collada/ColladaParser.js'] = function (__exports, __req) {
@@ -60163,6 +60915,2587 @@ return target;
 };
 })();
 };
+__defs['vendor/three/addons/libs/fflate.module.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'FlateErrorCode', () => FlateErrorCode);
+__def(__exports, 'Deflate', () => Deflate);
+__def(__exports, 'AsyncDeflate', () => AsyncDeflate);
+__def(__exports, 'deflate', () => deflate);
+__def(__exports, 'deflateSync', () => deflateSync);
+__def(__exports, 'Inflate', () => Inflate);
+__def(__exports, 'AsyncInflate', () => AsyncInflate);
+__def(__exports, 'inflate', () => inflate);
+__def(__exports, 'inflateSync', () => inflateSync);
+__def(__exports, 'Gzip', () => Gzip);
+__def(__exports, 'AsyncGzip', () => AsyncGzip);
+__def(__exports, 'gzip', () => gzip);
+__def(__exports, 'gzipSync', () => gzipSync);
+__def(__exports, 'Gunzip', () => Gunzip);
+__def(__exports, 'AsyncGunzip', () => AsyncGunzip);
+__def(__exports, 'gunzip', () => gunzip);
+__def(__exports, 'gunzipSync', () => gunzipSync);
+__def(__exports, 'Zlib', () => Zlib);
+__def(__exports, 'AsyncZlib', () => AsyncZlib);
+__def(__exports, 'zlib', () => zlib);
+__def(__exports, 'zlibSync', () => zlibSync);
+__def(__exports, 'Unzlib', () => Unzlib);
+__def(__exports, 'AsyncUnzlib', () => AsyncUnzlib);
+__def(__exports, 'unzlib', () => unzlib);
+__def(__exports, 'unzlibSync', () => unzlibSync);
+__def(__exports, 'compress', () => gzip);
+__def(__exports, 'AsyncCompress', () => AsyncGzip);
+__def(__exports, 'compressSync', () => gzipSync);
+__def(__exports, 'Compress', () => Gzip);
+__def(__exports, 'Decompress', () => Decompress);
+__def(__exports, 'AsyncDecompress', () => AsyncDecompress);
+__def(__exports, 'decompress', () => decompress);
+__def(__exports, 'decompressSync', () => decompressSync);
+__def(__exports, 'DecodeUTF8', () => DecodeUTF8);
+__def(__exports, 'EncodeUTF8', () => EncodeUTF8);
+__def(__exports, 'strToU8', () => strToU8);
+__def(__exports, 'strFromU8', () => strFromU8);
+__def(__exports, 'ZipPassThrough', () => ZipPassThrough);
+__def(__exports, 'ZipDeflate', () => ZipDeflate);
+__def(__exports, 'AsyncZipDeflate', () => AsyncZipDeflate);
+__def(__exports, 'Zip', () => Zip);
+__def(__exports, 'zip', () => zip);
+__def(__exports, 'zipSync', () => zipSync);
+__def(__exports, 'UnzipPassThrough', () => UnzipPassThrough);
+__def(__exports, 'UnzipInflate', () => UnzipInflate);
+__def(__exports, 'AsyncUnzipInflate', () => AsyncUnzipInflate);
+__def(__exports, 'Unzip', () => Unzip);
+__def(__exports, 'unzip', () => unzip);
+__def(__exports, 'unzipSync', () => unzipSync);
+var ch2 = {};
+var wk = (function (c, id, msg, transfer, cb) {
+var w = new Worker(ch2[id] || (ch2[id] = URL.createObjectURL(new Blob([
+c + ';addEventListener("error",function(e){e=e.error;postMessage({$e$:[e.message,e.code,e.stack]})})'
+], { type: 'text/javascript' }))));
+w.onmessage = function (e) {
+var d = e.data, ed = d.$e$;
+if (ed) {
+var err = new Error(ed[0]);
+err['code'] = ed[1];
+err.stack = ed[2];
+cb(err, null);
+}
+else
+cb(null, d);
+};
+w.postMessage(msg, transfer);
+return w;
+});
+var u8 = Uint8Array, u16 = Uint16Array, i32 = Int32Array;
+var fleb = new u8([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]);
+var fdeb = new u8([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]);
+var clim = new u8([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
+var freb = function (eb, start) {
+var b = new u16(31);
+for (var i = 0; i < 31; ++i) {
+b[i] = start += 1 << eb[i - 1];
+}
+var r = new i32(b[30]);
+for (var i = 1; i < 30; ++i) {
+for (var j = b[i]; j < b[i + 1]; ++j) {
+r[j] = ((j - b[i]) << 5) | i;
+}
+}
+return { b: b, r: r };
+};
+var _a = freb(fleb, 2), fl = _a.b, revfl = _a.r;
+fl[28] = 258, revfl[258] = 28;
+var _b = freb(fdeb, 0), fd = _b.b, revfd = _b.r;
+var rev = new u16(32768);
+for (var i = 0; i < 32768; ++i) {
+var x = ((i & 0xAAAA) >> 1) | ((i & 0x5555) << 1);
+x = ((x & 0xCCCC) >> 2) | ((x & 0x3333) << 2);
+x = ((x & 0xF0F0) >> 4) | ((x & 0x0F0F) << 4);
+rev[i] = (((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8)) >> 1;
+}
+var hMap = (function (cd, mb, r) {
+var s = cd.length;
+var i = 0;
+var l = new u16(mb);
+for (; i < s; ++i) {
+if (cd[i])
+++l[cd[i] - 1];
+}
+var le = new u16(mb);
+for (i = 1; i < mb; ++i) {
+le[i] = (le[i - 1] + l[i - 1]) << 1;
+}
+var co;
+if (r) {
+co = new u16(1 << mb);
+var rvb = 15 - mb;
+for (i = 0; i < s; ++i) {
+if (cd[i]) {
+var sv = (i << 4) | cd[i];
+var r_1 = mb - cd[i];
+var v = le[cd[i] - 1]++ << r_1;
+for (var m = v | ((1 << r_1) - 1); v <= m; ++v) {
+co[rev[v] >> rvb] = sv;
+}
+}
+}
+}
+else {
+co = new u16(s);
+for (i = 0; i < s; ++i) {
+if (cd[i]) {
+co[i] = rev[le[cd[i] - 1]++] >> (15 - cd[i]);
+}
+}
+}
+return co;
+});
+var flt = new u8(288);
+for (var i = 0; i < 144; ++i)
+flt[i] = 8;
+for (var i = 144; i < 256; ++i)
+flt[i] = 9;
+for (var i = 256; i < 280; ++i)
+flt[i] = 7;
+for (var i = 280; i < 288; ++i)
+flt[i] = 8;
+var fdt = new u8(32);
+for (var i = 0; i < 32; ++i)
+fdt[i] = 5;
+var flm = hMap(flt, 9, 0), flrm = hMap(flt, 9, 1);
+var fdm = hMap(fdt, 5, 0), fdrm = hMap(fdt, 5, 1);
+var max = function (a) {
+var m = a[0];
+for (var i = 1; i < a.length; ++i) {
+if (a[i] > m)
+m = a[i];
+}
+return m;
+};
+var bits = function (d, p, m) {
+var o = (p / 8) | 0;
+return ((d[o] | (d[o + 1] << 8)) >> (p & 7)) & m;
+};
+var bits16 = function (d, p) {
+var o = (p / 8) | 0;
+return ((d[o] | (d[o + 1] << 8) | (d[o + 2] << 16)) >> (p & 7));
+};
+var shft = function (p) { return ((p + 7) / 8) | 0; };
+var slc = function (v, s, e) {
+if (s == null || s < 0)
+s = 0;
+if (e == null || e > v.length)
+e = v.length;
+return new u8(v.subarray(s, e));
+};
+var FlateErrorCode = {
+UnexpectedEOF: 0,
+InvalidBlockType: 1,
+InvalidLengthLiteral: 2,
+InvalidDistance: 3,
+StreamFinished: 4,
+NoStreamHandler: 5,
+InvalidHeader: 6,
+NoCallback: 7,
+InvalidUTF8: 8,
+ExtraFieldTooLong: 9,
+InvalidDate: 10,
+FilenameTooLong: 11,
+StreamFinishing: 12,
+InvalidZipData: 13,
+UnknownCompressionMethod: 14
+};
+var ec = [
+'unexpected EOF',
+'invalid block type',
+'invalid length/literal',
+'invalid distance',
+'stream finished',
+'no stream handler',
+,
+'no callback',
+'invalid UTF-8 data',
+'extra field too long',
+'date not in range 1980-2099',
+'filename too long',
+'stream finishing',
+'invalid zip data'
+];
+;
+var err = function (ind, msg, nt) {
+var e = new Error(msg || ec[ind]);
+e.code = ind;
+if (Error.captureStackTrace)
+Error.captureStackTrace(e, err);
+if (!nt)
+throw e;
+return e;
+};
+var inflt = function (dat, st, buf, dict) {
+var sl = dat.length, dl = dict ? dict.length : 0;
+if (!sl || st.f && !st.l)
+return buf || new u8(0);
+var noBuf = !buf;
+var resize = noBuf || st.i != 2;
+var noSt = st.i;
+if (noBuf)
+buf = new u8(sl * 3);
+var cbuf = function (l) {
+var bl = buf.length;
+if (l > bl) {
+var nbuf = new u8(Math.max(bl * 2, l));
+nbuf.set(buf);
+buf = nbuf;
+}
+};
+var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+var tbts = sl * 8;
+do {
+if (!lm) {
+final = bits(dat, pos, 1);
+var type = bits(dat, pos + 1, 3);
+pos += 3;
+if (!type) {
+var s = shft(pos) + 4, l = dat[s - 4] | (dat[s - 3] << 8), t = s + l;
+if (t > sl) {
+if (noSt)
+err(0);
+break;
+}
+if (resize)
+cbuf(bt + l);
+buf.set(dat.subarray(s, t), bt);
+st.b = bt += l, st.p = pos = t * 8, st.f = final;
+continue;
+}
+else if (type == 1)
+lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
+else if (type == 2) {
+var hLit = bits(dat, pos, 31) + 257, hcLen = bits(dat, pos + 10, 15) + 4;
+var tl = hLit + bits(dat, pos + 5, 31) + 1;
+pos += 14;
+var ldt = new u8(tl);
+var clt = new u8(19);
+for (var i = 0; i < hcLen; ++i) {
+clt[clim[i]] = bits(dat, pos + i * 3, 7);
+}
+pos += hcLen * 3;
+var clb = max(clt), clbmsk = (1 << clb) - 1;
+var clm = hMap(clt, clb, 1);
+for (var i = 0; i < tl;) {
+var r = clm[bits(dat, pos, clbmsk)];
+pos += r & 15;
+var s = r >> 4;
+if (s < 16) {
+ldt[i++] = s;
+}
+else {
+var c = 0, n = 0;
+if (s == 16)
+n = 3 + bits(dat, pos, 3), pos += 2, c = ldt[i - 1];
+else if (s == 17)
+n = 3 + bits(dat, pos, 7), pos += 3;
+else if (s == 18)
+n = 11 + bits(dat, pos, 127), pos += 7;
+while (n--)
+ldt[i++] = c;
+}
+}
+var lt = ldt.subarray(0, hLit), dt = ldt.subarray(hLit);
+lbt = max(lt);
+dbt = max(dt);
+lm = hMap(lt, lbt, 1);
+dm = hMap(dt, dbt, 1);
+}
+else
+err(1);
+if (pos > tbts) {
+if (noSt)
+err(0);
+break;
+}
+}
+if (resize)
+cbuf(bt + 131072);
+var lms = (1 << lbt) - 1, dms = (1 << dbt) - 1;
+var lpos = pos;
+for (;; lpos = pos) {
+var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
+pos += c & 15;
+if (pos > tbts) {
+if (noSt)
+err(0);
+break;
+}
+if (!c)
+err(2);
+if (sym < 256)
+buf[bt++] = sym;
+else if (sym == 256) {
+lpos = pos, lm = null;
+break;
+}
+else {
+var add = sym - 254;
+if (sym > 264) {
+var i = sym - 257, b = fleb[i];
+add = bits(dat, pos, (1 << b) - 1) + fl[i];
+pos += b;
+}
+var d = dm[bits16(dat, pos) & dms], dsym = d >> 4;
+if (!d)
+err(3);
+pos += d & 15;
+var dt = fd[dsym];
+if (dsym > 3) {
+var b = fdeb[dsym];
+dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
+}
+if (pos > tbts) {
+if (noSt)
+err(0);
+break;
+}
+if (resize)
+cbuf(bt + 131072);
+var end = bt + add;
+if (bt < dt) {
+var shift = dl - dt, dend = Math.min(dt, end);
+if (shift + bt < 0)
+err(3);
+for (; bt < dend; ++bt)
+buf[bt] = dict[shift + bt];
+}
+for (; bt < end; ++bt)
+buf[bt] = buf[bt - dt];
+}
+}
+st.l = lm, st.p = lpos, st.b = bt, st.f = final;
+if (lm)
+final = 1, st.m = lbt, st.d = dm, st.n = dbt;
+} while (!final);
+return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
+};
+var wbits = function (d, p, v) {
+v <<= p & 7;
+var o = (p / 8) | 0;
+d[o] |= v;
+d[o + 1] |= v >> 8;
+};
+var wbits16 = function (d, p, v) {
+v <<= p & 7;
+var o = (p / 8) | 0;
+d[o] |= v;
+d[o + 1] |= v >> 8;
+d[o + 2] |= v >> 16;
+};
+var hTree = function (d, mb) {
+var t = [];
+for (var i = 0; i < d.length; ++i) {
+if (d[i])
+t.push({ s: i, f: d[i] });
+}
+var s = t.length;
+var t2 = t.slice();
+if (!s)
+return { t: et, l: 0 };
+if (s == 1) {
+var v = new u8(t[0].s + 1);
+v[t[0].s] = 1;
+return { t: v, l: 1 };
+}
+t.sort(function (a, b) { return a.f - b.f; });
+t.push({ s: -1, f: 25001 });
+var l = t[0], r = t[1], i0 = 0, i1 = 1, i2 = 2;
+t[0] = { s: -1, f: l.f + r.f, l: l, r: r };
+while (i1 != s - 1) {
+l = t[t[i0].f < t[i2].f ? i0++ : i2++];
+r = t[i0 != i1 && t[i0].f < t[i2].f ? i0++ : i2++];
+t[i1++] = { s: -1, f: l.f + r.f, l: l, r: r };
+}
+var maxSym = t2[0].s;
+for (var i = 1; i < s; ++i) {
+if (t2[i].s > maxSym)
+maxSym = t2[i].s;
+}
+var tr = new u16(maxSym + 1);
+var mbt = ln(t[i1 - 1], tr, 0);
+if (mbt > mb) {
+var i = 0, dt = 0;
+var lft = mbt - mb, cst = 1 << lft;
+t2.sort(function (a, b) { return tr[b.s] - tr[a.s] || a.f - b.f; });
+for (; i < s; ++i) {
+var i2_1 = t2[i].s;
+if (tr[i2_1] > mb) {
+dt += cst - (1 << (mbt - tr[i2_1]));
+tr[i2_1] = mb;
+}
+else
+break;
+}
+dt >>= lft;
+while (dt > 0) {
+var i2_2 = t2[i].s;
+if (tr[i2_2] < mb)
+dt -= 1 << (mb - tr[i2_2]++ - 1);
+else
+++i;
+}
+for (; i >= 0 && dt; --i) {
+var i2_3 = t2[i].s;
+if (tr[i2_3] == mb) {
+--tr[i2_3];
+++dt;
+}
+}
+mbt = mb;
+}
+return { t: new u8(tr), l: mbt };
+};
+var ln = function (n, l, d) {
+return n.s == -1
+? Math.max(ln(n.l, l, d + 1), ln(n.r, l, d + 1))
+: (l[n.s] = d);
+};
+var lc = function (c) {
+var s = c.length;
+while (s && !c[--s])
+;
+var cl = new u16(++s);
+var cli = 0, cln = c[0], cls = 1;
+var w = function (v) { cl[cli++] = v; };
+for (var i = 1; i <= s; ++i) {
+if (c[i] == cln && i != s)
+++cls;
+else {
+if (!cln && cls > 2) {
+for (; cls > 138; cls -= 138)
+w(32754);
+if (cls > 2) {
+w(cls > 10 ? ((cls - 11) << 5) | 28690 : ((cls - 3) << 5) | 12305);
+cls = 0;
+}
+}
+else if (cls > 3) {
+w(cln), --cls;
+for (; cls > 6; cls -= 6)
+w(8304);
+if (cls > 2)
+w(((cls - 3) << 5) | 8208), cls = 0;
+}
+while (cls--)
+w(cln);
+cls = 1;
+cln = c[i];
+}
+}
+return { c: cl.subarray(0, cli), n: s };
+};
+var clen = function (cf, cl) {
+var l = 0;
+for (var i = 0; i < cl.length; ++i)
+l += cf[i] * cl[i];
+return l;
+};
+var wfblk = function (out, pos, dat) {
+var s = dat.length;
+var o = shft(pos + 2);
+out[o] = s & 255;
+out[o + 1] = s >> 8;
+out[o + 2] = out[o] ^ 255;
+out[o + 3] = out[o + 1] ^ 255;
+for (var i = 0; i < s; ++i)
+out[o + i + 4] = dat[i];
+return (o + 4 + s) * 8;
+};
+var wblk = function (dat, out, final, syms, lf, df, eb, li, bs, bl, p) {
+wbits(out, p++, final);
+++lf[256];
+var _a = hTree(lf, 15), dlt = _a.t, mlb = _a.l;
+var _b = hTree(df, 15), ddt = _b.t, mdb = _b.l;
+var _c = lc(dlt), lclt = _c.c, nlc = _c.n;
+var _d = lc(ddt), lcdt = _d.c, ndc = _d.n;
+var lcfreq = new u16(19);
+for (var i = 0; i < lclt.length; ++i)
+++lcfreq[lclt[i] & 31];
+for (var i = 0; i < lcdt.length; ++i)
+++lcfreq[lcdt[i] & 31];
+var _e = hTree(lcfreq, 7), lct = _e.t, mlcb = _e.l;
+var nlcc = 19;
+for (; nlcc > 4 && !lct[clim[nlcc - 1]]; --nlcc)
+;
+var flen = (bl + 5) << 3;
+var ftlen = clen(lf, flt) + clen(df, fdt) + eb;
+var dtlen = clen(lf, dlt) + clen(df, ddt) + eb + 14 + 3 * nlcc + clen(lcfreq, lct) + 2 * lcfreq[16] + 3 * lcfreq[17] + 7 * lcfreq[18];
+if (bs >= 0 && flen <= ftlen && flen <= dtlen)
+return wfblk(out, p, dat.subarray(bs, bs + bl));
+var lm, ll, dm, dl;
+wbits(out, p, 1 + (dtlen < ftlen)), p += 2;
+if (dtlen < ftlen) {
+lm = hMap(dlt, mlb, 0), ll = dlt, dm = hMap(ddt, mdb, 0), dl = ddt;
+var llm = hMap(lct, mlcb, 0);
+wbits(out, p, nlc - 257);
+wbits(out, p + 5, ndc - 1);
+wbits(out, p + 10, nlcc - 4);
+p += 14;
+for (var i = 0; i < nlcc; ++i)
+wbits(out, p + 3 * i, lct[clim[i]]);
+p += 3 * nlcc;
+var lcts = [lclt, lcdt];
+for (var it = 0; it < 2; ++it) {
+var clct = lcts[it];
+for (var i = 0; i < clct.length; ++i) {
+var len = clct[i] & 31;
+wbits(out, p, llm[len]), p += lct[len];
+if (len > 15)
+wbits(out, p, (clct[i] >> 5) & 127), p += clct[i] >> 12;
+}
+}
+}
+else {
+lm = flm, ll = flt, dm = fdm, dl = fdt;
+}
+for (var i = 0; i < li; ++i) {
+var sym = syms[i];
+if (sym > 255) {
+var len = (sym >> 18) & 31;
+wbits16(out, p, lm[len + 257]), p += ll[len + 257];
+if (len > 7)
+wbits(out, p, (sym >> 23) & 31), p += fleb[len];
+var dst = sym & 31;
+wbits16(out, p, dm[dst]), p += dl[dst];
+if (dst > 3)
+wbits16(out, p, (sym >> 5) & 8191), p += fdeb[dst];
+}
+else {
+wbits16(out, p, lm[sym]), p += ll[sym];
+}
+}
+wbits16(out, p, lm[256]);
+return p + ll[256];
+};
+var deo = new i32([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]);
+var et = new u8(0);
+var dflt = function (dat, lvl, plvl, pre, post, st) {
+var s = st.z || dat.length;
+var o = new u8(pre + s + 5 * (1 + Math.ceil(s / 7000)) + post);
+var w = o.subarray(pre, o.length - post);
+var lst = st.l;
+var pos = (st.r || 0) & 7;
+if (lvl) {
+if (pos)
+w[0] = st.r >> 3;
+var opt = deo[lvl - 1];
+var n = opt >> 13, c = opt & 8191;
+var msk_1 = (1 << plvl) - 1;
+var prev = st.p || new u16(32768), head = st.h || new u16(msk_1 + 1);
+var bs1_1 = Math.ceil(plvl / 3), bs2_1 = 2 * bs1_1;
+var hsh = function (i) { return (dat[i] ^ (dat[i + 1] << bs1_1) ^ (dat[i + 2] << bs2_1)) & msk_1; };
+var syms = new i32(25000);
+var lf = new u16(288), df = new u16(32);
+var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, wi = st.w || 0, bs = 0;
+for (; i + 2 < s; ++i) {
+var hv = hsh(i);
+var imod = i & 32767, pimod = head[hv];
+prev[imod] = pimod;
+head[hv] = imod;
+if (wi <= i) {
+var rem = s - i;
+if ((lc_1 > 7000 || li > 24576) && (rem > 423 || !lst)) {
+pos = wblk(dat, w, 0, syms, lf, df, eb, li, bs, i - bs, pos);
+li = lc_1 = eb = 0, bs = i;
+for (var j = 0; j < 286; ++j)
+lf[j] = 0;
+for (var j = 0; j < 30; ++j)
+df[j] = 0;
+}
+var l = 2, d = 0, ch_1 = c, dif = imod - pimod & 32767;
+if (rem > 2 && hv == hsh(i - dif)) {
+var maxn = Math.min(n, rem) - 1;
+var maxd = Math.min(32767, i);
+var ml = Math.min(258, rem);
+while (dif <= maxd && --ch_1 && imod != pimod) {
+if (dat[i + l] == dat[i + l - dif]) {
+var nl = 0;
+for (; nl < ml && dat[i + nl] == dat[i + nl - dif]; ++nl)
+;
+if (nl > l) {
+l = nl, d = dif;
+if (nl > maxn)
+break;
+var mmd = Math.min(dif, nl - 2);
+var md = 0;
+for (var j = 0; j < mmd; ++j) {
+var ti = i - dif + j & 32767;
+var pti = prev[ti];
+var cd = ti - pti & 32767;
+if (cd > md)
+md = cd, pimod = ti;
+}
+}
+}
+imod = pimod, pimod = prev[imod];
+dif += imod - pimod & 32767;
+}
+}
+if (d) {
+syms[li++] = 268435456 | (revfl[l] << 18) | revfd[d];
+var lin = revfl[l] & 31, din = revfd[d] & 31;
+eb += fleb[lin] + fdeb[din];
+++lf[257 + lin];
+++df[din];
+wi = i + l;
+++lc_1;
+}
+else {
+syms[li++] = dat[i];
+++lf[dat[i]];
+}
+}
+}
+for (i = Math.max(i, wi); i < s; ++i) {
+syms[li++] = dat[i];
+++lf[dat[i]];
+}
+pos = wblk(dat, w, lst, syms, lf, df, eb, li, bs, i - bs, pos);
+if (!lst) {
+st.r = (pos & 7) | w[(pos / 8) | 0] << 3;
+pos -= 7;
+st.h = head, st.p = prev, st.i = i, st.w = wi;
+}
+}
+else {
+for (var i = st.w || 0; i < s + lst; i += 65535) {
+var e = i + 65535;
+if (e >= s) {
+w[(pos / 8) | 0] = lst;
+e = s;
+}
+pos = wfblk(w, pos + 1, dat.subarray(i, e));
+}
+st.i = s;
+}
+return slc(o, 0, pre + shft(pos) + post);
+};
+var crct = (function () {
+var t = new Int32Array(256);
+for (var i = 0; i < 256; ++i) {
+var c = i, k = 9;
+while (--k)
+c = ((c & 1) && -306674912) ^ (c >>> 1);
+t[i] = c;
+}
+return t;
+})();
+var crc = function () {
+var c = -1;
+return {
+p: function (d) {
+var cr = c;
+for (var i = 0; i < d.length; ++i)
+cr = crct[(cr & 255) ^ d[i]] ^ (cr >>> 8);
+c = cr;
+},
+d: function () { return ~c; }
+};
+};
+var adler = function () {
+var a = 1, b = 0;
+return {
+p: function (d) {
+var n = a, m = b;
+var l = d.length | 0;
+for (var i = 0; i != l;) {
+var e = Math.min(i + 2655, l);
+for (; i < e; ++i)
+m += n += d[i];
+n = (n & 65535) + 15 * (n >> 16), m = (m & 65535) + 15 * (m >> 16);
+}
+a = n, b = m;
+},
+d: function () {
+a %= 65521, b %= 65521;
+return (a & 255) << 24 | (a & 0xFF00) << 8 | (b & 255) << 8 | (b >> 8);
+}
+};
+};
+;
+var dopt = function (dat, opt, pre, post, st) {
+if (!st) {
+st = { l: 1 };
+if (opt.dictionary) {
+var dict = opt.dictionary.subarray(-32768);
+var newDat = new u8(dict.length + dat.length);
+newDat.set(dict);
+newDat.set(dat, dict.length);
+dat = newDat;
+st.w = dict.length;
+}
+}
+return dflt(dat, opt.level == null ? 6 : opt.level, opt.mem == null ? (st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20) : (12 + opt.mem), pre, post, st);
+};
+var mrg = function (a, b) {
+var o = {};
+for (var k in a)
+o[k] = a[k];
+for (var k in b)
+o[k] = b[k];
+return o;
+};
+var wcln = function (fn, fnStr, td) {
+var dt = fn();
+var st = fn.toString();
+var ks = st.slice(st.indexOf('[') + 1, st.lastIndexOf(']')).replace(/\s+/g, '').split(',');
+for (var i = 0; i < dt.length; ++i) {
+var v = dt[i], k = ks[i];
+if (typeof v == 'function') {
+fnStr += ';' + k + '=';
+var st_1 = v.toString();
+if (v.prototype) {
+if (st_1.indexOf('[native code]') != -1) {
+var spInd = st_1.indexOf(' ', 8) + 1;
+fnStr += st_1.slice(spInd, st_1.indexOf('(', spInd));
+}
+else {
+fnStr += st_1;
+for (var t in v.prototype)
+fnStr += ';' + k + '.prototype.' + t + '=' + v.prototype[t].toString();
+}
+}
+else
+fnStr += st_1;
+}
+else
+td[k] = v;
+}
+return fnStr;
+};
+var ch = [];
+var cbfs = function (v) {
+var tl = [];
+for (var k in v) {
+if (v[k].buffer) {
+tl.push((v[k] = new v[k].constructor(v[k])).buffer);
+}
+}
+return tl;
+};
+var wrkr = function (fns, init, id, cb) {
+if (!ch[id]) {
+var fnStr = '', td_1 = {}, m = fns.length - 1;
+for (var i = 0; i < m; ++i)
+fnStr = wcln(fns[i], fnStr, td_1);
+ch[id] = { c: wcln(fns[m], fnStr, td_1), e: td_1 };
+}
+var td = mrg({}, ch[id].e);
+return wk(ch[id].c + ';onmessage=function(e){for(var k in e.data)self[k]=e.data[k];onmessage=' + init.toString() + '}', id, td, cbfs(td), cb);
+};
+var bInflt = function () { return [u8, u16, i32, fleb, fdeb, clim, fl, fd, flrm, fdrm, rev, ec, hMap, max, bits, bits16, shft, slc, err, inflt, inflateSync, pbf, gopt]; };
+var bDflt = function () { return [u8, u16, i32, fleb, fdeb, clim, revfl, revfd, flm, flt, fdm, fdt, rev, deo, et, hMap, wbits, wbits16, hTree, ln, lc, clen, wfblk, wblk, shft, slc, dflt, dopt, deflateSync, pbf]; };
+var gze = function () { return [gzh, gzhl, wbytes, crc, crct]; };
+var guze = function () { return [gzs, gzl]; };
+var zle = function () { return [zlh, wbytes, adler]; };
+var zule = function () { return [zls]; };
+var pbf = function (msg) { return postMessage(msg, [msg.buffer]); };
+var gopt = function (o) { return o && {
+out: o.size && new u8(o.size),
+dictionary: o.dictionary
+}; };
+var cbify = function (dat, opts, fns, init, id, cb) {
+var w = wrkr(fns, init, id, function (err, dat) {
+w.terminate();
+cb(err, dat);
+});
+w.postMessage([dat, opts], opts.consume ? [dat.buffer] : []);
+return function () { w.terminate(); };
+};
+var astrm = function (strm) {
+strm.ondata = function (dat, final) { return postMessage([dat, final], [dat.buffer]); };
+return function (ev) {
+if (ev.data.length) {
+strm.push(ev.data[0], ev.data[1]);
+postMessage([ev.data[0].length]);
+}
+else
+strm.flush();
+};
+};
+var astrmify = function (fns, strm, opts, init, id, flush, ext) {
+var t;
+var w = wrkr(fns, init, id, function (err, dat) {
+if (err)
+w.terminate(), strm.ondata.call(strm, err);
+else if (!Array.isArray(dat))
+ext(dat);
+else if (dat.length == 1) {
+strm.queuedSize -= dat[0];
+if (strm.ondrain)
+strm.ondrain(dat[0]);
+}
+else {
+if (dat[1])
+w.terminate();
+strm.ondata.call(strm, err, dat[0], dat[1]);
+}
+});
+w.postMessage(opts);
+strm.queuedSize = 0;
+strm.push = function (d, f) {
+if (!strm.ondata)
+err(5);
+if (t)
+strm.ondata(err(4, 0, 1), null, !!f);
+strm.queuedSize += d.length;
+w.postMessage([d, t = f], [d.buffer]);
+};
+strm.terminate = function () { w.terminate(); };
+if (flush) {
+strm.flush = function () { w.postMessage([]); };
+}
+};
+var b2 = function (d, b) { return d[b] | (d[b + 1] << 8); };
+var b4 = function (d, b) { return (d[b] | (d[b + 1] << 8) | (d[b + 2] << 16) | (d[b + 3] << 24)) >>> 0; };
+var b8 = function (d, b) { return b4(d, b) + (b4(d, b + 4) * 4294967296); };
+var wbytes = function (d, b, v) {
+for (; v; ++b)
+d[b] = v, v >>>= 8;
+};
+var gzh = function (c, o) {
+var fn = o.filename;
+c[0] = 31, c[1] = 139, c[2] = 8, c[8] = o.level < 2 ? 4 : o.level == 9 ? 2 : 0, c[9] = 3;
+if (o.mtime != 0)
+wbytes(c, 4, Math.floor(new Date(o.mtime || Date.now()) / 1000));
+if (fn) {
+c[3] = 8;
+for (var i = 0; i <= fn.length; ++i)
+c[i + 10] = fn.charCodeAt(i);
+}
+};
+var gzs = function (d) {
+if (d[0] != 31 || d[1] != 139 || d[2] != 8)
+err(6, 'invalid gzip data');
+var flg = d[3];
+var st = 10;
+if (flg & 4)
+st += (d[10] | d[11] << 8) + 2;
+for (var zs = (flg >> 3 & 1) + (flg >> 4 & 1); zs > 0; zs -= !d[st++])
+;
+return st + (flg & 2);
+};
+var gzl = function (d) {
+var l = d.length;
+return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
+};
+var gzhl = function (o) { return 10 + (o.filename ? o.filename.length + 1 : 0); };
+var zlh = function (c, o) {
+var lv = o.level, fl = lv == 0 ? 0 : lv < 6 ? 1 : lv == 9 ? 3 : 2;
+c[0] = 120, c[1] = (fl << 6) | (o.dictionary && 32);
+c[1] |= 31 - ((c[0] << 8) | c[1]) % 31;
+if (o.dictionary) {
+var h = adler();
+h.p(o.dictionary);
+wbytes(c, 2, h.d());
+}
+};
+var zls = function (d, dict) {
+if ((d[0] & 15) != 8 || (d[0] >> 4) > 7 || ((d[0] << 8 | d[1]) % 31))
+err(6, 'invalid zlib data');
+if ((d[1] >> 5 & 1) == +!dict)
+err(6, 'invalid zlib data: ' + (d[1] & 32 ? 'need' : 'unexpected') + ' dictionary');
+return (d[1] >> 3 & 4) + 2;
+};
+function StrmOpt(opts, cb) {
+if (typeof opts == 'function')
+cb = opts, opts = {};
+this.ondata = cb;
+return opts;
+}
+var Deflate = (function () {
+function Deflate(opts, cb) {
+if (typeof opts == 'function')
+cb = opts, opts = {};
+this.ondata = cb;
+this.o = opts || {};
+this.s = { l: 0, i: 32768, w: 32768, z: 32768 };
+this.b = new u8(98304);
+if (this.o.dictionary) {
+var dict = this.o.dictionary.subarray(-32768);
+this.b.set(dict, 32768 - dict.length);
+this.s.i = 32768 - dict.length;
+}
+}
+Deflate.prototype.p = function (c, f) {
+this.ondata(dopt(c, this.o, 0, 0, this.s), f);
+};
+Deflate.prototype.push = function (chunk, final) {
+if (!this.ondata)
+err(5);
+if (this.s.l)
+err(4);
+var endLen = chunk.length + this.s.z;
+if (endLen > this.b.length) {
+if (endLen > 2 * this.b.length - 32768) {
+var newBuf = new u8(endLen & -32768);
+newBuf.set(this.b.subarray(0, this.s.z));
+this.b = newBuf;
+}
+var split = this.b.length - this.s.z;
+this.b.set(chunk.subarray(0, split), this.s.z);
+this.s.z = this.b.length;
+this.p(this.b, false);
+this.b.set(this.b.subarray(-32768));
+this.b.set(chunk.subarray(split), 32768);
+this.s.z = chunk.length - split + 32768;
+this.s.i = 32766, this.s.w = 32768;
+}
+else {
+this.b.set(chunk, this.s.z);
+this.s.z += chunk.length;
+}
+this.s.l = final & 1;
+if (this.s.z > this.s.w + 8191 || final) {
+this.p(this.b, final || false);
+this.s.w = this.s.i, this.s.i -= 2;
+}
+};
+Deflate.prototype.flush = function () {
+if (!this.ondata)
+err(5);
+if (this.s.l)
+err(4);
+this.p(this.b, false);
+this.s.w = this.s.i, this.s.i -= 2;
+};
+return Deflate;
+}());
+var AsyncDeflate = (function () {
+function AsyncDeflate(opts, cb) {
+astrmify([
+bDflt,
+function () { return [astrm, Deflate]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Deflate(ev.data);
+onmessage = astrm(strm);
+}, 6, 1);
+}
+return AsyncDeflate;
+}());
+function deflate(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bDflt,
+], function (ev) { return pbf(deflateSync(ev.data[0], ev.data[1])); }, 0, cb);
+}
+function deflateSync(data, opts) {
+return dopt(data, opts || {}, 0, 0);
+}
+var Inflate = (function () {
+function Inflate(opts, cb) {
+if (typeof opts == 'function')
+cb = opts, opts = {};
+this.ondata = cb;
+var dict = opts && opts.dictionary && opts.dictionary.subarray(-32768);
+this.s = { i: 0, b: dict ? dict.length : 0 };
+this.o = new u8(32768);
+this.p = new u8(0);
+if (dict)
+this.o.set(dict);
+}
+Inflate.prototype.e = function (c) {
+if (!this.ondata)
+err(5);
+if (this.d)
+err(4);
+if (!this.p.length)
+this.p = c;
+else if (c.length) {
+var n = new u8(this.p.length + c.length);
+n.set(this.p), n.set(c, this.p.length), this.p = n;
+}
+};
+Inflate.prototype.c = function (final) {
+this.s.i = +(this.d = final || false);
+var bts = this.s.b;
+var dt = inflt(this.p, this.s, this.o);
+this.ondata(slc(dt, bts, this.s.b), this.d);
+this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
+this.p = slc(this.p, (this.s.p / 8) | 0), this.s.p &= 7;
+};
+Inflate.prototype.push = function (chunk, final) {
+this.e(chunk), this.c(final);
+};
+return Inflate;
+}());
+var AsyncInflate = (function () {
+function AsyncInflate(opts, cb) {
+astrmify([
+bInflt,
+function () { return [astrm, Inflate]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Inflate(ev.data);
+onmessage = astrm(strm);
+}, 7, 0);
+}
+return AsyncInflate;
+}());
+function inflate(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bInflt
+], function (ev) { return pbf(inflateSync(ev.data[0], gopt(ev.data[1]))); }, 1, cb);
+}
+function inflateSync(data, opts) {
+return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
+var Gzip = (function () {
+function Gzip(opts, cb) {
+this.c = crc();
+this.l = 0;
+this.v = 1;
+Deflate.call(this, opts, cb);
+}
+Gzip.prototype.push = function (chunk, final) {
+this.c.p(chunk);
+this.l += chunk.length;
+Deflate.prototype.push.call(this, chunk, final);
+};
+Gzip.prototype.p = function (c, f) {
+var raw = dopt(c, this.o, this.v && gzhl(this.o), f && 8, this.s);
+if (this.v)
+gzh(raw, this.o), this.v = 0;
+if (f)
+wbytes(raw, raw.length - 8, this.c.d()), wbytes(raw, raw.length - 4, this.l);
+this.ondata(raw, f);
+};
+Gzip.prototype.flush = function () {
+Deflate.prototype.flush.call(this);
+};
+return Gzip;
+}());
+var AsyncGzip = (function () {
+function AsyncGzip(opts, cb) {
+astrmify([
+bDflt,
+gze,
+function () { return [astrm, Deflate, Gzip]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Gzip(ev.data);
+onmessage = astrm(strm);
+}, 8, 1);
+}
+return AsyncGzip;
+}());
+function gzip(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bDflt,
+gze,
+function () { return [gzipSync]; }
+], function (ev) { return pbf(gzipSync(ev.data[0], ev.data[1])); }, 2, cb);
+}
+function gzipSync(data, opts) {
+if (!opts)
+opts = {};
+var c = crc(), l = data.length;
+c.p(data);
+var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
+return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
+}
+var Gunzip = (function () {
+function Gunzip(opts, cb) {
+this.v = 1;
+this.r = 0;
+Inflate.call(this, opts, cb);
+}
+Gunzip.prototype.push = function (chunk, final) {
+Inflate.prototype.e.call(this, chunk);
+this.r += chunk.length;
+if (this.v) {
+var p = this.p.subarray(this.v - 1);
+var s = p.length > 3 ? gzs(p) : 4;
+if (s > p.length) {
+if (!final)
+return;
+}
+else if (this.v > 1 && this.onmember) {
+this.onmember(this.r - p.length);
+}
+this.p = p.subarray(s), this.v = 0;
+}
+Inflate.prototype.c.call(this, final);
+if (this.s.f && !this.s.l && !final) {
+this.v = shft(this.s.p) + 9;
+this.s = { i: 0 };
+this.o = new u8(0);
+this.push(new u8(0), final);
+}
+};
+return Gunzip;
+}());
+var AsyncGunzip = (function () {
+function AsyncGunzip(opts, cb) {
+var _this = this;
+astrmify([
+bInflt,
+guze,
+function () { return [astrm, Inflate, Gunzip]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Gunzip(ev.data);
+strm.onmember = function (offset) { return postMessage(offset); };
+onmessage = astrm(strm);
+}, 9, 0, function (offset) { return _this.onmember && _this.onmember(offset); });
+}
+return AsyncGunzip;
+}());
+function gunzip(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bInflt,
+guze,
+function () { return [gunzipSync]; }
+], function (ev) { return pbf(gunzipSync(ev.data[0], ev.data[1])); }, 3, cb);
+}
+function gunzipSync(data, opts) {
+var st = gzs(data);
+if (st + 8 > data.length)
+err(6, 'invalid gzip data');
+return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
+}
+var Zlib = (function () {
+function Zlib(opts, cb) {
+this.c = adler();
+this.v = 1;
+Deflate.call(this, opts, cb);
+}
+Zlib.prototype.push = function (chunk, final) {
+this.c.p(chunk);
+Deflate.prototype.push.call(this, chunk, final);
+};
+Zlib.prototype.p = function (c, f) {
+var raw = dopt(c, this.o, this.v && (this.o.dictionary ? 6 : 2), f && 4, this.s);
+if (this.v)
+zlh(raw, this.o), this.v = 0;
+if (f)
+wbytes(raw, raw.length - 4, this.c.d());
+this.ondata(raw, f);
+};
+Zlib.prototype.flush = function () {
+Deflate.prototype.flush.call(this);
+};
+return Zlib;
+}());
+var AsyncZlib = (function () {
+function AsyncZlib(opts, cb) {
+astrmify([
+bDflt,
+zle,
+function () { return [astrm, Deflate, Zlib]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Zlib(ev.data);
+onmessage = astrm(strm);
+}, 10, 1);
+}
+return AsyncZlib;
+}());
+function zlib(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bDflt,
+zle,
+function () { return [zlibSync]; }
+], function (ev) { return pbf(zlibSync(ev.data[0], ev.data[1])); }, 4, cb);
+}
+function zlibSync(data, opts) {
+if (!opts)
+opts = {};
+var a = adler();
+a.p(data);
+var d = dopt(data, opts, opts.dictionary ? 6 : 2, 4);
+return zlh(d, opts), wbytes(d, d.length - 4, a.d()), d;
+}
+var Unzlib = (function () {
+function Unzlib(opts, cb) {
+Inflate.call(this, opts, cb);
+this.v = opts && opts.dictionary ? 2 : 1;
+}
+Unzlib.prototype.push = function (chunk, final) {
+Inflate.prototype.e.call(this, chunk);
+if (this.v) {
+if (this.p.length < 6 && !final)
+return;
+this.p = this.p.subarray(zls(this.p, this.v - 1)), this.v = 0;
+}
+if (final) {
+if (this.p.length < 4)
+err(6, 'invalid zlib data');
+this.p = this.p.subarray(0, -4);
+}
+Inflate.prototype.c.call(this, final);
+};
+return Unzlib;
+}());
+var AsyncUnzlib = (function () {
+function AsyncUnzlib(opts, cb) {
+astrmify([
+bInflt,
+zule,
+function () { return [astrm, Inflate, Unzlib]; }
+], this, StrmOpt.call(this, opts, cb), function (ev) {
+var strm = new Unzlib(ev.data);
+onmessage = astrm(strm);
+}, 11, 0);
+}
+return AsyncUnzlib;
+}());
+function unzlib(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return cbify(data, opts, [
+bInflt,
+zule,
+function () { return [unzlibSync]; }
+], function (ev) { return pbf(unzlibSync(ev.data[0], gopt(ev.data[1]))); }, 5, cb);
+}
+function unzlibSync(data, opts) {
+return inflt(data.subarray(zls(data, opts && opts.dictionary), -4), { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
+var Decompress = (function () {
+function Decompress(opts, cb) {
+this.o = StrmOpt.call(this, opts, cb) || {};
+this.G = Gunzip;
+this.I = Inflate;
+this.Z = Unzlib;
+}
+Decompress.prototype.i = function () {
+var _this = this;
+this.s.ondata = function (dat, final) {
+_this.ondata(dat, final);
+};
+};
+Decompress.prototype.push = function (chunk, final) {
+if (!this.ondata)
+err(5);
+if (!this.s) {
+if (this.p && this.p.length) {
+var n = new u8(this.p.length + chunk.length);
+n.set(this.p), n.set(chunk, this.p.length);
+}
+else
+this.p = chunk;
+if (this.p.length > 2) {
+this.s = (this.p[0] == 31 && this.p[1] == 139 && this.p[2] == 8)
+? new this.G(this.o)
+: ((this.p[0] & 15) != 8 || (this.p[0] >> 4) > 7 || ((this.p[0] << 8 | this.p[1]) % 31))
+? new this.I(this.o)
+: new this.Z(this.o);
+this.i();
+this.s.push(this.p, final);
+this.p = null;
+}
+}
+else
+this.s.push(chunk, final);
+};
+return Decompress;
+}());
+var AsyncDecompress = (function () {
+function AsyncDecompress(opts, cb) {
+Decompress.call(this, opts, cb);
+this.queuedSize = 0;
+this.G = AsyncGunzip;
+this.I = AsyncInflate;
+this.Z = AsyncUnzlib;
+}
+AsyncDecompress.prototype.i = function () {
+var _this = this;
+this.s.ondata = function (err, dat, final) {
+_this.ondata(err, dat, final);
+};
+this.s.ondrain = function (size) {
+_this.queuedSize -= size;
+if (_this.ondrain)
+_this.ondrain(size);
+};
+};
+AsyncDecompress.prototype.push = function (chunk, final) {
+this.queuedSize += chunk.length;
+Decompress.prototype.push.call(this, chunk, final);
+};
+return AsyncDecompress;
+}());
+function decompress(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+return (data[0] == 31 && data[1] == 139 && data[2] == 8)
+? gunzip(data, opts, cb)
+: ((data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] << 8 | data[1]) % 31))
+? inflate(data, opts, cb)
+: unzlib(data, opts, cb);
+}
+function decompressSync(data, opts) {
+return (data[0] == 31 && data[1] == 139 && data[2] == 8)
+? gunzipSync(data, opts)
+: ((data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] << 8 | data[1]) % 31))
+? inflateSync(data, opts)
+: unzlibSync(data, opts);
+}
+var fltn = function (d, p, t, o) {
+for (var k in d) {
+var val = d[k], n = p + k, op = o;
+if (Array.isArray(val))
+op = mrg(o, val[1]), val = val[0];
+if (val instanceof u8)
+t[n] = [val, op];
+else {
+t[n += '/'] = [new u8(0), op];
+fltn(val, n, t, o);
+}
+}
+};
+var te = typeof TextEncoder != 'undefined' && new TextEncoder();
+var td = typeof TextDecoder != 'undefined' && new TextDecoder();
+var tds = 0;
+try {
+td.decode(et, { stream: true });
+tds = 1;
+}
+catch (e) { }
+var dutf8 = function (d) {
+for (var r = '', i = 0;;) {
+var c = d[i++];
+var eb = (c > 127) + (c > 223) + (c > 239);
+if (i + eb > d.length)
+return { s: r, r: slc(d, i - 1) };
+if (!eb)
+r += String.fromCharCode(c);
+else if (eb == 3) {
+c = ((c & 15) << 18 | (d[i++] & 63) << 12 | (d[i++] & 63) << 6 | (d[i++] & 63)) - 65536,
+r += String.fromCharCode(55296 | (c >> 10), 56320 | (c & 1023));
+}
+else if (eb & 1)
+r += String.fromCharCode((c & 31) << 6 | (d[i++] & 63));
+else
+r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | (d[i++] & 63));
+}
+};
+var DecodeUTF8 = (function () {
+function DecodeUTF8(cb) {
+this.ondata = cb;
+if (tds)
+this.t = new TextDecoder();
+else
+this.p = et;
+}
+DecodeUTF8.prototype.push = function (chunk, final) {
+if (!this.ondata)
+err(5);
+final = !!final;
+if (this.t) {
+this.ondata(this.t.decode(chunk, { stream: true }), final);
+if (final) {
+if (this.t.decode().length)
+err(8);
+this.t = null;
+}
+return;
+}
+if (!this.p)
+err(4);
+var dat = new u8(this.p.length + chunk.length);
+dat.set(this.p);
+dat.set(chunk, this.p.length);
+var _a = dutf8(dat), s = _a.s, r = _a.r;
+if (final) {
+if (r.length)
+err(8);
+this.p = null;
+}
+else
+this.p = r;
+this.ondata(s, final);
+};
+return DecodeUTF8;
+}());
+var EncodeUTF8 = (function () {
+function EncodeUTF8(cb) {
+this.ondata = cb;
+}
+EncodeUTF8.prototype.push = function (chunk, final) {
+if (!this.ondata)
+err(5);
+if (this.d)
+err(4);
+this.ondata(strToU8(chunk), this.d = final || false);
+};
+return EncodeUTF8;
+}());
+function strToU8(str, latin1) {
+if (latin1) {
+var ar_1 = new u8(str.length);
+for (var i = 0; i < str.length; ++i)
+ar_1[i] = str.charCodeAt(i);
+return ar_1;
+}
+if (te)
+return te.encode(str);
+var l = str.length;
+var ar = new u8(str.length + (str.length >> 1));
+var ai = 0;
+var w = function (v) { ar[ai++] = v; };
+for (var i = 0; i < l; ++i) {
+if (ai + 5 > ar.length) {
+var n = new u8(ai + 8 + ((l - i) << 1));
+n.set(ar);
+ar = n;
+}
+var c = str.charCodeAt(i);
+if (c < 128 || latin1)
+w(c);
+else if (c < 2048)
+w(192 | (c >> 6)), w(128 | (c & 63));
+else if (c > 55295 && c < 57344)
+c = 65536 + (c & 1023 << 10) | (str.charCodeAt(++i) & 1023),
+w(240 | (c >> 18)), w(128 | ((c >> 12) & 63)), w(128 | ((c >> 6) & 63)), w(128 | (c & 63));
+else
+w(224 | (c >> 12)), w(128 | ((c >> 6) & 63)), w(128 | (c & 63));
+}
+return slc(ar, 0, ai);
+}
+function strFromU8(dat, latin1) {
+if (latin1) {
+var r = '';
+for (var i = 0; i < dat.length; i += 16384)
+r += String.fromCharCode.apply(null, dat.subarray(i, i + 16384));
+return r;
+}
+else if (td) {
+return td.decode(dat);
+}
+else {
+var _a = dutf8(dat), s = _a.s, r = _a.r;
+if (r.length)
+err(8);
+return s;
+}
+}
+;
+var dbf = function (l) { return l == 1 ? 3 : l < 6 ? 2 : l == 9 ? 1 : 0; };
+var slzh = function (d, b) { return b + 30 + b2(d, b + 26) + b2(d, b + 28); };
+var zh = function (d, b, z) {
+var fnl = b2(d, b + 28), fn = strFromU8(d.subarray(b + 46, b + 46 + fnl), !(b2(d, b + 8) & 2048)), es = b + 46 + fnl, bs = b4(d, b + 20);
+var _a = z && bs == 4294967295 ? z64e(d, es) : [bs, b4(d, b + 24), b4(d, b + 42)], sc = _a[0], su = _a[1], off = _a[2];
+return [b2(d, b + 10), sc, su, fn, es + b2(d, b + 30) + b2(d, b + 32), off];
+};
+var z64e = function (d, b) {
+for (; b2(d, b) != 1; b += 4 + b2(d, b + 2))
+;
+return [b8(d, b + 12), b8(d, b + 4), b8(d, b + 20)];
+};
+var exfl = function (ex) {
+var le = 0;
+if (ex) {
+for (var k in ex) {
+var l = ex[k].length;
+if (l > 65535)
+err(9);
+le += l + 4;
+}
+}
+return le;
+};
+var wzh = function (d, b, f, fn, u, c, ce, co) {
+var fl = fn.length, ex = f.extra, col = co && co.length;
+var exl = exfl(ex);
+wbytes(d, b, ce != null ? 0x2014B50 : 0x4034B50), b += 4;
+if (ce != null)
+d[b++] = 20, d[b++] = f.os;
+d[b] = 20, b += 2;
+d[b++] = (f.flag << 1) | (c < 0 && 8), d[b++] = u && 8;
+d[b++] = f.compression & 255, d[b++] = f.compression >> 8;
+var dt = new Date(f.mtime == null ? Date.now() : f.mtime), y = dt.getFullYear() - 1980;
+if (y < 0 || y > 119)
+err(10);
+wbytes(d, b, (y << 25) | ((dt.getMonth() + 1) << 21) | (dt.getDate() << 16) | (dt.getHours() << 11) | (dt.getMinutes() << 5) | (dt.getSeconds() >> 1)), b += 4;
+if (c != -1) {
+wbytes(d, b, f.crc);
+wbytes(d, b + 4, c < 0 ? -c - 2 : c);
+wbytes(d, b + 8, f.size);
+}
+wbytes(d, b + 12, fl);
+wbytes(d, b + 14, exl), b += 16;
+if (ce != null) {
+wbytes(d, b, col);
+wbytes(d, b + 6, f.attrs);
+wbytes(d, b + 10, ce), b += 14;
+}
+d.set(fn, b);
+b += fl;
+if (exl) {
+for (var k in ex) {
+var exf = ex[k], l = exf.length;
+wbytes(d, b, +k);
+wbytes(d, b + 2, l);
+d.set(exf, b + 4), b += 4 + l;
+}
+}
+if (col)
+d.set(co, b), b += col;
+return b;
+};
+var wzf = function (o, b, c, d, e) {
+wbytes(o, b, 0x6054B50);
+wbytes(o, b + 8, c);
+wbytes(o, b + 10, c);
+wbytes(o, b + 12, d);
+wbytes(o, b + 16, e);
+};
+var ZipPassThrough = (function () {
+function ZipPassThrough(filename) {
+this.filename = filename;
+this.c = crc();
+this.size = 0;
+this.compression = 0;
+}
+ZipPassThrough.prototype.process = function (chunk, final) {
+this.ondata(null, chunk, final);
+};
+ZipPassThrough.prototype.push = function (chunk, final) {
+if (!this.ondata)
+err(5);
+this.c.p(chunk);
+this.size += chunk.length;
+if (final)
+this.crc = this.c.d();
+this.process(chunk, final || false);
+};
+return ZipPassThrough;
+}());
+var ZipDeflate = (function () {
+function ZipDeflate(filename, opts) {
+var _this = this;
+if (!opts)
+opts = {};
+ZipPassThrough.call(this, filename);
+this.d = new Deflate(opts, function (dat, final) {
+_this.ondata(null, dat, final);
+});
+this.compression = 8;
+this.flag = dbf(opts.level);
+}
+ZipDeflate.prototype.process = function (chunk, final) {
+try {
+this.d.push(chunk, final);
+}
+catch (e) {
+this.ondata(e, null, final);
+}
+};
+ZipDeflate.prototype.push = function (chunk, final) {
+ZipPassThrough.prototype.push.call(this, chunk, final);
+};
+return ZipDeflate;
+}());
+var AsyncZipDeflate = (function () {
+function AsyncZipDeflate(filename, opts) {
+var _this = this;
+if (!opts)
+opts = {};
+ZipPassThrough.call(this, filename);
+this.d = new AsyncDeflate(opts, function (err, dat, final) {
+_this.ondata(err, dat, final);
+});
+this.compression = 8;
+this.flag = dbf(opts.level);
+this.terminate = this.d.terminate;
+}
+AsyncZipDeflate.prototype.process = function (chunk, final) {
+this.d.push(chunk, final);
+};
+AsyncZipDeflate.prototype.push = function (chunk, final) {
+ZipPassThrough.prototype.push.call(this, chunk, final);
+};
+return AsyncZipDeflate;
+}());
+var Zip = (function () {
+function Zip(cb) {
+this.ondata = cb;
+this.u = [];
+this.d = 1;
+}
+Zip.prototype.add = function (file) {
+var _this = this;
+if (!this.ondata)
+err(5);
+if (this.d & 2)
+this.ondata(err(4 + (this.d & 1) * 8, 0, 1), null, false);
+else {
+var f = strToU8(file.filename), fl_1 = f.length;
+var com = file.comment, o = com && strToU8(com);
+var u = fl_1 != file.filename.length || (o && (com.length != o.length));
+var hl_1 = fl_1 + exfl(file.extra) + 30;
+if (fl_1 > 65535)
+this.ondata(err(11, 0, 1), null, false);
+var header = new u8(hl_1);
+wzh(header, 0, file, f, u, -1);
+var chks_1 = [header];
+var pAll_1 = function () {
+for (var _i = 0, chks_2 = chks_1; _i < chks_2.length; _i++) {
+var chk = chks_2[_i];
+_this.ondata(null, chk, false);
+}
+chks_1 = [];
+};
+var tr_1 = this.d;
+this.d = 0;
+var ind_1 = this.u.length;
+var uf_1 = mrg(file, {
+f: f,
+u: u,
+o: o,
+t: function () {
+if (file.terminate)
+file.terminate();
+},
+r: function () {
+pAll_1();
+if (tr_1) {
+var nxt = _this.u[ind_1 + 1];
+if (nxt)
+nxt.r();
+else
+_this.d = 1;
+}
+tr_1 = 1;
+}
+});
+var cl_1 = 0;
+file.ondata = function (err, dat, final) {
+if (err) {
+_this.ondata(err, dat, final);
+_this.terminate();
+}
+else {
+cl_1 += dat.length;
+chks_1.push(dat);
+if (final) {
+var dd = new u8(16);
+wbytes(dd, 0, 0x8074B50);
+wbytes(dd, 4, file.crc);
+wbytes(dd, 8, cl_1);
+wbytes(dd, 12, file.size);
+chks_1.push(dd);
+uf_1.c = cl_1, uf_1.b = hl_1 + cl_1 + 16, uf_1.crc = file.crc, uf_1.size = file.size;
+if (tr_1)
+uf_1.r();
+tr_1 = 1;
+}
+else if (tr_1)
+pAll_1();
+}
+};
+this.u.push(uf_1);
+}
+};
+Zip.prototype.end = function () {
+var _this = this;
+if (this.d & 2) {
+this.ondata(err(4 + (this.d & 1) * 8, 0, 1), null, true);
+return;
+}
+if (this.d)
+this.e();
+else
+this.u.push({
+r: function () {
+if (!(_this.d & 1))
+return;
+_this.u.splice(-1, 1);
+_this.e();
+},
+t: function () { }
+});
+this.d = 3;
+};
+Zip.prototype.e = function () {
+var bt = 0, l = 0, tl = 0;
+for (var _i = 0, _a = this.u; _i < _a.length; _i++) {
+var f = _a[_i];
+tl += 46 + f.f.length + exfl(f.extra) + (f.o ? f.o.length : 0);
+}
+var out = new u8(tl + 22);
+for (var _b = 0, _c = this.u; _b < _c.length; _b++) {
+var f = _c[_b];
+wzh(out, bt, f, f.f, f.u, -f.c - 2, l, f.o);
+bt += 46 + f.f.length + exfl(f.extra) + (f.o ? f.o.length : 0), l += f.b;
+}
+wzf(out, bt, this.u.length, tl, l);
+this.ondata(null, out, true);
+this.d = 2;
+};
+Zip.prototype.terminate = function () {
+for (var _i = 0, _a = this.u; _i < _a.length; _i++) {
+var f = _a[_i];
+f.t();
+}
+this.d = 2;
+};
+return Zip;
+}());
+function zip(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+var r = {};
+fltn(data, '', r, opts);
+var k = Object.keys(r);
+var lft = k.length, o = 0, tot = 0;
+var slft = lft, files = new Array(lft);
+var term = [];
+var tAll = function () {
+for (var i = 0; i < term.length; ++i)
+term[i]();
+};
+var cbd = function (a, b) {
+mt(function () { cb(a, b); });
+};
+mt(function () { cbd = cb; });
+var cbf = function () {
+var out = new u8(tot + 22), oe = o, cdl = tot - o;
+tot = 0;
+for (var i = 0; i < slft; ++i) {
+var f = files[i];
+try {
+var l = f.c.length;
+wzh(out, tot, f, f.f, f.u, l);
+var badd = 30 + f.f.length + exfl(f.extra);
+var loc = tot + badd;
+out.set(f.c, loc);
+wzh(out, o, f, f.f, f.u, l, tot, f.m), o += 16 + badd + (f.m ? f.m.length : 0), tot = loc + l;
+}
+catch (e) {
+return cbd(e, null);
+}
+}
+wzf(out, o, files.length, cdl, oe);
+cbd(null, out);
+};
+if (!lft)
+cbf();
+var _loop_1 = function (i) {
+var fn = k[i];
+var _a = r[fn], file = _a[0], p = _a[1];
+var c = crc(), size = file.length;
+c.p(file);
+var f = strToU8(fn), s = f.length;
+var com = p.comment, m = com && strToU8(com), ms = m && m.length;
+var exl = exfl(p.extra);
+var compression = p.level == 0 ? 0 : 8;
+var cbl = function (e, d) {
+if (e) {
+tAll();
+cbd(e, null);
+}
+else {
+var l = d.length;
+files[i] = mrg(p, {
+size: size,
+crc: c.d(),
+c: d,
+f: f,
+m: m,
+u: s != fn.length || (m && (com.length != ms)),
+compression: compression
+});
+o += 30 + s + exl + l;
+tot += 76 + 2 * (s + exl) + (ms || 0) + l;
+if (!--lft)
+cbf();
+}
+};
+if (s > 65535)
+cbl(err(11, 0, 1), null);
+if (!compression)
+cbl(null, file);
+else if (size < 160000) {
+try {
+cbl(null, deflateSync(file, p));
+}
+catch (e) {
+cbl(e, null);
+}
+}
+else
+term.push(deflate(file, p, cbl));
+};
+for (var i = 0; i < slft; ++i) {
+_loop_1(i);
+}
+return tAll;
+}
+function zipSync(data, opts) {
+if (!opts)
+opts = {};
+var r = {};
+var files = [];
+fltn(data, '', r, opts);
+var o = 0;
+var tot = 0;
+for (var fn in r) {
+var _a = r[fn], file = _a[0], p = _a[1];
+var compression = p.level == 0 ? 0 : 8;
+var f = strToU8(fn), s = f.length;
+var com = p.comment, m = com && strToU8(com), ms = m && m.length;
+var exl = exfl(p.extra);
+if (s > 65535)
+err(11);
+var d = compression ? deflateSync(file, p) : file, l = d.length;
+var c = crc();
+c.p(file);
+files.push(mrg(p, {
+size: file.length,
+crc: c.d(),
+c: d,
+f: f,
+m: m,
+u: s != fn.length || (m && (com.length != ms)),
+o: o,
+compression: compression
+}));
+o += 30 + s + exl + l;
+tot += 76 + 2 * (s + exl) + (ms || 0) + l;
+}
+var out = new u8(tot + 22), oe = o, cdl = tot - o;
+for (var i = 0; i < files.length; ++i) {
+var f = files[i];
+wzh(out, f.o, f, f.f, f.u, f.c.length);
+var badd = 30 + f.f.length + exfl(f.extra);
+out.set(f.c, f.o + badd);
+wzh(out, o, f, f.f, f.u, f.c.length, f.o, f.m), o += 16 + badd + (f.m ? f.m.length : 0);
+}
+wzf(out, o, files.length, cdl, oe);
+return out;
+}
+var UnzipPassThrough = (function () {
+function UnzipPassThrough() {
+}
+UnzipPassThrough.prototype.push = function (data, final) {
+this.ondata(null, data, final);
+};
+UnzipPassThrough.compression = 0;
+return UnzipPassThrough;
+}());
+var UnzipInflate = (function () {
+function UnzipInflate() {
+var _this = this;
+this.i = new Inflate(function (dat, final) {
+_this.ondata(null, dat, final);
+});
+}
+UnzipInflate.prototype.push = function (data, final) {
+try {
+this.i.push(data, final);
+}
+catch (e) {
+this.ondata(e, null, final);
+}
+};
+UnzipInflate.compression = 8;
+return UnzipInflate;
+}());
+var AsyncUnzipInflate = (function () {
+function AsyncUnzipInflate(_, sz) {
+var _this = this;
+if (sz < 320000) {
+this.i = new Inflate(function (dat, final) {
+_this.ondata(null, dat, final);
+});
+}
+else {
+this.i = new AsyncInflate(function (err, dat, final) {
+_this.ondata(err, dat, final);
+});
+this.terminate = this.i.terminate;
+}
+}
+AsyncUnzipInflate.prototype.push = function (data, final) {
+if (this.i.terminate)
+data = slc(data, 0);
+this.i.push(data, final);
+};
+AsyncUnzipInflate.compression = 8;
+return AsyncUnzipInflate;
+}());
+var Unzip = (function () {
+function Unzip(cb) {
+this.onfile = cb;
+this.k = [];
+this.o = {
+0: UnzipPassThrough
+};
+this.p = et;
+}
+Unzip.prototype.push = function (chunk, final) {
+var _this = this;
+if (!this.onfile)
+err(5);
+if (!this.p)
+err(4);
+if (this.c > 0) {
+var len = Math.min(this.c, chunk.length);
+var toAdd = chunk.subarray(0, len);
+this.c -= len;
+if (this.d)
+this.d.push(toAdd, !this.c);
+else
+this.k[0].push(toAdd);
+chunk = chunk.subarray(len);
+if (chunk.length)
+return this.push(chunk, final);
+}
+else {
+var f = 0, i = 0, is = void 0, buf = void 0;
+if (!this.p.length)
+buf = chunk;
+else if (!chunk.length)
+buf = this.p;
+else {
+buf = new u8(this.p.length + chunk.length);
+buf.set(this.p), buf.set(chunk, this.p.length);
+}
+var l = buf.length, oc = this.c, add = oc && this.d;
+var _loop_2 = function () {
+var _a;
+var sig = b4(buf, i);
+if (sig == 0x4034B50) {
+f = 1, is = i;
+this_1.d = null;
+this_1.c = 0;
+var bf = b2(buf, i + 6), cmp_1 = b2(buf, i + 8), u = bf & 2048, dd = bf & 8, fnl = b2(buf, i + 26), es = b2(buf, i + 28);
+if (l > i + 30 + fnl + es) {
+var chks_3 = [];
+this_1.k.unshift(chks_3);
+f = 2;
+var sc_1 = b4(buf, i + 18), su_1 = b4(buf, i + 22);
+var fn_1 = strFromU8(buf.subarray(i + 30, i += 30 + fnl), !u);
+if (sc_1 == 4294967295) {
+_a = dd ? [-2] : z64e(buf, i), sc_1 = _a[0], su_1 = _a[1];
+}
+else if (dd)
+sc_1 = -1;
+i += es;
+this_1.c = sc_1;
+var d_1;
+var file_1 = {
+name: fn_1,
+compression: cmp_1,
+start: function () {
+if (!file_1.ondata)
+err(5);
+if (!sc_1)
+file_1.ondata(null, et, true);
+else {
+var ctr = _this.o[cmp_1];
+if (!ctr)
+file_1.ondata(err(14, 'unknown compression type ' + cmp_1, 1), null, false);
+d_1 = sc_1 < 0 ? new ctr(fn_1) : new ctr(fn_1, sc_1, su_1);
+d_1.ondata = function (err, dat, final) { file_1.ondata(err, dat, final); };
+for (var _i = 0, chks_4 = chks_3; _i < chks_4.length; _i++) {
+var dat = chks_4[_i];
+d_1.push(dat, false);
+}
+if (_this.k[0] == chks_3 && _this.c)
+_this.d = d_1;
+else
+d_1.push(et, true);
+}
+},
+terminate: function () {
+if (d_1 && d_1.terminate)
+d_1.terminate();
+}
+};
+if (sc_1 >= 0)
+file_1.size = sc_1, file_1.originalSize = su_1;
+this_1.onfile(file_1);
+}
+return "break";
+}
+else if (oc) {
+if (sig == 0x8074B50) {
+is = i += 12 + (oc == -2 && 8), f = 3, this_1.c = 0;
+return "break";
+}
+else if (sig == 0x2014B50) {
+is = i -= 4, f = 3, this_1.c = 0;
+return "break";
+}
+}
+};
+var this_1 = this;
+for (; i < l - 4; ++i) {
+var state_1 = _loop_2();
+if (state_1 === "break")
+break;
+}
+this.p = et;
+if (oc < 0) {
+var dat = f ? buf.subarray(0, is - 12 - (oc == -2 && 8) - (b4(buf, is - 16) == 0x8074B50 && 4)) : buf.subarray(0, i);
+if (add)
+add.push(dat, !!f);
+else
+this.k[+(f == 2)].push(dat);
+}
+if (f & 2)
+return this.push(buf.subarray(i), final);
+this.p = buf.subarray(i);
+}
+if (final) {
+if (this.c)
+err(13);
+this.p = null;
+}
+};
+Unzip.prototype.register = function (decoder) {
+this.o[decoder.compression] = decoder;
+};
+return Unzip;
+}());
+var mt = typeof queueMicrotask == 'function' ? queueMicrotask : typeof setTimeout == 'function' ? setTimeout : function (fn) { fn(); };
+function unzip(data, opts, cb) {
+if (!cb)
+cb = opts, opts = {};
+if (typeof cb != 'function')
+err(7);
+var term = [];
+var tAll = function () {
+for (var i = 0; i < term.length; ++i)
+term[i]();
+};
+var files = {};
+var cbd = function (a, b) {
+mt(function () { cb(a, b); });
+};
+mt(function () { cbd = cb; });
+var e = data.length - 22;
+for (; b4(data, e) != 0x6054B50; --e) {
+if (!e || data.length - e > 65558) {
+cbd(err(13, 0, 1), null);
+return tAll;
+}
+}
+;
+var lft = b2(data, e + 8);
+if (lft) {
+var c = lft;
+var o = b4(data, e + 16);
+var z = o == 4294967295 || c == 65535;
+if (z) {
+var ze = b4(data, e - 12);
+z = b4(data, ze) == 0x6064B50;
+if (z) {
+c = lft = b4(data, ze + 32);
+o = b4(data, ze + 48);
+}
+}
+var fltr = opts && opts.filter;
+var _loop_3 = function (i) {
+var _a = zh(data, o, z), c_1 = _a[0], sc = _a[1], su = _a[2], fn = _a[3], no = _a[4], off = _a[5], b = slzh(data, off);
+o = no;
+var cbl = function (e, d) {
+if (e) {
+tAll();
+cbd(e, null);
+}
+else {
+if (d)
+files[fn] = d;
+if (!--lft)
+cbd(null, files);
+}
+};
+if (!fltr || fltr({
+name: fn,
+size: sc,
+originalSize: su,
+compression: c_1
+})) {
+if (!c_1)
+cbl(null, slc(data, b, b + sc));
+else if (c_1 == 8) {
+var infl = data.subarray(b, b + sc);
+if (su < 524288 || sc > 0.8 * su) {
+try {
+cbl(null, inflateSync(infl, { out: new u8(su) }));
+}
+catch (e) {
+cbl(e, null);
+}
+}
+else
+term.push(inflate(infl, { size: su }, cbl));
+}
+else
+cbl(err(14, 'unknown compression type ' + c_1, 1), null);
+}
+else
+cbl(null, null);
+};
+for (var i = 0; i < c; ++i) {
+_loop_3(i);
+}
+}
+else
+cbd(null, {});
+return tAll;
+}
+function unzipSync(data, opts) {
+var files = {};
+var e = data.length - 22;
+for (; b4(data, e) != 0x6054B50; --e) {
+if (!e || data.length - e > 65558)
+err(13);
+}
+;
+var c = b2(data, e + 8);
+if (!c)
+return {};
+var o = b4(data, e + 16);
+var z = o == 4294967295 || c == 65535;
+if (z) {
+var ze = b4(data, e - 12);
+z = b4(data, ze) == 0x6064B50;
+if (z) {
+c = b4(data, ze + 32);
+o = b4(data, ze + 48);
+}
+}
+var fltr = opts && opts.filter;
+for (var i = 0; i < c; ++i) {
+var _a = zh(data, o, z), c_2 = _a[0], sc = _a[1], su = _a[2], fn = _a[3], no = _a[4], off = _a[5], b = slzh(data, off);
+o = no;
+if (!fltr || fltr({
+name: fn,
+size: sc,
+originalSize: su,
+compression: c_2
+})) {
+if (!c_2)
+files[fn] = slc(data, b, b + sc);
+else if (c_2 == 8)
+files[fn] = inflateSync(data.subarray(b, b + sc), { out: new u8(su) });
+else
+err(14, 'unknown compression type ' + c_2);
+}
+}
+return files;
+}
+};
+__defs['src/io/splat-formats.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'readPlyHeader', () => readPlyHeader);
+__def(__exports, 'parseSplatPLY', () => parseSplatPLY);
+__def(__exports, 'parseCompressedPLY', () => parseCompressedPLY);
+__def(__exports, 'parseSplatFile', () => parseSplatFile);
+const THREE = __req('vendor/three/build/three.module.js');
+const { initSplat } = __req('src/points/splat-tools.js');
+const SH0 = 0.28209479177387814;
+const MAX_SPLATS = 1500000;
+const PLY_SIZE = { float: 4, float32: 4, double: 8, float64: 8, uchar: 1, uint8: 1, char: 1, int8: 1, ushort: 2, uint16: 2, short: 2, int16: 2, uint: 4, uint32: 4, int: 4, int32: 4 };
+function readPlyHeader(buf) {
+const bytes = new Uint8Array(buf);
+const text = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 65536)));
+const endIdx = text.indexOf('end_header');
+if (endIdx < 0) return null;
+const header = text.slice(0, endIdx);
+if (!/format\s+binary_little_endian/.test(header)) return null;
+const elements = [];
+let cur = null;
+for (const line of header.split(/\r?\n/)) {
+const t = line.trim().split(/\s+/);
+if (t[0] === 'element') {
+cur = { name: t[1], count: parseInt(t[2], 10) || 0, props: [], stride: 0, start: 0 };
+elements.push(cur);
+} else if (t[0] === 'property' && cur) {
+if (t[1] === 'list') return null;
+cur.props.push({ type: t[1], name: t[2], off: cur.stride });
+cur.stride += PLY_SIZE[t[1]] || 4;
+}
+}
+let at = text.indexOf('\n', endIdx) + 1;
+for (const e of elements) {
+e.start = at;
+e.map = Object.fromEntries(e.props.map((p) => [p.name, p]));
+at += e.count * e.stride;
+}
+return { header, elements, el: (name) => elements.find((e) => e.name === name) };
+}
+function plyReader(buf, e) {
+const dv = new DataView(buf, e.start);
+const s = e.stride;
+return (p, i) => {
+const o = i * s + p.off;
+switch (p.type) {
+case 'double':
+case 'float64':
+return dv.getFloat64(o, true);
+case 'uchar':
+case 'uint8':
+return dv.getUint8(o);
+case 'uint':
+case 'uint32':
+return dv.getUint32(o, true);
+default:
+return dv.getFloat32(o, true);
+}
+};
+}
+function sampler(count) {
+const n = Math.min(count, MAX_SPLATS);
+const step = count / n;
+return { n, at: (k) => Math.min(count - 1, Math.floor(k * step)) };
+}
+function rawArrays(n, withNormals) {
+return { n, pos: new Float32Array(n * 3), col: new Float32Array(n * 3), op: new Float32Array(n), rot: new Float32Array(n * 4), scale: new Float32Array(n * 3), nrm: withNormals ? new Float32Array(n * 3) : null, hasShape: true };
+}
+function parseSplatPLY(buf, name, isOwn) {
+const H = readPlyHeader(buf);
+const V = H && H.el('vertex');
+if (!V || !V.count) return null;
+const P = V.map;
+if (!P.f_dc_0 || !P.x) return null;
+const rd = plyReader(buf, V);
+const S = sampler(V.count);
+const hasShape = !!(P.rot_0 && P.rot_1 && P.rot_2 && P.rot_3 && P.scale_0 && P.scale_1 && P.scale_2);
+const hasNormal = !!(P.nx && P.ny && P.nz);
+const R = rawArrays(S.n, hasNormal);
+R.hasShape = hasShape;
+for (let k = 0; k < S.n; k++) {
+const i = S.at(k);
+R.pos[k * 3] = rd(P.x, i);
+R.pos[k * 3 + 1] = rd(P.y, i);
+R.pos[k * 3 + 2] = rd(P.z, i);
+R.col[k * 3] = 0.5 + SH0 * rd(P.f_dc_0, i);
+R.col[k * 3 + 1] = 0.5 + SH0 * rd(P.f_dc_1, i);
+R.col[k * 3 + 2] = 0.5 + SH0 * rd(P.f_dc_2, i);
+R.op[k] = P.opacity ? 1 / (1 + Math.exp(-rd(P.opacity, i))) : 1;
+if (hasShape) {
+R.rot[k * 4] = rd(P.rot_0, i);
+R.rot[k * 4 + 1] = rd(P.rot_1, i);
+R.rot[k * 4 + 2] = rd(P.rot_2, i);
+R.rot[k * 4 + 3] = rd(P.rot_3, i);
+R.scale[k * 3] = Math.exp(rd(P.scale_0, i));
+R.scale[k * 3 + 1] = Math.exp(rd(P.scale_1, i));
+R.scale[k * 3 + 2] = Math.exp(rd(P.scale_2, i));
+}
+if (hasNormal) {
+R.nrm[k * 3] = rd(P.nx, i);
+R.nrm[k * 3 + 1] = rd(P.ny, i);
+R.nrm[k * 3 + 2] = rd(P.nz, i);
+}
+}
+return makeSplatPoints(name, V.count, R, !isOwn);
+}
+const unorm = (v, bits) => (v & ((1 << bits) - 1)) / ((1 << bits) - 1);
+function parseCompressedPLY(buf, name) {
+const H = readPlyHeader(buf);
+const C = H && H.el('chunk');
+const V = H && H.el('vertex');
+if (!C || !V || !V.map.packed_position || !V.map.packed_rotation || !V.map.packed_scale || !V.map.packed_color) return null;
+const rc = plyReader(buf, C);
+const rv = plyReader(buf, V);
+const cm = C.map;
+const ckeys = ['min_x', 'min_y', 'min_z', 'max_x', 'max_y', 'max_z', 'min_scale_x', 'min_scale_y', 'min_scale_z', 'max_scale_x', 'max_scale_y', 'max_scale_z'];
+if (ckeys.some((k) => !cm[k])) return null;
+const colorRange = !!(cm.min_r && cm.max_r && cm.min_g && cm.max_g && cm.min_b && cm.max_b);
+const chunks = new Float32Array(C.count * 18);
+for (let c = 0; c < C.count; c++) {
+for (let j = 0; j < 12; j++) chunks[c * 18 + j] = rc(cm[ckeys[j]], c);
+if (colorRange) ['min_r', 'min_g', 'min_b', 'max_r', 'max_g', 'max_b'].forEach((key, j) => (chunks[c * 18 + 12 + j] = rc(cm[key], c)));
+}
+const S = sampler(V.count);
+const R = rawArrays(S.n, false);
+const lerp = (a, b, t) => a + (b - a) * t;
+const qn = 1 / (Math.sqrt(2) * 0.5);
+for (let k = 0; k < S.n; k++) {
+const i = S.at(k);
+const b = Math.floor(i / 256) * 18;
+const pp = rv(V.map.packed_position, i);
+R.pos[k * 3] = lerp(chunks[b], chunks[b + 3], unorm(pp >>> 21, 11));
+R.pos[k * 3 + 1] = lerp(chunks[b + 1], chunks[b + 4], unorm(pp >>> 11, 10));
+R.pos[k * 3 + 2] = lerp(chunks[b + 2], chunks[b + 5], unorm(pp, 11));
+const ps = rv(V.map.packed_scale, i);
+R.scale[k * 3] = Math.exp(lerp(chunks[b + 6], chunks[b + 9], unorm(ps >>> 21, 11)));
+R.scale[k * 3 + 1] = Math.exp(lerp(chunks[b + 7], chunks[b + 10], unorm(ps >>> 11, 10)));
+R.scale[k * 3 + 2] = Math.exp(lerp(chunks[b + 8], chunks[b + 11], unorm(ps, 11)));
+const pc = rv(V.map.packed_color, i);
+const cr = unorm(pc >>> 24, 8);
+const cg = unorm(pc >>> 16, 8);
+const cb = unorm(pc >>> 8, 8);
+R.col[k * 3] = colorRange ? lerp(chunks[b + 12], chunks[b + 15], cr) : cr;
+R.col[k * 3 + 1] = colorRange ? lerp(chunks[b + 13], chunks[b + 16], cg) : cg;
+R.col[k * 3 + 2] = colorRange ? lerp(chunks[b + 14], chunks[b + 17], cb) : cb;
+R.op[k] = unorm(pc, 8);
+const pr = rv(V.map.packed_rotation, i);
+const a = (unorm(pr >>> 20, 10) - 0.5) * qn;
+const bb = (unorm(pr >>> 10, 10) - 0.5) * qn;
+const c = (unorm(pr, 10) - 0.5) * qn;
+const m = Math.sqrt(Math.max(0, 1 - (a * a + bb * bb + c * c)));
+const q = [[m, a, bb, c], [a, m, bb, c], [a, bb, m, c], [a, bb, c, m]][pr >>> 30];
+R.rot[k * 4] = q[3];
+R.rot[k * 4 + 1] = q[0];
+R.rot[k * 4 + 2] = q[1];
+R.rot[k * 4 + 3] = q[2];
+}
+return makeSplatPoints(name, V.count, R, true);
+}
+function parseSplatFile(buf, name) {
+const count = Math.floor(buf.byteLength / 32);
+if (!count) return null;
+const f = new Float32Array(buf, 0, count * 8);
+const u = new Uint8Array(buf, 0, count * 32);
+const S = sampler(count);
+const R = rawArrays(S.n, false);
+for (let k = 0; k < S.n; k++) {
+const i = S.at(k);
+for (let c = 0; c < 3; c++) {
+R.pos[k * 3 + c] = f[i * 8 + c];
+R.scale[k * 3 + c] = f[i * 8 + 3 + c];
+R.col[k * 3 + c] = u[i * 32 + 24 + c] / 255;
+}
+R.op[k] = u[i * 32 + 27] / 255;
+for (let c = 0; c < 4; c++) R.rot[k * 4 + c] = (u[i * 32 + 28 + c] - 128) / 128;
+}
+return makeSplatPoints(name, count, R, true);
+}
+function splatCov(qw, qx, qy, qz, sx, sy, sz, out, o) {
+const ql = Math.hypot(qw, qx, qy, qz) || 1;
+qw /= ql;
+qx /= ql;
+qy /= ql;
+qz /= ql;
+const r00 = 1 - 2 * (qy * qy + qz * qz), r01 = 2 * (qx * qy - qw * qz), r02 = 2 * (qx * qz + qw * qy);
+const r10 = 2 * (qx * qy + qw * qz), r11 = 1 - 2 * (qx * qx + qz * qz), r12 = 2 * (qy * qz - qw * qx);
+const r20 = 2 * (qx * qz - qw * qy), r21 = 2 * (qy * qz + qw * qx), r22 = 1 - 2 * (qx * qx + qy * qy);
+const a0 = r00 * sx, a1 = r01 * sy, a2 = r02 * sz;
+const b0 = r10 * sx, b1 = r11 * sy, b2 = r12 * sz;
+const c0 = r20 * sx, c1 = r21 * sy, c2 = r22 * sz;
+out[o] = a0 * a0 + a1 * a1 + a2 * a2;
+out[o + 1] = a0 * b0 + a1 * b1 + a2 * b2;
+out[o + 2] = a0 * c0 + a1 * c1 + a2 * c2;
+out[o + 3] = b0 * b0 + b1 * b1 + b2 * b2;
+out[o + 4] = b0 * c0 + b1 * c1 + b2 * c2;
+out[o + 5] = c0 * c0 + c1 * c1 + c2 * c2;
+}
+function makeSplatPoints(name, total, R, flipYZ) {
+const n = R.n;
+const f = flipYZ ? -1 : 1;
+const lin = (c) => Math.pow(Math.max(0, Math.min(1, c)), 2.2);
+const pos = new Float32Array(n * 3);
+const col = new Float32Array(n * 3);
+const cov = new Float32Array(n * 6);
+const axis = new Float32Array(n * 3);
+const flat = new Uint8Array(n);
+let lo = Infinity;
+let hi = -Infinity;
+for (let k = 0; k < n; k++) {
+pos[k * 3] = R.pos[k * 3];
+pos[k * 3 + 1] = R.pos[k * 3 + 1] * f;
+pos[k * 3 + 2] = R.pos[k * 3 + 2] * f;
+for (let c = 0; c < 3; c++) col[k * 3 + c] = lin(R.col[k * 3 + c]);
+if ((k & 63) === 0) {
+lo = Math.min(lo, pos[k * 3], pos[k * 3 + 1], pos[k * 3 + 2]);
+hi = Math.max(hi, pos[k * 3], pos[k * 3 + 1], pos[k * 3 + 2]);
+}
+if (R.nrm) {
+const nx = R.nrm[k * 3], ny = R.nrm[k * 3 + 1], nz = R.nrm[k * 3 + 2];
+const nLen = Math.hypot(nx, ny, nz);
+if (nLen > 1e-6) {
+axis[k * 3] = nx / nLen;
+axis[k * 3 + 1] = (ny / nLen) * f;
+axis[k * 3 + 2] = (nz / nLen) * f;
+flat[k] = 2;
+}
+}
+if (!R.hasShape) continue;
+const qw = R.rot[k * 4], qx = R.rot[k * 4 + 1], qy = R.rot[k * 4 + 2], qz = R.rot[k * 4 + 3];
+const sx = R.scale[k * 3], sy = R.scale[k * 3 + 1], sz = R.scale[k * 3 + 2];
+splatCov(qw, qx, qy, qz, sx, sy, sz, cov, k * 6);
+cov[k * 6 + 1] *= f;
+cov[k * 6 + 2] *= f;
+if (flat[k]) continue;
+const a = splatThinAxis(qw, qx, qy, qz, Math.log(Math.max(sx, 1e-12)), Math.log(Math.max(sy, 1e-12)), Math.log(Math.max(sz, 1e-12)));
+if (a) {
+axis[k * 3] = a[0];
+axis[k * 3 + 1] = a[1] * f;
+axis[k * 3 + 2] = a[2] * f;
+flat[k] = 1;
+}
+}
+if (!R.hasShape) {
+const s = Math.max(1e-6, (hi - lo) * 0.0015);
+for (let k = 0; k < n; k++) {
+cov[k * 6] = s * s;
+cov[k * 6 + 3] = s * s;
+cov[k * 6 + 5] = s * s;
+}
+}
+const nrm = splatNormals(pos, R.op, axis, flat, n);
+const g = new THREE.BufferGeometry();
+g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
+const pts = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.01, vertexColors: true, sizeAttenuation: true }));
+pts.name = 'Сплаты ' + name;
+initSplat(pts, { total, pos, col, op: R.op, nrm, cov });
+return pts;
+}
+function splatThinAxis(qw, qx, qy, qz, s0, s1, s2) {
+const ql = Math.hypot(qw, qx, qy, qz);
+if (!(ql > 1e-8)) return null;
+qw /= ql;
+qx /= ql;
+qy /= ql;
+qz /= ql;
+const s = [s0, s1, s2];
+const order = [0, 1, 2].sort((a, b) => s[a] - s[b]);
+if (s[order[1]] - s[order[0]] < Math.log(1.6)) return null;
+const c = order[0];
+if (c === 0) return [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy + qw * qz), 2 * (qx * qz - qw * qy)];
+if (c === 1) return [2 * (qx * qy - qw * qz), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz + qw * qx)];
+return [2 * (qx * qz + qw * qy), 2 * (qy * qz - qw * qx), 1 - 2 * (qx * qx + qy * qy)];
+}
+function splatViewVotes(pos, opa, axis, flat, n, cx, cy, cz) {
+const votes = new Float32Array(n);
+const dists = [];
+for (let i = 0; i < n; i += 7) {
+if (opa[i] < 0.3) continue;
+dists.push(Math.hypot(pos[i * 3] - cx, pos[i * 3 + 1] - cy, pos[i * 3 + 2] - cz));
+}
+if (dists.length < 16) return votes;
+dists.sort((a, b) => a - b);
+const R = dists[Math.floor(dists.length * 0.97)] || 1;
+const G = 160;
+const cell = (2 * R) / G;
+const eps = cell * 1.5;
+const near = new Float32Array(G * G);
+const rings = [[-25, 6], [10, 8], [35, 8], [60, 6], [85, 1]];
+for (const [el, count] of rings) {
+const ce = Math.cos((el * Math.PI) / 180);
+const se = Math.sin((el * Math.PI) / 180);
+for (let a = 0; a < count; a++) {
+const az = (a / count) * Math.PI * 2 + el * 0.05;
+const dx = ce * Math.cos(az);
+const dy = se;
+const dz = ce * Math.sin(az);
+const ux = -Math.sin(az);
+const uy = 0;
+const uz = Math.cos(az);
+const vx = dy * uz - dz * uy;
+const vy = dz * ux - dx * uz;
+const vz = dx * uy - dy * ux;
+near.fill(-Infinity);
+const cellOf = (i) => {
+const px = pos[i * 3] - cx;
+const py = pos[i * 3 + 1] - cy;
+const pz = pos[i * 3 + 2] - cz;
+const gu = Math.floor((px * ux + py * uy + pz * uz + R) / cell);
+const gv = Math.floor((px * vx + py * vy + pz * vz + R) / cell);
+return gu < 0 || gv < 0 || gu >= G || gv >= G ? -1 : gv * G + gu;
+};
+for (let i = 0; i < n; i++) {
+if (opa[i] < 0.3) continue;
+const c = cellOf(i);
+if (c < 0) continue;
+const d = (pos[i * 3] - cx) * dx + (pos[i * 3 + 1] - cy) * dy + (pos[i * 3 + 2] - cz) * dz;
+if (d > near[c]) near[c] = d;
+}
+for (let i = 0; i < n; i++) {
+if (flat[i] !== 1) continue;
+const c = cellOf(i);
+if (c < 0) continue;
+const d = (pos[i * 3] - cx) * dx + (pos[i * 3 + 1] - cy) * dy + (pos[i * 3 + 2] - cz) * dz;
+if (d < near[c] - eps) continue;
+votes[i] += axis[i * 3] * dx + axis[i * 3 + 1] * dy + axis[i * 3 + 2] * dz;
+}
+}
+}
+return votes;
+}
+function splatNormals(pos, opa, axis, flat, n) {
+let cx = 0;
+let cz = 0;
+let m = 0;
+const ys = [];
+for (let i = 0; i < n; i++) {
+if (opa[i] < 0.3) continue;
+cx += pos[i * 3];
+cz += pos[i * 3 + 2];
+if ((m & 7) === 0) ys.push(pos[i * 3 + 1]);
+m++;
+}
+if (!m) {
+for (let i = 0; i < n; i++) {
+cx += pos[i * 3];
+cz += pos[i * 3 + 2];
+if ((i & 7) === 0) ys.push(pos[i * 3 + 1]);
+}
+m = n;
+}
+cx /= m;
+cz /= m;
+ys.sort((a, b) => a - b);
+const yLow = ys[Math.floor(ys.length * 0.02)] ?? 0;
+const yHigh = ys[Math.floor(ys.length * 0.98)] ?? 1;
+const ay = yLow - Math.max(1e-3, (yHigh - yLow) * 0.02);
+const votes = splatViewVotes(pos, opa, axis, flat, n, cx, (yLow + yHigh) / 2, cz);
+const out = new Float32Array(n * 3);
+for (let i = 0; i < n; i++) {
+const dx = pos[i * 3] - cx;
+const dy = pos[i * 3 + 1] - ay;
+const dz = pos[i * 3 + 2] - cz;
+let nx = dx;
+let ny = dy;
+let nz = dz;
+if (flat[i]) {
+nx = axis[i * 3];
+ny = axis[i * 3 + 1];
+nz = axis[i * 3 + 2];
+const v = votes[i];
+if (flat[i] === 1 && (v < 0 || (v === 0 && nx * dx + ny * dy + nz * dz < 0))) {
+nx = -nx;
+ny = -ny;
+nz = -nz;
+}
+}
+const l = Math.hypot(nx, ny, nz);
+if (l < 1e-9) {
+out[i * 3 + 1] = 1;
+continue;
+}
+out[i * 3] = nx / l;
+out[i * 3 + 1] = ny / l;
+out[i * 3 + 2] = nz / l;
+}
+return out;
+}
+};
 __defs['src/io/importers.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'MODEL_FORMATS', () => MODEL_FORMATS);
@@ -60188,7 +63521,8 @@ const { TGALoader } = __req('vendor/three/addons/loaders/TGALoader.js');
 const { MeshoptDecoder } = __req('vendor/three/addons/libs/meshopt_decoder.module.js');
 const { unzipSync } = __req('vendor/three/addons/libs/fflate.module.js');
 const { extOf, baseName, stripExt, yieldUI } = __req('src/core/util.js');
-const { initSplat } = __req('src/points/splat-tools.js');
+const { parseSplatPLY, parseCompressedPLY, parseSplatFile } = __req('src/io/splat-formats.js');
+const { translateSplat } = __req('src/points/splat-tools.js');
 const { weldExact } = __req('src/core/geom.js');
 const { toStandard, finalizeMaterial, fillTextureFromFile, loadTextureFile, detectSlot, assignTexture, slotByKey, SLOTS } = __req('src/scene/materials.js');
 const MODEL_FORMATS = {
@@ -60199,6 +63533,7 @@ fbx: 'Autodesk FBX',
 dae: 'Collada',
 stl: 'STL',
 ply: 'PLY',
+splat: 'Гауссовы сплаты',
 '3ds': '3D Studio',
 '3mf': '3MF',
 pcd: 'PCD (облако точек)',
@@ -60394,62 +63729,15 @@ const hasColor = !!g.attributes.color;
 const mat = new THREE.MeshStandardMaterial({ name: 'STL', color: hasColor ? 0xffffff : 0xb9bec7, roughness: 0.6, metalness: 0.1, vertexColors: hasColor });
 return new THREE.Mesh(g, mat);
 }
-function parseSplatPLY(buf, name, isOwn) {
-const bytes = new Uint8Array(buf);
-const text = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.length, 8192)));
-const endIdx = text.indexOf('end_header');
-if (endIdx < 0) return null;
-const header = text.slice(0, endIdx);
-if (!/format\s+binary_little_endian/.test(header)) return null;
-const nl = text.indexOf('\n', endIdx) + 1;
-const count = parseInt((header.match(/element vertex (\d+)/) || [])[1], 10);
-if (!count) return null;
-const SIZE = { float: 4, float32: 4, double: 8, float64: 8, uchar: 1, uint8: 1, char: 1, int8: 1, ushort: 2, uint16: 2, short: 2, int16: 2, uint: 4, uint32: 4, int: 4, int32: 4 };
-const vertexPart = header.split(/element /).find((b) => b.startsWith('vertex')) || '';
-const props = [];
-let off = 0;
-for (const m of vertexPart.matchAll(/property\s+(\w+)\s+(\w+)/g)) {
-props.push({ type: m[1], name: m[2], off });
-off += SIZE[m[1]] || 4;
-}
-const stride = off;
-const P = Object.fromEntries(props.map((q) => [q.name, q]));
-if (!P.f_dc_0 || !P.x) return null;
-const dv = new DataView(buf, nl);
-const rd = (q, i) => (q.type === 'double' || q.type === 'float64' ? dv.getFloat64(i * stride + q.off, true) : dv.getFloat32(i * stride + q.off, true));
-const SH0 = 0.28209479177387814;
-const lin = (c) => Math.pow(Math.max(0, Math.min(1, c)), 2.2);
-const cap = 1500000;
-const step = Math.max(1, count / cap);
-const pos = new Float32Array(Math.min(count, cap + 1) * 3);
-const col = new Float32Array(pos.length);
-const opa = new Float32Array(pos.length / 3);
-const flip = isOwn ? 1 : -1;
-let k = 0;
-for (let f = 0; f < count && k * 3 < pos.length; f += step) {
-const i = Math.floor(f);
-opa[k] = P.opacity ? 1 / (1 + Math.exp(-rd(P.opacity, i))) : 1;
-pos[k * 3] = rd(P.x, i);
-pos[k * 3 + 1] = rd(P.y, i) * flip;
-pos[k * 3 + 2] = rd(P.z, i) * flip;
-col[k * 3] = lin(0.5 + SH0 * rd(P.f_dc_0, i));
-col[k * 3 + 1] = lin(0.5 + SH0 * rd(P.f_dc_1, i));
-col[k * 3 + 2] = lin(0.5 + SH0 * rd(P.f_dc_2, i));
-k++;
-}
-if (!k) return null;
-const g = new THREE.BufferGeometry();
-g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(3), 3));
-const pts = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.01, vertexColors: true, sizeAttenuation: true }));
-pts.name = 'Сплаты ' + name;
-initSplat(pts, { total: count, pos: pos.slice(0, k * 3), col: col.slice(0, k * 3), op: opa.slice(0, k) });
-return pts;
-}
 async function loadPLY(file) {
 const buf = await file.arrayBuffer();
 const head = new TextDecoder('latin1').decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 4096)));
 if (head.includes('f_dc_0')) {
 const pts = parseSplatPLY(buf, stripExt(file.name), head.includes('Point Bloom'));
+if (pts) return pts;
+}
+if (head.includes('packed_position') && head.includes('element chunk')) {
+const pts = parseCompressedPLY(buf, stripExt(file.name).replace(/\.compressed$/, ''));
 if (pts) return pts;
 }
 const g = new PLYLoader().parse(buf);
@@ -60461,6 +63749,11 @@ return new THREE.Mesh(g, new THREE.MeshStandardMaterial({ name: 'PLY', color: ha
 }
 void hasFaces;
 return new THREE.Points(g, new THREE.PointsMaterial({ size: 0.01, vertexColors: hasColor, color: hasColor ? 0xffffff : 0xdddddd }));
+}
+async function loadSplat(file) {
+const pts = parseSplatFile(await file.arrayBuffer(), stripExt(file.name));
+if (!pts) throw new Error('Файл сплатов пустой или повреждён');
+return pts;
 }
 async function loadPCD(file) {
 return new PCDLoader().parse(await file.arrayBuffer());
@@ -60514,6 +63807,7 @@ amf: loadAMF,
 usdz: loadUSDZ,
 stl: loadSTL,
 ply: loadPLY,
+splat: loadSplat,
 pcd: loadPCD,
 xyz: loadXYZ,
 off: loadOFF,
@@ -60525,6 +63819,7 @@ const c = box.getCenter(new THREE.Vector3());
 if (c.lengthSq() < 1e-18) return;
 if (obj.isMesh || obj.isPoints) {
 obj.geometry.translate(-c.x, -c.y, -c.z);
+if (obj.userData.splat) translateSplat(obj, -c.x, -c.y, -c.z);
 obj.position.add(c);
 } else {
 for (const k of obj.children) k.position.sub(c);
@@ -63015,6 +66310,241 @@ return dstAttribute;
 }
 };
 };
+__defs['vendor/three/addons/utils/SkeletonUtils.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'retarget', () => retarget);
+__def(__exports, 'retargetClip', () => retargetClip);
+__def(__exports, 'clone', () => clone);
+const { AnimationClip, AnimationMixer, Matrix4, Quaternion, QuaternionKeyframeTrack, SkeletonHelper, Vector3, VectorKeyframeTrack } = __req('vendor/three/build/three.module.js');
+function getBoneName( bone, options ) {
+if ( options.getBoneName !== undefined ) {
+return options.getBoneName( bone );
+}
+return options.names[ bone.name ];
+}
+function retarget( target, source, options = {} ) {
+const quat = new Quaternion(),
+scale = new Vector3(),
+relativeMatrix = new Matrix4(),
+globalMatrix = new Matrix4();
+options.preserveBoneMatrix = options.preserveBoneMatrix !== undefined ? options.preserveBoneMatrix : true;
+options.preserveBonePositions = options.preserveBonePositions !== undefined ? options.preserveBonePositions : true;
+options.useTargetMatrix = options.useTargetMatrix !== undefined ? options.useTargetMatrix : false;
+options.hip = options.hip !== undefined ? options.hip : 'hip';
+options.hipInfluence = options.hipInfluence !== undefined ? options.hipInfluence : new Vector3( 1, 1, 1 );
+options.scale = options.scale !== undefined ? options.scale : 1;
+options.names = options.names || {};
+const sourceBones = source.isObject3D ? source.skeleton.bones : getBones( source ),
+bones = target.isObject3D ? target.skeleton.bones : getBones( target );
+let bone, name, boneTo,
+bonesPosition;
+if ( target.isObject3D ) {
+target.skeleton.pose();
+} else {
+options.useTargetMatrix = true;
+options.preserveBoneMatrix = false;
+}
+if ( options.preserveBonePositions ) {
+bonesPosition = [];
+for ( let i = 0; i < bones.length; i ++ ) {
+bonesPosition.push( bones[ i ].position.clone() );
+}
+}
+if ( options.preserveBoneMatrix ) {
+target.updateMatrixWorld();
+target.matrixWorld.identity();
+for ( let i = 0; i < target.children.length; ++ i ) {
+target.children[ i ].updateMatrixWorld( true );
+}
+}
+for ( let i = 0; i < bones.length; ++ i ) {
+bone = bones[ i ];
+name = getBoneName( bone, options );
+boneTo = getBoneByName( name, sourceBones );
+globalMatrix.copy( bone.matrixWorld );
+if ( boneTo ) {
+boneTo.updateMatrixWorld();
+if ( options.useTargetMatrix ) {
+relativeMatrix.copy( boneTo.matrixWorld );
+} else {
+relativeMatrix.copy( target.matrixWorld ).invert();
+relativeMatrix.multiply( boneTo.matrixWorld );
+}
+scale.setFromMatrixScale( relativeMatrix );
+relativeMatrix.scale( scale.set( 1 / scale.x, 1 / scale.y, 1 / scale.z ) );
+globalMatrix.makeRotationFromQuaternion( quat.setFromRotationMatrix( relativeMatrix ) );
+if ( target.isObject3D ) {
+if ( options.localOffsets ) {
+if ( options.localOffsets[ bone.name ] ) {
+globalMatrix.multiply( options.localOffsets[ bone.name ] );
+}
+}
+}
+globalMatrix.copyPosition( relativeMatrix );
+}
+if ( name === options.hip ) {
+globalMatrix.elements[ 12 ] *= options.scale * options.hipInfluence.x;
+globalMatrix.elements[ 13 ] *= options.scale * options.hipInfluence.y;
+globalMatrix.elements[ 14 ] *= options.scale * options.hipInfluence.z;
+if ( options.hipPosition !== undefined ) {
+globalMatrix.elements[ 12 ] += options.hipPosition.x * options.scale;
+globalMatrix.elements[ 13 ] += options.hipPosition.y * options.scale;
+globalMatrix.elements[ 14 ] += options.hipPosition.z * options.scale;
+}
+}
+if ( bone.parent ) {
+bone.matrix.copy( bone.parent.matrixWorld ).invert();
+bone.matrix.multiply( globalMatrix );
+} else {
+bone.matrix.copy( globalMatrix );
+}
+bone.matrix.decompose( bone.position, bone.quaternion, bone.scale );
+bone.updateMatrixWorld();
+}
+if ( options.preserveBonePositions ) {
+for ( let i = 0; i < bones.length; ++ i ) {
+bone = bones[ i ];
+name = getBoneName( bone, options ) || bone.name;
+if ( name !== options.hip ) {
+bone.position.copy( bonesPosition[ i ] );
+}
+}
+}
+if ( options.preserveBoneMatrix ) {
+target.updateMatrixWorld( true );
+}
+}
+function retargetClip( target, source, clip, options = {} ) {
+options.useFirstFramePosition = options.useFirstFramePosition !== undefined ? options.useFirstFramePosition : false;
+options.fps = options.fps !== undefined ? options.fps : ( Math.max( ...clip.tracks.map( track => track.times.length ) ) / clip.duration );
+options.names = options.names || [];
+if ( ! source.isObject3D ) {
+source = getHelperFromSkeleton( source );
+}
+const numFrames = Math.round( clip.duration * ( options.fps / 1000 ) * 1000 ),
+delta = clip.duration / ( numFrames - 1 ),
+convertedTracks = [],
+mixer = new AnimationMixer( source ),
+bones = getBones( target.skeleton ),
+boneDatas = [];
+let positionOffset,
+bone, boneTo, boneData,
+name;
+mixer.clipAction( clip ).play();
+let start = 0, end = numFrames;
+if ( options.trim !== undefined ) {
+start = Math.round( options.trim[ 0 ] * options.fps );
+end = Math.min( Math.round( options.trim[ 1 ] * options.fps ), numFrames ) - start;
+mixer.update( options.trim[ 0 ] );
+} else {
+mixer.update( 0 );
+}
+source.updateMatrixWorld();
+for ( let frame = 0; frame < end; ++ frame ) {
+const time = frame * delta;
+retarget( target, source, options );
+for ( let j = 0; j < bones.length; ++ j ) {
+bone = bones[ j ];
+name = getBoneName( bone, options ) || bone.name;
+boneTo = getBoneByName( name, source.skeleton );
+if ( boneTo ) {
+boneData = boneDatas[ j ] = boneDatas[ j ] || { bone: bone };
+if ( options.hip === name ) {
+if ( ! boneData.pos ) {
+boneData.pos = {
+times: new Float32Array( end ),
+values: new Float32Array( end * 3 )
+};
+}
+if ( options.useFirstFramePosition ) {
+if ( frame === 0 ) {
+positionOffset = bone.position.clone();
+}
+bone.position.sub( positionOffset );
+}
+boneData.pos.times[ frame ] = time;
+bone.position.toArray( boneData.pos.values, frame * 3 );
+}
+if ( ! boneData.quat ) {
+boneData.quat = {
+times: new Float32Array( end ),
+values: new Float32Array( end * 4 )
+};
+}
+boneData.quat.times[ frame ] = time;
+bone.quaternion.toArray( boneData.quat.values, frame * 4 );
+}
+}
+if ( frame === end - 2 ) {
+mixer.update( delta - 0.0000001 );
+} else {
+mixer.update( delta );
+}
+source.updateMatrixWorld();
+}
+for ( let i = 0; i < boneDatas.length; ++ i ) {
+boneData = boneDatas[ i ];
+if ( boneData ) {
+if ( boneData.pos ) {
+convertedTracks.push( new VectorKeyframeTrack(
+'.bones[' + boneData.bone.name + '].position',
+boneData.pos.times,
+boneData.pos.values
+) );
+}
+convertedTracks.push( new QuaternionKeyframeTrack(
+'.bones[' + boneData.bone.name + '].quaternion',
+boneData.quat.times,
+boneData.quat.values
+) );
+}
+}
+mixer.uncacheAction( clip );
+return new AnimationClip( clip.name, - 1, convertedTracks );
+}
+function clone( source ) {
+const sourceLookup = new Map();
+const cloneLookup = new Map();
+const clone = source.clone();
+parallelTraverse( source, clone, function ( sourceNode, clonedNode ) {
+sourceLookup.set( clonedNode, sourceNode );
+cloneLookup.set( sourceNode, clonedNode );
+} );
+clone.traverse( function ( node ) {
+if ( ! node.isSkinnedMesh ) return;
+const clonedMesh = node;
+const sourceMesh = sourceLookup.get( node );
+const sourceBones = sourceMesh.skeleton.bones;
+clonedMesh.skeleton = sourceMesh.skeleton.clone();
+clonedMesh.bindMatrix.copy( sourceMesh.bindMatrix );
+clonedMesh.skeleton.bones = sourceBones.map( function ( bone ) {
+return cloneLookup.get( bone );
+} );
+clonedMesh.bind( clonedMesh.skeleton, clonedMesh.bindMatrix );
+} );
+return clone;
+}
+function getBoneByName( name, skeleton ) {
+for ( let i = 0, bones = getBones( skeleton ); i < bones.length; i ++ ) {
+if ( name === bones[ i ].name )
+return bones[ i ];
+}
+}
+function getBones( skeleton ) {
+return Array.isArray( skeleton ) ? skeleton : skeleton.bones;
+}
+function getHelperFromSkeleton( skeleton ) {
+const source = new SkeletonHelper( skeleton.bones[ 0 ] );
+source.skeleton = skeleton;
+return source;
+}
+function parallelTraverse( a, b, callback ) {
+callback( a, b );
+for ( let i = 0; i < a.children.length; i ++ ) {
+parallelTraverse( a.children[ i ], b.children[ i ], callback );
+}
+}
+};
 __defs['vendor/three/addons/exporters/STLExporter.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'STLExporter', () => STLExporter);
@@ -64790,7 +68320,7 @@ if (!d.length) return diag * 0.01;
 d.sort((a, b) => a - b);
 return d[Math.floor(d.length / 2)];
 }
-function splatPLY(pos, rgb, count, radius, flat = false) {
+function splatPLY(pos, rgb, count, radius, flat = false, nrm = null) {
 const header =
 'ply\nformat binary_little_endian 1.0\ncomment Point Bloom splats\n' +
 `element vertex ${count}\n` +
@@ -64807,9 +68337,9 @@ for (let i = 0; i < count; i++) {
 dv.setFloat32(o, pos[i * 3], true);
 dv.setFloat32(o + 4, pos[i * 3 + 1], true);
 dv.setFloat32(o + 8, pos[i * 3 + 2], true);
-dv.setFloat32(o + 12, 0, true);
-dv.setFloat32(o + 16, 0, true);
-dv.setFloat32(o + 20, 0, true);
+dv.setFloat32(o + 12, nrm ? nrm[i * 3] : 0, true);
+dv.setFloat32(o + 16, nrm ? nrm[i * 3 + 1] : 0, true);
+dv.setFloat32(o + 20, nrm ? nrm[i * 3 + 2] : 0, true);
 dv.setFloat32(o + 24, (rgb[i * 3] - 0.5) / SH0, true);
 dv.setFloat32(o + 28, (rgb[i * 3 + 1] - 0.5) / SH0, true);
 dv.setFloat32(o + 32, (rgb[i * 3 + 2] - 0.5) / SH0, true);
@@ -64829,16 +68359,30 @@ function exportSplats(scene) {
 scene.updateMatrixWorld(true);
 const P = [];
 const C = [];
+const N = [];
 let total = 0;
 scene.traverse((n) => {
 if (!n.isPoints) return;
 const g = n.geometry;
 const pos = g.attributes.position;
 const col = g.attributes.color;
+const nr = g.attributes.normal;
 const e = n.matrixWorld.elements;
+const nm = new THREE.Matrix3().getNormalMatrix(n.matrixWorld).elements;
 const p = new Float32Array(pos.count * 3);
 const c = new Float32Array(pos.count * 3);
+const q = nr ? new Float32Array(pos.count * 3) : null;
 for (let i = 0; i < pos.count; i++) {
+if (q) {
+const lx = nr.getX(i), ly = nr.getY(i), lz = nr.getZ(i);
+const gx = nm[0] * lx + nm[3] * ly + nm[6] * lz;
+const gy = nm[1] * lx + nm[4] * ly + nm[7] * lz;
+const gz = nm[2] * lx + nm[5] * ly + nm[8] * lz;
+const l = Math.hypot(gx, gy, gz) || 1;
+q[i * 3] = gx / l;
+q[i * 3 + 1] = gy / l;
+q[i * 3 + 2] = gz / l;
+}
 const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
 p[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
 p[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
@@ -64849,15 +68393,18 @@ c[i * 3 + 2] = col ? srgbByte(col.getZ(i)) / 255 : 1;
 }
 P.push(p);
 C.push(c);
+N.push(q);
 total += pos.count;
 });
 if (!total) throw new Error('В сцене нет точек для сплатов');
 const pos = new Float32Array(total * 3);
 const rgb = new Float32Array(total * 3);
+const nrm = N.some(Boolean) ? new Float32Array(total * 3) : null;
 let o = 0;
 for (let k = 0; k < P.length; k++) {
 pos.set(P[k], o);
 rgb.set(C[k], o);
+if (nrm && N[k]) nrm.set(N[k], o);
 o += P[k].length;
 }
 let ps = 0;
@@ -64865,7 +68412,7 @@ scene.traverse((n) => {
 if (n.isPoints && n.userData.pointSize > ps) ps = n.userData.pointSize;
 });
 const radius = ps > 0 ? ps * 0.5 : estimateSpacing(pos, total) * 0.65;
-return { blob: splatPLY(pos, rgb, total, radius), count: total };
+return { blob: splatPLY(pos, rgb, total, radius, false, nrm), count: total };
 }
 async function exportSplatSequence(app, o, progress) {
 const eng = app.ui.effectsEngine;
@@ -67882,7 +71429,7 @@ this.post = null;
 __defs['src/effects/shaders/wgsl/generated/frame-spec.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'FRAME_SPEC', () => FRAME_SPEC);
-const FRAME_SPEC =[["uAdd","f32",0],["uExperimentShapeInfo","vec4f",0],["uExperimentSim","vec4f",0],["uChemistry","vec4f",0],["uHist","vec4f",0],["uTsplit","vec4f",0],["uTsplit2","vec4f",0],["uMrel","vec4f",0],["uMrel2","vec4f",0],["uMrel3","vec4f",0],["uLive","vec4f",0],["uChemistryB","vec4f",0],["uExperimentTint","vec4f",0],["uImpossibleStyle","vec4f",0],["uImpossibleMix","vec4f",0],["uExperimentView","vec4f",0],["uImpossible","vec4f",0],["uRecursion","vec4f",0],["uRecursionStyle","vec4f",0],["uRecursionLook","vec4f",0],["uSolid","vec3f",0],["uAtt","f32",0],["uSize","f32",0],["uPR","f32",0],["uGlyph","vec3f",0],["uColorBy","f32",0],["uBright","f32",0],["uMaskShow","f32",0],["uP0","vec3f",0],["uP1","vec3f",0],["uP2","vec3f",0],["uSliceC","vec3f",0],["uMarkC","vec3f",0],["uTime","f32",0],["uTOff","f32",0],["uMorph","f32",0],["uMorphS","vec4f",0],["uMorphO","vec4f",0],["uMorphD","vec4f",0],["uSettle","f32",0],["uBeat","f32",0],["uYR","vec2f",0],["uMouse","vec3f",0],["uMouseOn","f32",0],["uShade","f32",0],["uCurlP","vec4f",0],["uSpecP","vec4f",0],["uWaveP","vec4f",0],["uWaveSrc","vec4f",0],["uPulseP","vec4f",0],["uVoxelP","vec4f",0],["uGlitchP","vec4f",0],["uBlast","vec4f",0],["uFlow","vec4f",0],["uDisP","vec4f",0],["uScope","vec4f",0],["uScopeP","vec4f",0],["uScopeQ","vec4f",0],["uScopeC","vec3f",0],["uDepth","vec4f",0],["uDepthP","vec4f",0],["uDepthQ","vec4f",0],["uFlat","f32",0],["uCurl","vec4f",0],["uSpec","vec4f",0],["uWave","vec4f",0],["uTwist","vec4f",0],["uPulse","vec4f",0],["uVoxel","vec4f",0],["uJitter","vec4f",0],["uCursor","vec4f",0],["uMask","vec4f",0],["uMaskA","vec4f",0],["uGlitch","vec4f",0],["uContact","vec4f",0],["uShockP","vec4f",0],["uTrk","vec4f",16],["uHand","vec4f",12],["uGrav","vec4f",0],["uSlice","vec4f",0],["uSliceM","vec4f",0],["uMark","vec4f",0],["uGravT","vec4f",0],["uPhysP","vec4f",0],["uAsm","f32",0],["uDis","vec4f",0],["uDisT","f32",0],["uAnimN","f32",0],["uCen","vec3f",0],["uDisQ","vec4f",0],["uGravP","vec4f",0],["uHandP","vec4f",0],["uImp","vec4f",32],["uShock","vec4f",4],["uExp","vec4f",0],["uExpP","vec4f",0],["uGrow","vec4f",0],["uGrowP","vec4f",0],["uGrowSeed","vec3f",0],["uJel","vec4f",3],["uJelO","vec4f",3],["uJelP","vec4f",0],["uPhysics","vec4f",0],["uCollapseTime","f32",0],["uCrumble","vec4f",0],["uCrumbleT","vec4f",64],["uBrushHits","vec4f",20],["uPaintP","vec4f",0],["uBrushParam","vec4f",0],["uLookP2","vec4f",0],["uLookP3","vec4f",0],["uLookP4","vec4f",0],["uLookP5","vec4f",0],["uGlow","f32",0],["uDof","vec4f",0],["uHyp","vec4f",0],["uHypP","vec4f",0],["uCh","vec4f",0],["uChA","vec4f",0],["uFr","vec4f",0],["uFr2","vec4f",0],["uFr3","vec4f",0],["uFr4","vec4f",0],["uFr5","vec4f",0],["uHero","vec4f",0],["uFr6","vec4f",0],["uFr7","vec4f",0],["uFr8","vec4f",0],["uFr9","vec4f",0],["uFrE","vec4f",0],["uShoot","vec4f",0],["uShootP","vec4f",0],["uShootD","vec4f",0],["uShootE","vec4f",0],["uShootC","vec4f",0],["uShootS","vec4f",24],["uShootN","vec4f",24],["uShootB","vec4f",6],["uScr","vec4f",0],["uScrP","vec4f",0],["uScrD","vec4f",0],["uScrQ","vec4f",0],["uScrMN","f32",0],["uSlit","vec4f",0],["uSlitP","vec4f",0],["uSlitG","vec4f",0],["uSort","vec4f",0],["uSortP","vec4f",0],["modelMatrix","mat4x4f",0],["modelViewMatrix","mat4x4f",0],["projectionMatrix","mat4x4f",0],["viewMatrix","mat4x4f",0],["normalMatrix","mat3x3f",0],["uRes","vec2f",0],["uPx","vec2f",0],["uExposure","f32",0],["uTone","f32",0],["uDens","f32",0],["uGhost","f32",0],["uShape","f32",0],["uShd","vec4f",0],["uShdL","vec4f",0],["uShdP","vec4f",0],["uShdC","vec3f",0],["uLink","vec4f",0],["uLinkP","vec4f",0],["uLinkW","f32",0],["uScopeW","f32",0],["uScopeLB","f32",0]];
+const FRAME_SPEC =[["uAdd","f32",0],["uExperimentShapeInfo","vec4f",0],["uExperimentSim","vec4f",0],["uChemistry","vec4f",0],["uHist","vec4f",0],["uTsplit","vec4f",0],["uTsplit2","vec4f",0],["uMrel","vec4f",0],["uMrel2","vec4f",0],["uMrel3","vec4f",0],["uLive","vec4f",0],["uChemistryB","vec4f",0],["uExperimentTint","vec4f",0],["uImpossibleStyle","vec4f",0],["uImpossibleMix","vec4f",0],["uExperimentView","vec4f",0],["uImpossible","vec4f",0],["uRecursion","vec4f",0],["uRecursionStyle","vec4f",0],["uRecursionLook","vec4f",0],["uSolid","vec3f",0],["uAtt","f32",0],["uSize","f32",0],["uPR","f32",0],["uGlyph","vec3f",0],["uColorBy","f32",0],["uBright","f32",0],["uMaskShow","f32",0],["uP0","vec3f",0],["uP1","vec3f",0],["uP2","vec3f",0],["uSliceC","vec3f",0],["uMarkC","vec3f",0],["uSplat","vec4f",0],["uPx","vec2f",0],["uTime","f32",0],["uTOff","f32",0],["uMorph","f32",0],["uMorphS","vec4f",0],["uMorphO","vec4f",0],["uMorphD","vec4f",0],["uSettle","f32",0],["uBeat","f32",0],["uYR","vec2f",0],["uMouse","vec3f",0],["uMouseOn","f32",0],["uShade","f32",0],["uCurlP","vec4f",0],["uSpecP","vec4f",0],["uWaveP","vec4f",0],["uWaveSrc","vec4f",0],["uPulseP","vec4f",0],["uVoxelP","vec4f",0],["uGlitchP","vec4f",0],["uBlast","vec4f",0],["uFlow","vec4f",0],["uDisP","vec4f",0],["uScope","vec4f",0],["uScopeP","vec4f",0],["uScopeQ","vec4f",0],["uScopeC","vec3f",0],["uDepth","vec4f",0],["uDepthP","vec4f",0],["uDepthQ","vec4f",0],["uFlat","f32",0],["uCurl","vec4f",0],["uSpec","vec4f",0],["uWave","vec4f",0],["uTwist","vec4f",0],["uPulse","vec4f",0],["uVoxel","vec4f",0],["uJitter","vec4f",0],["uCursor","vec4f",0],["uMask","vec4f",0],["uMaskA","vec4f",0],["uGlitch","vec4f",0],["uContact","vec4f",0],["uShockP","vec4f",0],["uTrk","vec4f",16],["uHand","vec4f",12],["uGrav","vec4f",0],["uSlice","vec4f",0],["uSliceM","vec4f",0],["uMark","vec4f",0],["uGravT","vec4f",0],["uPhysP","vec4f",0],["uAsm","f32",0],["uDis","vec4f",0],["uDisT","f32",0],["uAnimN","f32",0],["uCen","vec3f",0],["uDisQ","vec4f",0],["uGravP","vec4f",0],["uHandP","vec4f",0],["uImp","vec4f",32],["uShock","vec4f",4],["uExp","vec4f",0],["uExpP","vec4f",0],["uGrow","vec4f",0],["uGrowP","vec4f",0],["uGrowSeed","vec3f",0],["uJel","vec4f",3],["uJelO","vec4f",3],["uJelP","vec4f",0],["uPhysics","vec4f",0],["uCollapseTime","f32",0],["uCrumble","vec4f",0],["uCrumbleT","vec4f",64],["uBrushHits","vec4f",20],["uPaintP","vec4f",0],["uBrushParam","vec4f",0],["uLookP2","vec4f",0],["uLookP3","vec4f",0],["uLookP4","vec4f",0],["uLookP5","vec4f",0],["uGlow","f32",0],["uDof","vec4f",0],["uHyp","vec4f",0],["uHypP","vec4f",0],["uCh","vec4f",0],["uChA","vec4f",0],["uFr","vec4f",0],["uFr2","vec4f",0],["uFr3","vec4f",0],["uFr4","vec4f",0],["uFr5","vec4f",0],["uHero","vec4f",0],["uFr6","vec4f",0],["uFr7","vec4f",0],["uFr8","vec4f",0],["uFr9","vec4f",0],["uFrE","vec4f",0],["uShoot","vec4f",0],["uShootP","vec4f",0],["uShootD","vec4f",0],["uShootE","vec4f",0],["uShootC","vec4f",0],["uShootS","vec4f",24],["uShootN","vec4f",24],["uShootB","vec4f",6],["uScr","vec4f",0],["uScrP","vec4f",0],["uScrD","vec4f",0],["uScrQ","vec4f",0],["uScrMN","f32",0],["uSlit","vec4f",0],["uSlitP","vec4f",0],["uSlitG","vec4f",0],["uSort","vec4f",0],["uSortP","vec4f",0],["modelMatrix","mat4x4f",0],["modelViewMatrix","mat4x4f",0],["projectionMatrix","mat4x4f",0],["viewMatrix","mat4x4f",0],["normalMatrix","mat3x3f",0],["uRes","vec2f",0],["uExposure","f32",0],["uTone","f32",0],["uDens","f32",0],["uGhost","f32",0],["uShape","f32",0],["uShd","vec4f",0],["uShdL","vec4f",0],["uShdP","vec4f",0],["uShdC","vec3f",0],["uLink","vec4f",0],["uLinkP","vec4f",0],["uLinkW","f32",0],["uScopeW","f32",0],["uScopeLB","f32",0]];
 };
 __defs['src/effects/render/webgpu/frame-layout.js'] = function (__exports, __req) {
 'use strict';
@@ -68512,6 +72059,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -68633,7 +72182,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -68658,6 +72206,7 @@ struct Frame {
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 @group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(13) var linSamp: sampler;
 @group(0) @binding(14) var pieceTex: texture_2d<f32>;
@@ -68670,6 +72219,7 @@ struct Frame {
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -68689,6 +72239,7 @@ var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_Position: vec4f;
 var<private> gl_PointSize: f32;
 
@@ -71073,12 +74624,51 @@ fn main_() {
 	s *= ((1.0 + (coc * 2.4)));
 	s *= (1.0 - (0.85 * gHypF));
 	s *= (((((1.0 + (gScopeT * fr.uScopeQ.y)) + ((gScopeG * fr.uScopeQ.z) * 2.5)) + (gDepthG * 0.8))) * ((1.0 - gScopeD)));
+	var sMod: f32 = (((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))) / max((fr.uSize * fr.uPR), 0.0001));
 	s *= select(0.73, ((0.73 * fr.uAtt) / max(-mv.z, (fr.uAtt * 0.1))), (fr.uAtt > 0.001));
 	s *= (1.0 + (0.5 * fr.uLookP3.z));
 	if ((fr.uAdd > 0.5)) {
 		s *= (0.5 + fr.uGlow);
 	}
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
+	vSp = vec4f(0.0);
+	if ((fr.uSplat.x > 0.5)) {
+		var si: i32 = (i32(((aIdx * fr.uSplat.w) + 0.5)) * 2);
+		var sst: vec2i = vec2i((si % 2048), (si / 2048));
+		var sca: vec4f = textureLoad(splatTex, sst, 0);
+		var scb: vec4f = textureLoad(splatTex, (sst + vec2i(1, 0)), 0);
+		if ((scb.w > 0.5)) {
+			var sk: f32 = (sMod * fr.uSplat.y);
+			var sr0: vec3f = (vec3f(sca.x, sca.y, sca.z) * ((sk * sk)));
+			var sr1: vec3f = (vec3f(sca.y, sca.w, scb.x) * ((sk * sk)));
+			var sr2: vec3f = (vec3f(sca.z, scb.x, scb.y) * ((sk * sk)));
+			var sfoc: vec2f = ((vec2f(fr.projectionMatrix[0][0], fr.projectionMatrix[1][1]) * 0.5) * fr.uPx);
+			var j0: vec3f = vec3f(sfoc.x, 0.0, 0.0);
+			var j1: vec3f = vec3f(0.0, sfoc.y, 0.0);
+			if ((fr.projectionMatrix[3][3] < 0.5)) {
+				var siz: f32 = (1.0 / mv.z);
+				j0 = vec3f((sfoc.x * siz), 0.0, (((-sfoc.x * mv.x) * siz) * siz));
+				j1 = vec3f(0.0, (sfoc.y * siz), (((-sfoc.y * mv.y) * siz) * siz));
+			}
+			var mc0: vec3f = fr.modelViewMatrix[0].xyz;
+			var mc1: vec3f = fr.modelViewMatrix[1].xyz;
+			var mc2: vec3f = fr.modelViewMatrix[2].xyz;
+			var t0: vec3f = vec3f(dot(mc0, j0), dot(mc1, j0), dot(mc2, j0));
+			var t1: vec3f = vec3f(dot(mc0, j1), dot(mc1, j1), dot(mc2, j1));
+			var v0: vec3f = vec3f(dot(sr0, t0), dot(sr1, t0), dot(sr2, t0));
+			var v1: vec3f = vec3f(dot(sr0, t1), dot(sr1, t1), dot(sr2, t1));
+			var qa: f32 = (dot(t0, v0) + 0.3);
+			var qd: f32 = (dot(t1, v1) + 0.3);
+			var qb: f32 = dot(t0, v1);
+			var qdet: f32 = ((qa * qd) - (qb * qb));
+			var qmid: f32 = (0.5 * ((qa + qd)));
+			var qside: f32 = (2.0 * sqrt((8.0 * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
+			if ((qdet > 0.0)) {
+				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
+				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
+			}
+		}
+	}
 	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -71115,6 +74705,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;
 };
@@ -71156,6 +74747,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -71277,7 +74870,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -71302,6 +74894,7 @@ struct Frame {
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 @group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(13) var linSamp: sampler;
 @group(0) @binding(14) var pieceTex: texture_2d<f32>;
@@ -71314,6 +74907,7 @@ struct Frame {
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -71333,6 +74927,7 @@ var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_Position: vec4f;
 var<private> gl_PointSize: f32;
 
@@ -73441,12 +77036,14 @@ fn main_() {
 	s *= ((1.0 + (coc * 2.4)));
 	s *= (1.0 - (0.85 * gHypF));
 	s *= (((((1.0 + (gScopeT * fr.uScopeQ.y)) + ((gScopeG * fr.uScopeQ.z) * 2.5)) + (gDepthG * 0.8))) * ((1.0 - gScopeD)));
+	var sMod: f32 = (((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))) / max((fr.uSize * fr.uPR), 0.0001));
 	s *= select(0.73, ((0.73 * fr.uAtt) / max(-mv.z, (fr.uAtt * 0.1))), (fr.uAtt > 0.001));
 	s *= (1.0 + (0.5 * fr.uLookP3.z));
 	if ((fr.uAdd > 0.5)) {
 		s *= (0.5 + fr.uGlow);
 	}
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
+	vSp = vec4f(0.0);
 	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -73483,6 +77080,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;
 };
@@ -73524,6 +77122,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -73645,7 +77245,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -73670,6 +77269,7 @@ struct Frame {
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 @group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(13) var linSamp: sampler;
 @group(0) @binding(14) var pieceTex: texture_2d<f32>;
@@ -73682,6 +77282,7 @@ struct Frame {
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -73701,6 +77302,7 @@ var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_Position: vec4f;
 var<private> gl_PointSize: f32;
 
@@ -76098,10 +79700,12 @@ fn main_() {
 	s *= ((1.0 + (coc * 2.4)));
 	s *= (1.0 - (0.85 * gHypF));
 	s *= (((((1.0 + (gScopeT * fr.uScopeQ.y)) + ((gScopeG * fr.uScopeQ.z) * 2.5)) + (gDepthG * 0.8))) * ((1.0 - gScopeD)));
+	var sMod: f32 = (((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))) / max((fr.uSize * fr.uPR), 0.0001));
 	s *= select(0.73, ((0.73 * fr.uAtt) / max(-mv.z, (fr.uAtt * 0.1))), (fr.uAtt > 0.001));
 	s *= (1.0 + (0.5 * fr.uLookP3.z));
 	s *= mix(1.0, 2.8, fr.uShd.y);
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
+	vSp = vec4f(0.0);
 	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -76138,6 +79742,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;
 };
@@ -76180,6 +79785,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -76301,7 +79908,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -76323,72 +79929,92 @@ struct Frame {
 @group(0) @binding(3) var<storage, read> outC: array<vec4f>;
 @group(0) @binding(4) var atlasTex: texture_2d<f32>;
 @group(0) @binding(5) var linSamp: sampler;
+@group(0) @binding(6) var<storage, read> outD: array<vec4f>;
+@group(0) @binding(7) var<storage, read> order: array<u32>;
 
 var<private> vColor: vec3f;
 var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_FragColor: vec4f;
 var<private> gl_PointCoord: vec2f;
 
 fn frag_main_() {
 	var c: vec2f = (gl_PointCoord - 0.5);
-	var dm: f32 = length(c);
-	var gA: f32 = 1.0;
-	if ((fr.uGlyph.x > 0.5)) {
-		var guv: vec2f = vec2f((((floor((vGl * ((fr.uGlyph.z - 0.001)))) + gl_PointCoord.x)) / fr.uGlyph.z), (1.0 - gl_PointCoord.y));
-		gA = textureSampleLevel(atlasTex, linSamp, guv, 0.0).a;
-		if ((gA < 0.3)) {
+	if ((vSp.w > 0.0)) {
+		var q: vec2f = vec2f(c.x, -c.y);
+		var pw: f32 = (0.5 * (((((vSp.x * q.x) * q.x) + (((2.0 * vSp.y) * q.x) * q.y)) + ((vSp.z * q.y) * q.y))));
+		if ((pw > 4.0)) {
 			discard;
 		}
-		dm = 0.0;
-	}
-	if ((fr.uShape < 0.5)) {
-		dm = max(abs(c.x), abs(c.y));
-	} else if (((fr.uShape > 3.5) && (fr.uShape < 4.5))) {
-		dm = (abs(c.x) + abs(c.y));
-	}
-	if ((dm > 0.5)) {
-		discard;
-	}
-	if ((((fr.uShape > 2.5) && (fr.uShape < 3.5)) && (dm < 0.29))) {
-		discard;
-	}
-	if (((fr.uShape > 4.5) && (min(abs(c.x), abs(c.y)) > 0.16))) {
-		discard;
-	}
-	var r2: f32 = (dm * dm);
-	var core: f32 = select((1.0 - smoothstep(0.0, 0.25, r2)), gA, (fr.uGlyph.x > 0.5));
-	if (((fr.uShape > 2.5) && (fr.uShape < 3.5))) {
-		core = (1.0 - smoothstep(0.0, 0.1, abs((dm - 0.4))));
-	}
-	var sph: f32 = 1.0;
-	if (((fr.uShape > 1.5) && (fr.uShape < 2.5))) {
-		var n: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
-		sph = (0.4 + (0.75 * max(dot(n, normalize(vec3f(-0.4, 0.6, 0.7))), 0.0)));
-	}
-	var specCol: vec3f = vec3f(0.0);
-	if (((fr.uLookP4.x > 0.001) && (fr.uGlyph.x < 0.5))) {
-		var ns: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
-		specCol = (((mix(vColor, vec3f(1.0), 0.65) * pow(max(dot(ns, normalize(vec3f(-0.35, 0.55, 0.75))), 0.0), 18.0)) * fr.uLookP4.x) * 1.4);
-	}
-	if ((vCoc > 0.01)) {
-		var bokeh: f32 = (1.0 - smoothstep(0.16, 0.25, r2));
-		core = mix(core, bokeh, (vCoc * 0.8));
-	}
-	var dofAlpha: f32 = ((1.0 / ((1.0 + (vCoc * 1.8)))) * clamp((((1.0 - smoothstep((0.5 - (0.4 * fr.uLookP3.z)), 0.5, dm))) * ((1.0 + (0.9 * fr.uLookP3.z)))), 0.0, 1.0));
-	if ((fr.uAdd > 0.5)) {
-		var aura: f32 = pow(core, mix(1.8, 0.7, fr.uGlow));
-		var sizeK: f32 = (0.5 + fr.uGlow);
-		var col: vec3f = (((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * fr.uGhost) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
-		var ga: f32 = (((core * fr.uGhost) * dofAlpha) * ((1.0 - vDk)));
-		if ((fr.uFr.x > 0.5)) {
-			ga *= clamp((dot(vColor, vec3f(0.3, 0.59, 0.11)) * 5.0), 0.0, 1.0);
+		var sa: f32 = (((vSp.w * exp(-pw)) * fr.uGhost) * ((1.0 - vDk)));
+		if ((sa < 0.004)) {
+			discard;
 		}
-		gl_FragColor = vec4f((col + (specCol * ga)), ga);
+		if ((fr.uAdd > 0.5)) {
+			gl_FragColor = vec4f(((vColor * fr.uDens) * ((0.2 + (0.25 * fr.uGlow)))), sa);
+		} else {
+			gl_FragColor = vec4f(vColor, sa);
+		}
 	} else {
-		gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), (dofAlpha * ((1.0 - vDk))));
+		var dm: f32 = length(c);
+		var gA: f32 = 1.0;
+		if ((fr.uGlyph.x > 0.5)) {
+			var guv: vec2f = vec2f((((floor((vGl * ((fr.uGlyph.z - 0.001)))) + gl_PointCoord.x)) / fr.uGlyph.z), (1.0 - gl_PointCoord.y));
+			gA = textureSampleLevel(atlasTex, linSamp, guv, 0.0).a;
+			if ((gA < 0.3)) {
+				discard;
+			}
+			dm = 0.0;
+		}
+		if ((fr.uShape < 0.5)) {
+			dm = max(abs(c.x), abs(c.y));
+		} else if (((fr.uShape > 3.5) && (fr.uShape < 4.5))) {
+			dm = (abs(c.x) + abs(c.y));
+		}
+		if ((dm > 0.5)) {
+			discard;
+		}
+		if ((((fr.uShape > 2.5) && (fr.uShape < 3.5)) && (dm < 0.29))) {
+			discard;
+		}
+		if (((fr.uShape > 4.5) && (min(abs(c.x), abs(c.y)) > 0.16))) {
+			discard;
+		}
+		var r2: f32 = (dm * dm);
+		var core: f32 = select((1.0 - smoothstep(0.0, 0.25, r2)), gA, (fr.uGlyph.x > 0.5));
+		if (((fr.uShape > 2.5) && (fr.uShape < 3.5))) {
+			core = (1.0 - smoothstep(0.0, 0.1, abs((dm - 0.4))));
+		}
+		var sph: f32 = 1.0;
+		if (((fr.uShape > 1.5) && (fr.uShape < 2.5))) {
+			var n: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
+			sph = (0.4 + (0.75 * max(dot(n, normalize(vec3f(-0.4, 0.6, 0.7))), 0.0)));
+		}
+		var specCol: vec3f = vec3f(0.0);
+		if (((fr.uLookP4.x > 0.001) && (fr.uGlyph.x < 0.5))) {
+			var ns: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
+			specCol = (((mix(vColor, vec3f(1.0), 0.65) * pow(max(dot(ns, normalize(vec3f(-0.35, 0.55, 0.75))), 0.0), 18.0)) * fr.uLookP4.x) * 1.4);
+		}
+		if ((vCoc > 0.01)) {
+			var bokeh: f32 = (1.0 - smoothstep(0.16, 0.25, r2));
+			core = mix(core, bokeh, (vCoc * 0.8));
+		}
+		var dofAlpha: f32 = ((1.0 / ((1.0 + (vCoc * 1.8)))) * clamp((((1.0 - smoothstep((0.5 - (0.4 * fr.uLookP3.z)), 0.5, dm))) * ((1.0 + (0.9 * fr.uLookP3.z)))), 0.0, 1.0));
+		if ((fr.uAdd > 0.5)) {
+			var aura: f32 = pow(core, mix(1.8, 0.7, fr.uGlow));
+			var sizeK: f32 = (0.5 + fr.uGlow);
+			var col: vec3f = (((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * fr.uGhost) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
+			var ga: f32 = (((core * fr.uGhost) * dofAlpha) * ((1.0 - vDk)));
+			if ((fr.uFr.x > 0.5)) {
+				ga *= clamp((dot(vColor, vec3f(0.3, 0.59, 0.11)) * 5.0), 0.0, 1.0);
+			}
+			gl_FragColor = vec4f((col + (specCol * ga)), ga);
+		} else {
+			gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), (dofAlpha * ((1.0 - vDk))));
+		}
 	}
 }
 
@@ -76464,15 +80090,17 @@ struct VOut {
 	@location(1) misc: vec3f,
 	@location(2) gl: f32,
 	@location(3) pc: vec2f,
+	@location(4) sp: vec4f,
 }
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
 	var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
 	let corner = corners[vi];
-	let a = outA[ii];
-	let b = outB[ii];
-	let c = outC[ii];
+	let id = order[ii];
+	let a = outA[id];
+	let b = outB[id];
+	let c = outC[id];
 	var clip = a;
 
 	clip.z = (clip.z + clip.w) * 0.5;
@@ -76484,6 +80112,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 	o.misc = vec3f(c.x, c.y, c.z);
 	o.gl = c.w;
 	o.pc = vec2f(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+	o.sp = outD[id];
 	return o;
 }
 
@@ -76494,6 +80123,7 @@ fn setup_in(in: VOut) {
 	vCoc = in.misc.z;
 	vGl = in.gl;
 	gl_PointCoord = in.pc;
+	vSp = in.sp;
 }
 
 @fragment
@@ -76545,6 +80175,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -76666,7 +80298,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -76688,12 +80319,15 @@ struct Frame {
 @group(0) @binding(3) var<storage, read> outC: array<vec4f>;
 @group(0) @binding(4) var atlasTex: texture_2d<f32>;
 @group(0) @binding(5) var linSamp: sampler;
+@group(0) @binding(6) var<storage, read> outD: array<vec4f>;
+@group(0) @binding(7) var<storage, read> order: array<u32>;
 
 var<private> vColor: vec3f;
 var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_FragColor: vec4f;
 var<private> gl_PointCoord: vec2f;
 
@@ -76782,15 +80416,17 @@ struct VOut {
 	@location(1) misc: vec3f,
 	@location(2) gl: f32,
 	@location(3) pc: vec2f,
+	@location(4) sp: vec4f,
 }
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
 	var corners = array<vec2f, 4>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
 	let corner = corners[vi];
-	let a = outA[ii];
-	let b = outB[ii];
-	let c = outC[ii];
+	let id = order[ii];
+	let a = outA[id];
+	let b = outB[id];
+	let c = outC[id];
 	var clip = a;
 
 	clip.z = (clip.z + clip.w) * 0.5;
@@ -76802,6 +80438,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
 	o.misc = vec3f(c.x, c.y, c.z);
 	o.gl = c.w;
 	o.pc = vec2f(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+	o.sp = outD[id];
 	return o;
 }
 
@@ -76812,6 +80449,7 @@ fn setup_in(in: VOut) {
 	vCoc = in.misc.z;
 	vGl = in.gl;
 	gl_PointCoord = in.pc;
+	vSp = in.sp;
 }
 
 @fragment
@@ -76935,6 +80573,7 @@ this.slitTex = D.createTexture({ size: [1, 1, 1], format: 'rgba8unorm-srgb', usa
 this.sortTex = this._tex2d(1, 1, 'rg32float');
 this.experimentField = this._tex2d(1, 1, 'rgba32float');
 this.experimentShapes = this._tex2d(1, 1, 'rgba32float');
+this.splatTex = this._tex2d(1, 1, 'rgba32float');
 D.queue.writeTexture({ texture: this.scrTex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
 const C = GPUShaderStage.COMPUTE;
 const V = GPUShaderStage.VERTEX;
@@ -76944,7 +80583,7 @@ this.computeBGL = D.createBindGroupLayout({
 entries: [
 { binding: 0, visibility: C, buffer: { type: 'uniform' } },
 ...[1, 2, 3, 4].map((binding) => ({ binding, visibility: C, buffer: ro })),
-...[9, 10, 11].map((binding) => ({ binding, visibility: C, buffer: { type: 'storage' } })),
+...[8, 9, 10, 11].map((binding) => ({ binding, visibility: C, buffer: { type: 'storage' } })),
 ...this.texLayout(),
 ],
 });
@@ -76956,6 +80595,8 @@ entries: [
 { binding: 3, visibility: V, buffer: ro },
 { binding: 4, visibility: F, texture: { sampleType: 'float' } },
 { binding: 5, visibility: F, sampler: { type: 'filtering' } },
+{ binding: 6, visibility: V, buffer: ro },
+{ binding: 7, visibility: V, buffer: ro },
 ],
 });
 this.dummyBuf = D.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
@@ -76982,6 +80623,7 @@ t(20, 'unfilterable-float', '2d-array'),
 t(21, 'unfilterable-float'),
 t(22, 'unfilterable-float'),
 t(23, 'unfilterable-float'),
+t(24, 'unfilterable-float'),
 ];
 }
 texEntries() {
@@ -76998,6 +80640,7 @@ return [
 { binding: 21, resource: this.sortTex.createView() },
 { binding: 22, resource: this.experimentField.createView() },
 { binding: 23, resource: this.experimentShapes.createView() },
+{ binding: 24, resource: this.splatTex.createView() },
 ];
 }
 _resize(key, w, h, format, external) {
@@ -77027,10 +80670,27 @@ L.bufs[k]?.destroy();
 L.bufs[k] = D.createBuffer({ size: n * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
 }
 for (const g of GROUPS) this._writeGroup(L, g);
-for (const k of ['outA', 'outB', 'outC']) {
+for (const k of ['outA', 'outB', 'outC', 'outD']) {
 L.bufs[k]?.destroy();
 L.bufs[k] = D.createBuffer({ size: n * 16, usage: GPUBufferUsage.STORAGE | (k === 'outA' ? GPUBufferUsage.COPY_SRC : 0) });
 }
+L.bufs.order?.destroy();
+L.bufs.order = D.createBuffer({ size: Math.max(16, n * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+this.setOrder(null, layer);
+}
+setOrder(order, layer = 'main') {
+const L = this.layers[layer];
+if (!L) return;
+let o = order && order.length === L.count ? order : null;
+if (!o) {
+o = new Uint32Array(L.count);
+for (let i = 0; i < L.count; i++) o[i] = i;
+}
+this.device.queue.writeBuffer(L.bufs.order, 0, o.buffer, o.byteOffset, L.count * 4);
+}
+setSplatTex(data, w, h) {
+const tex = this._resize('splatTex', w, h, 'rgba32float');
+this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 16 }, [w, h]);
 }
 _writeGroup(L, g) {
 const [b, half] = PAIR[g];
@@ -77067,12 +80727,13 @@ e(4, b.in3),
 e(9, b.outA),
 e(10, b.outB),
 e(11, b.outC),
+e(8, b.outD),
 ...this.texEntries(),
 ],
 });
 const renderGroup = D.createBindGroup({
 layout: this.renderBGL,
-entries: [e(0, it.buf), e(1, b.outA), e(2, b.outB), e(3, b.outC), { binding: 4, resource: this.atlasTex.createView() }, { binding: 5, resource: this.sampler }],
+entries: [e(0, it.buf), e(1, b.outA), e(2, b.outB), e(3, b.outC), { binding: 4, resource: this.atlasTex.createView() }, { binding: 5, resource: this.sampler }, e(6, b.outD), e(7, b.order)],
 });
 return (it.groups[layer] = { computeGroup, renderGroup, ver: L.ver, tex: this.texVersion });
 }
@@ -77208,11 +80869,12 @@ this.pipelines.compute = p;
 }
 const renderLayout = D.createPipelineLayout({ bindGroupLayouts: [this.renderBGL] });
 const renderModule = D.createShaderModule({ code: pointsRenderWGSL });
-for (const key of ['add', 'normal', 'add-rt', 'normal-rt']) {
+for (const key of ['add', 'normal', 'splat', 'add-rt', 'normal-rt', 'splat-rt']) {
 const mode = key;
 if (this.pipelines['points-' + mode]) continue;
 const module = renderModule;
 const add = key.startsWith('add');
+const soft = key.startsWith('splat');
 const rt = key.endsWith('-rt');
 jobs.push(
 D.createRenderPipelineAsync({
@@ -77224,12 +80886,12 @@ entryPoint: rt ? 'fs_raw' : 'fs',
 targets: [
 {
 format: rt ? RT_FORMAT : this.format,
-blend: add ? BLEND_ADD : undefined,
+blend: add ? BLEND_ADD : soft ? BLEND_NORMAL : undefined,
 },
 ],
 },
 primitive: { topology: 'triangle-strip' },
-depthStencil: { format: 'depth24plus', depthWriteEnabled: !add, depthCompare: 'less-equal' },
+depthStencil: { format: 'depth24plus', depthWriteEnabled: !add && !soft, depthCompare: 'less-equal' },
 }).then((p) => {
 this.pipelines['points-' + mode] = p;
 })
@@ -77317,7 +80979,8 @@ const depth = this._depthFor(w, h);
 const add = shared.uAdd.value > 0.5;
 const enc = opts.encoder || D.createCommandEncoder();
 const view = opts.view || this.ctx.getCurrentTexture().createView();
-const pipeMain = this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
+const soft = !add && shared.uSplat?.value.x > 0.5;
+const pipeMain = (soft && this.pipelines['points-splat' + (rt ? '-rt' : '')]) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
 let first = !opts.noClear;
 let slot = 1;
 list.forEach((own, i) => {
@@ -77400,7 +81063,7 @@ dispose() {
 for (const L of Object.values(this.layers)) for (const b of Object.values(L.bufs)) b.destroy();
 this.layers = {};
 for (const it of this.insts) it.buf.destroy();
-for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes]) t.destroy();
+for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex]) t.destroy();
 this.dummyBuf.destroy();
 this.pick?.buf?.destroy();
 this.depth?.destroy();
@@ -77413,8 +81076,8 @@ __defs['src/effects/shaders/wgsl/generated/mesh-programs.js'] = function (__expo
 __def(__exports, 'MESH_PROGRAMS', () => MESH_PROGRAMS);
 const MESH_PROGRAMS = {
 "links": {
-"compute": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> inS0: array<vec4f>;\n@group(0) @binding(2) var<storage, read> inS1: array<vec4f>;\n@group(0) @binding(3) var<storage, read> inS2: array<vec4f>;\n@group(0) @binding(4) var<storage, read> inS3: array<vec4f>;\n@group(0) @binding(5) var<storage, read> inS4: array<vec4f>;\n@group(0) @binding(9) var<storage, read_write> outClip: array<vec4f>;\n@group(0) @binding(10) var<storage, read_write> outV0: array<vec4f>;\n@group(0) @binding(11) var<storage, read_write> outV1: array<vec4f>;\n@group(0) @binding(12) var specTex: texture_2d<f32>;\n@group(0) @binding(13) var linSamp: sampler;\n@group(0) @binding(14) var pieceTex: texture_2d<f32>;\n@group(0) @binding(15) var frTex: texture_2d_array<f32>;\n@group(0) @binding(16) var heroTex: texture_2d<f32>;\n@group(0) @binding(17) var scrTex: texture_2d<f32>;\n@group(0) @binding(18) var scrDep: texture_2d<f32>;\n@group(0) @binding(19) var scrMTex: texture_2d<f32>;\n@group(0) @binding(20) var slitTex: texture_2d_array<f32>;\n@group(0) @binding(21) var sortTex: texture_2d<f32>;\n@group(0) @binding(22) var experimentField: texture_2d<f32>;\n@group(0) @binding(23) var experimentShapes: texture_2d<f32>;\n\nvar<private> aOrigin: vec3f;\nvar<private> aTarget: vec3f;\nvar<private> aIdx: f32;\nvar<private> aOriginB: vec3f;\nvar<private> aTargetB: vec3f;\nvar<private> aIdxB: f32;\nvar<private> aDepth: f32;\nvar<private> aDepthB: f32;\nvar<private> aEnd: f32;\nvar<private> aSide: f32;\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vEnd: f32;\nvar<private> vIdx: f32;\nvar<private> vSide: f32;\nvar<private> vStrain: f32;\nvar<private> gl_Position: vec4f;\n\nfn glsl_mod_f(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }\n\nvar<private> gGl: f32 = 0.0;\nvar<private> gCh: f32 = -1.0;\nvar<private> gDrop: f32 = 0.0;\nvar<private> gGrow: f32 = 1.0;\nvar<private> gGrowE: f32 = 0.0;\nvar<private> gBurst: f32 = 0.0;\nvar<private> gScopeG: f32 = 0.0;\nvar<private> gScopeT: f32 = 0.0;\nvar<private> gScopeD: f32 = 0.0;\nvar<private> gDepth: f32 = 0.5;\nvar<private> gMorphLT: f32 = 1.0;\nvar<private> gCrumbleLive: f32 = 0.0;\nvar<private> gCrumbleFade: f32 = 0.0;\nvar<private> gCrumblePos: vec3f = vec3f(0.0);\nvar<private> gDisK: f32 = 0.0;\nvar<private> gDepthG: f32 = 0.0;\nvar<private> gNormal: vec3f = vec3f(0.0);\nvar<private> gLum: f32 = 0.5;\nvar<private> gHypW: f32 = 0.0;\nvar<private> gHypF: f32 = 0.0;\nvar<private> gChN: f32 = 0.0;\n\nfn mod289_vec3(x_in: vec3f) -> vec3f {\n\tvar x: vec3f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn mod289_vec4(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn permute(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn mod289_vec4((((((x * 34.0)) + 1.0)) * x));\n}\n\nfn taylorInvSqrt(r_in: vec4f) -> vec4f {\n\tvar r: vec4f = r_in;\n\treturn (1.79284291400159 - (0.85373472095314 * r));\n}\n\nfn snoise(v_in: vec3f) -> f32 {\n\tvar v: vec3f = v_in;\n\tconst C: vec2f = vec2f((1.0 / 6.0), (1.0 / 3.0));\n\tconst D: vec4f = vec4f(0.0, 0.5, 1.0, 2.0);\n\tvar i: vec3f = floor((v + dot(v, C.yyy)));\n\tvar x0: vec3f = ((v - i) + dot(i, C.xxx));\n\tvar g: vec3f = step(x0.yzx, x0.xyz);\n\tvar l: vec3f = (1.0 - g);\n\tvar i1: vec3f = min(g.xyz, l.zxy);\n\tvar i2: vec3f = max(g.xyz, l.zxy);\n\tvar x1: vec3f = ((x0 - i1) + C.xxx);\n\tvar x2: vec3f = ((x0 - i2) + C.yyy);\n\tvar x3: vec3f = (x0 - D.yyy);\n\ti = mod289_vec3(i);\n\tvar p: vec4f = permute(((permute(((permute((i.z + vec4f(0.0, i1.z, i2.z, 1.0))) + i.y) + vec4f(0.0, i1.y, i2.y, 1.0))) + i.x) + vec4f(0.0, i1.x, i2.x, 1.0)));\n\tvar n_: f32 = 0.142857142857;\n\tvar ns: vec3f = ((n_ * D.wyz) - D.xzx);\n\tvar j: vec4f = (p - (49.0 * floor(((p * ns.z) * ns.z))));\n\tvar x_: vec4f = floor((j * ns.z));\n\tvar y_: vec4f = floor((j - (7.0 * x_)));\n\tvar x: vec4f = ((x_ * ns.x) + ns.yyyy);\n\tvar y: vec4f = ((y_ * ns.x) + ns.yyyy);\n\tvar h: vec4f = ((1.0 - abs(x)) - abs(y));\n\tvar b0: vec4f = vec4f(x.xy, y.xy);\n\tvar b1: vec4f = vec4f(x.zw, y.zw);\n\tvar s0: vec4f = ((floor(b0) * 2.0) + 1.0);\n\tvar s1: vec4f = ((floor(b1) * 2.0) + 1.0);\n\tvar sh: vec4f = -step(h, vec4f(0.0));\n\tvar a0: vec4f = (b0.xzyw + (s0.xzyw * sh.xxyy));\n\tvar a1: vec4f = (b1.xzyw + (s1.xzyw * sh.zzww));\n\tvar p0: vec3f = vec3f(a0.xy, h.x);\n\tvar p1: vec3f = vec3f(a0.zw, h.y);\n\tvar p2: vec3f = vec3f(a1.xy, h.z);\n\tvar p3: vec3f = vec3f(a1.zw, h.w);\n\tvar norm: vec4f = taylorInvSqrt(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));\n\tp0 *= vec3f(norm.x);\n\tp1 *= vec3f(norm.y);\n\tp2 *= vec3f(norm.z);\n\tp3 *= vec3f(norm.w);\n\tvar m: vec4f = max((0.6 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3))), vec4f(0.0));\n\tm = (m * m);\n\treturn (42.0 * dot((m * m), vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3))));\n}\n\nfn curlNoise(p_in: vec3f) -> vec3f {\n\tvar p: vec3f = p_in;\n\tconst e: f32 = 0.08;\n\tvar n1: f32 = snoise((p + vec3f(e, 0.0, 0.0)));\n\tvar n2: f32 = snoise((p - vec3f(e, 0.0, 0.0)));\n\tvar n3: f32 = snoise((p + vec3f(0.0, e, 0.0)));\n\tvar n4: f32 = snoise((p - vec3f(0.0, e, 0.0)));\n\tvar n5: f32 = snoise((p + vec3f(0.0, 0.0, e)));\n\tvar n6: f32 = snoise((p - vec3f(0.0, 0.0, e)));\n\treturn normalize((vec3f((((n4 - n3)) - ((n6 - n5))), (((n6 - n5)) - ((n2 - n1))), (((n2 - n1)) - ((n4 - n3)))) + 1e-5));\n}\n\nfn hash11(p_in: f32) -> f32 {\n\tvar p: f32 = p_in;\n\treturn fract((sin((p * 127.1)) * 43758.5453));\n}\n\nfn hit2(b_in: bool) -> f32 {\n\tvar b: bool = b_in;\n\treturn select(0.0, 1.0, b);\n}\n\nfn contactAt(c_in: vec3f, st_in: f32, base_in: vec3f, rad_in: vec3f, pos: ptr<function, vec3f>) {\n\tvar c: vec3f = c_in;\n\tvar st: f32 = st_in;\n\tvar base: vec3f = base_in;\n\tvar rad: vec3f = rad_in;\n\tvar dd: vec3f = (base - c);\n\tvar r: f32 = fr.uContact.y;\n\tvar d2: f32 = dot(dd, dd);\n\tif (((d2 >= (r * r)) || (st < 0.001))) {\n\t\treturn;\n\t}\n\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\tvar k: f32 = ((f * st) * fr.uContact.x);\n\tif ((fr.uContact.z < 0.5)) {\n\t\t(*pos) += ((rad * k) * 0.4);\n\t} else if ((fr.uContact.z < 1.5)) {\n\t\tvar ax: vec3f = normalize((c + vec3f(1e-4)));\n\t\tvar a: f32 = (k * 2.4);\n\t\tvar q: vec3f = ((*pos) - c);\n\t\t(*pos) = (((c + (q * cos(a))) + (cross(ax, q) * sin(a))) + ((ax * dot(ax, q)) * ((1.0 - cos(a)))));\n\t} else if ((fr.uContact.z < 2.5)) {\n\t\t(*pos) -= ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 3.5)) {\n\t\t(*pos) += ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 4.5)) {\n\t\t(*pos) += (((rad * sin(((length(dd) * 20.0) - (fr.uTime * 6.0)))) * k) * 0.14);\n\t} else if ((fr.uContact.z < 5.5)) {\n\t\tvar hh: f32 = fract((sin(dot(base.xz, vec2f(12.9898, 78.233))) * 43758.5453));\n\t\t(*pos).y -= (((k * k) * 0.55) * ((0.6 + (0.8 * hh))));\n\t\t{ let _sw0 = ((*pos).xz + vec2f(((((hh - 0.5)) * k) * 0.06))); (*pos) = vec3f(_sw0.x, (*pos).y, _sw0.y); }\n\t} else if ((fr.uContact.z < 6.5)) {\n\t\t(*pos) += ((curlNoise(((base * 3.0) + (fr.uTime * 0.8))) * k) * 0.45);\n\t}\n}\n\nfn contactK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar m: f32 = 0.0;\n\tvar r: f32 = (fr.uContact.y * ((1.0 + (0.12 * sin((fr.uTime * 4.0))))));\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uTrk[i].w));\n\t\t}\n\t}\n\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uImp[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uImp[i].w));\n\t\t}\n\t}\n\treturn clamp((m * fr.uContact.x), 0.0, 1.0);\n}\n\nfn markK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif (((fr.uMark.x < 0.5) || (fr.uContact.w < 0.5))) {\n\t\treturn 0.0;\n\t}\n\tvar m: f32 = 0.0;\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < fr.uMark.y)) {\n\t\t\tm = max(m, (1.0 - (d / fr.uMark.y)));\n\t\t}\n\t}\n\treturn (((m * m) * ((3.0 - (2.0 * m)))) * fr.uMark.z);\n}\n\nfn hueRot(c_in: vec3f, a_in: f32) -> vec3f {\n\tvar c: vec3f = c_in;\n\tvar a: f32 = a_in;\n\tvar k: vec3f = vec3f(0.57735);\n\treturn (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));\n}\n\nfn sliceK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif ((fr.uSlice.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);\n\tvar nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));\n\tvar c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));\n\tvar v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);\n\tvar coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);\n\treturn (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);\n}\n\nfn disK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tif ((fr.uDis.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar st: f32 = fr.uDisP.x;\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif (((st > 2.5) && (st < 3.5))) {\n\t\ty01 = (floor(((y01 * 12.0) + 0.001)) / 12.0);\n\t}\n\tvar h: f32 = select(hash11((idx * 37.3)), hash11((floor((idx * 1800.0)) * 0.731)), (((st > 3.5) && (st < 4.5))));\n\tvar jit: f32 = select(select(select(select(select(select(select(0.1, 0.12, (st < 6.5)), 0.18, (st < 5.5)), 0.3, (st < 4.5)), 0.0, (st < 3.5)), 0.03, (st < 2.5)), 0.28, (st < 1.5)), 0.16, (st < 0.5));\n\tvar m: f32 = fr.uDis.y;\n\tvar still: bool = (fr.uAnimN < 0.5);\n\tvar ord: f32;\n\tif ((m < 0.5)) {\n\t\tord = (1.0 - y01);\n\t} else if ((m < 1.5)) {\n\t\tord = select(hash11((idx * 13.7)), ((snoise((b * 1.7)) * 0.5) + 0.5), still);\n\t} else if ((m < 2.5)) {\n\t\tord = y01;\n\t} else if ((m < 3.5)) {\n\t\tord = select(y01, clamp(((((b.x - fr.uCen.x)) * 0.3) + 0.5), 0.0, 1.0), still);\n\t} else {\n\t\tvar r01: f32 = clamp((length((b - fr.uCen)) / max((((fr.uYR.y - fr.uYR.x)) * 0.6), 0.3)), 0.0, 1.0);\n\t\tord = select((1.0 - r01), r01, (m < 4.5));\n\t}\n\tord = ((ord * ((1.0 - jit))) + (h * jit));\n\tvar w: f32 = max(fr.uDisQ.x, 0.06);\n\tif (((st > 1.5) && (st < 2.5))) {\n\t\tw *= 0.45;\n\t}\n\treturn clamp(((((fr.uDis.x * ((1.0 + w))) - ord)) / w), 0.0, 1.0);\n}\n\nfn growK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tvar S: f32 = max((fr.uYR.y - fr.uYR.x), 0.5);\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tvar d: f32;\n\tif ((fr.uGrow.y < 0.5)) {\n\t\td = ((y01 * 0.8) + (clamp((length((b.xz - fr.uCen.xz)) / S), 0.0, 1.0) * 0.2));\n\t} else if ((fr.uGrow.y < 1.5)) {\n\t\td = clamp((distance(b, fr.uGrowSeed) / ((S * 1.5))), 0.0, 1.0);\n\t} else {\n\t\td = clamp((length((b - fr.uCen)) / ((S * 0.7))), 0.0, 1.0);\n\t}\n\tvar nz: f32 = select(hash11((floor((idx * 700.0)) * 0.37)), ((snoise(((b * 3.0) + 7.0)) * 0.5) + 0.5), (fr.uAnimN < 0.5));\n\td = clamp(((d + ((((nz - 0.5)) * 0.45) * fr.uGrow.z)) + (((hash11((idx * 9.1)) - 0.5)) * 0.03)), 0.0, 1.0);\n\tvar w: f32 = max(fr.uGrow.w, 0.04);\n\treturn clamp(((((fr.uGrow.x * ((1.0 + w))) - d)) / w), 0.0, 1.0);\n}\n\nfn morphLocal(A_in: vec3f, B_in: vec3f, idx_in: f32) -> f32 {\n\tvar A: vec3f = A_in;\n\tvar B: vec3f = B_in;\n\tvar idx: f32 = idx_in;\n\tvar h: f32 = hash11((idx * 3.17));\n\tvar msty: i32 = i32((fr.uMorphS.x + 0.5));\n\tif ((msty == 15)) {\n\t\tvar p: vec3f = ((((A + B)) * 0.5) - fr.uCen);\n\t\tvar freq: f32 = (4.0 + (fr.uMorphS.z * 4.0));\n\t\tvar band: f32 = ((sin(((((p.x + (p.z * 0.47))) * freq) + sin((p.y * 4.0)))) * 0.56) + (sin((((p.y - (p.z * 0.38))) * ((freq * 0.78)))) * 0.44));\n\t\tvar edge: f32 = (0.5 + (band * 0.40));\n\t\treturn smoothstep((edge - 0.034), (edge + 0.034), fr.uMorph);\n\t}\n\tif ((msty == 8)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t}\n\tif ((msty == 13)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t}\n\tvar ord: f32 = h;\n\tvar so: i32 = i32((fr.uMorphO.x + 0.5));\n\tvar yN: f32 = clamp((((A.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif ((so == 1)) {\n\t\tord = ((yN * 0.85) + (h * 0.15));\n\t} else if ((so == 2)) {\n\t\tord = ((((1.0 - yN)) * 0.85) + (h * 0.15));\n\t} else if ((so == 3)) {\n\t\tord = ((clamp((length(A) / 1.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 4)) {\n\t\tord = ((clamp((((A.x + 1.2)) / 2.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 5)) {\n\t\tord = ((((1.0 - gDepth)) * 0.85) + (h * 0.15));\n\t} else if ((so == 6)) {\n\t\tord = ((gDepth * 0.85) + (h * 0.15));\n\t}\n\tif ((msty == 10)) {\n\t\tord = ((((1.0 - gDepth)) * 0.8) + (h * 0.2));\n\t}\n\tif ((msty == 11)) {\n\t\tord = ((clamp((((B.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0) * 0.92) + (h * 0.08));\n\t}\n\tvar sg: f32 = fr.uMorphS.z;\n\treturn clamp(((fr.uMorph * ((1.0 + sg))) - (ord * sg)), 0.0, 1.0);\n}\n\nfn morphEase(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar e: i32 = i32((fr.uMorphO.y + 0.5));\n\tif ((e == 1)) {\n\t\treturn (((x * x) * x) * (((x * (((x * 6.0) - 15.0))) + 10.0)));\n\t}\n\tif ((e == 2)) {\n\t\tvar c1: f32 = 1.70158;\n\t\tvar y: f32 = (x - 1.0);\n\t\treturn ((1.0 + (((((c1 + 1.0)) * y) * y) * y)) + ((c1 * y) * y));\n\t}\n\treturn ((x * x) * ((3.0 - (2.0 * x))));\n}\n\nfn frDec(a_in: f32) -> f32 {\n\tvar a: f32 = a_in;\n\tif ((fr.uFr8.x < 0.5)) {\n\t\treturn a;\n\t}\n\treturn (glsl_mod_f(floor(((a * 255.0) + 0.5)), 128.0) / 127.0);\n}\n\nfn frPlace(lay_in: f32, k_in: f32, n_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar lay: f32 = lay_in;\n\tvar k: f32 = k_in;\n\tvar n: f32 = n_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar t: f32 = select(0.5, (k / ((n - 1.0))), (n > 1.0));\n\tvar W: f32 = fr.uFr2.z;\n\tvar H: f32 = fr.uFr2.w;\n\tvar depth: f32 = fr.uFr3.x;\n\t(*nrm) = vec3f(0.0, 0.0, 1.0);\n\tif (((lay > 0.5) && (lay < 1.5))) {\n\t\tvar gx: f32 = ceil(sqrt((n * ((W / H)))));\n\t\tvar gy: f32 = ceil((n / gx));\n\t\tvar s: f32 = min((2.4 / ((gx * W))), (2.4 / ((gy * H))));\n\t\tvar cx: f32 = glsl_mod_f(k, gx);\n\t\tvar cy: f32 = floor((k / gx));\n\t\treturn vec3f(((((((cx - (((gx - 1.0)) * 0.5))) * W) * s) * 1.04) + ((u * W) * s)), (((((((((gy - 1.0)) * 0.5) - cy)) * H) * s) * 1.04) + ((v * H) * s)), 0.0);\n\t}\n\tvar ad: f32 = (k - fr.uFr4.x);\n\tif ((lay > 4.5)) {\n\t\tvar R: f32 = 2.4;\n\t\tvar sc: f32 = mix(1.0, 0.7, min(abs(ad), 1.0));\n\t\tvar da: f32 = min(((W * 0.6) / R), (2.2 / max(1.0, (((n - 1.0)) * 0.5))));\n\t\tvar a: f32 = (sign(ad) * (((min(abs(ad), 1.0) * (((W * 0.86) / R))) + (max((abs(ad) - 1.0), 0.0) * da))));\n\t\t(*nrm) = vec3f(sin(a), 0.0, cos(a));\n\t\treturn ((vec3f((R * sin(a)), 0.0, ((R * cos(a)) - R)) + (((vec3f(cos(a), 0.0, -sin(a)) * u) * W) * sc)) + vec3f(0.0, ((v * H) * sc), 0.0));\n\t}\n\tif ((lay > 3.5)) {\n\t\tvar age: f32 = max(0.0, -ad);\n\t\treturn vec3f(((u * W) + (fr.uFr8.y * age)), ((v * H) + (fr.uFr8.z * age)), (-fr.uFr9.z * age));\n\t}\n\tif (((lay > 1.5) && (lay < 2.5))) {\n\t\tvar sc: f32 = 0.5;\n\t\tvar aa: f32 = abs(ad);\n\t\tvar c1: f32 = ((W * 0.54) + ((W * sc) * 0.53));\n\t\tvar c: f32 = select((c1 + (((((aa - 1.0)) * W) * sc) * 1.06)), (aa * c1), (aa < 1.0));\n\t\tvar s: f32 = mix(1.0, sc, min(aa, 1.0));\n\t\treturn vec3f(((sign(ad) * c) + ((u * W) * s)), ((v * H) * s), 0.0);\n\t}\n\tvar dz: f32 = select(1.0, -1.0, (((fr.uFr4.y > 0.5) && (fr.uFr4.y < 1.5))));\n\tvar kz: f32 = k;\n\tvar cen: f32 = select(fr.uFr4.x, (((n - 1.0)) * 0.5), (fr.uFr6.y > 0.5));\n\tvar ts: f32 = select(1.0, (1.0 - (0.72 * clamp((max(-ad, 0.0) / max((n - 1.0), 1.0)), 0.0, 1.0))), (lay > 2.5));\n\treturn vec3f(((u * W) * ts), ((v * H) * ts), (((((kz - cen)) * depth) / max((n - 1.0), 1.0)) * dz));\n}\n\nfn frMix(k_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar k: f32 = k_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar nA: vec3f;\n\tvar nB: vec3f;\n\tvar pA: vec3f = frPlace(fr.uFr3.y, k, fr.uFr.y, u, v, &nA);\n\tif ((fr.uFr3.w > 0.0001)) {\n\t\tvar pB: vec3f = frPlace(fr.uFr3.z, k, fr.uFr.y, u, v, &nB);\n\t\tvar m: f32 = ((fr.uFr3.w * fr.uFr3.w) * ((3.0 - (2.0 * fr.uFr3.w))));\n\t\t(*nrm) = normalize(mix(nA, nB, m));\n\t\treturn mix(pA, pB, m);\n\t}\n\t(*nrm) = nA;\n\treturn pA;\n}\n\nfn frBlockPos(aIdx_in: f32, nrm: ptr<function, vec3f>, kk: ptr<function, f32>, cell: ptr<function, vec2f>) -> vec3f {\n\tvar aIdx: f32 = aIdx_in;\n\tvar ip: f32 = floor(((aIdx * fr.uFr.w) + 0.5));\n\tvar k: f32 = floor((ip / fr.uFr.z));\n\tvar loc: f32 = (ip - (k * fr.uFr.z));\n\tvar ci: f32 = glsl_mod_f(loc, fr.uFr2.x);\n\tvar cj: f32 = floor((loc / fr.uFr2.x));\n\t(*kk) = k;\n\t(*cell) = vec2f(ci, cj);\n\tvar jt: vec2f = (vec2f(fract((sin((k * 12.9898)) * 43758.5453)), fract((sin(((k * 78.233) + 1.7)) * 24634.6345))) - 0.5);\n\treturn frMix(k, (((((ci + 0.5) + (jt.x * 0.9))) / fr.uFr2.x) - 0.5), (0.5 - ((((cj + 0.5) + (jt.y * 0.9))) / fr.uFr2.y)), nrm);\n}\n\nfn frShow(k_in: f32, tcol: ptr<function, vec3f>) -> vec4f {\n\tvar k: f32 = k_in;\n\tvar n: f32 = fr.uFr.y;\n\tvar idx: f32 = fr.uFr4.x;\n\tvar mode: i32 = i32((fr.uFr4.y + 0.5));\n\tvar d: f32 = (k - idx);\n\tvar fw: f32 = max(2.0, (n * 0.04));\n\tvar w: f32 = 1.0;\n\tvar lift: f32 = 0.0;\n\tvar tint: f32 = 0.0;\n\t(*tcol) = fr.uP2;\n\tif ((mode == 0)) {\n\t\tvar hl: f32 = fr.uFr4.w;\n\t\tif ((hl > 0.001)) {\n\t\t\tw = ((1.0 - (0.5 * hl)) + ((((0.5 + (1.4 * hl))) * max(0.0, (1.0 - (abs(d) / 2.5)))) * hl));\n\t\t}\n\t\tif ((d < -0.5)) {\n\t\t\tw *= (0.45 + (0.55 / ((1.0 + (0.2 * (-d))))));\n\t\t}\n\t\tif (((((d > 0.5) && (fr.uFr6.y < 0.5)) && (abs((fr.uFr3.y - 2.0)) > 0.5)) && (abs((fr.uFr3.y - 5.0)) > 0.5))) {\n\t\t\tw *= select(select(1.0, 0.4, (fr.uFr5.z > 0.5)), 0.0, (fr.uFr5.z > 1.5));\n\t\t}\n\t} else if ((mode == 1)) {\n\t\tif ((d < 0.0)) {\n\t\t\tw = max(0.0, (1.0 + (d / fw)));\n\t\t}\n\t\tlift = (1.0 - w);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 2)) {\n\t\tif ((d > 0.0)) {\n\t\t\tw = (max(0.0, (1.0 - (d / fw))) * (select(0.0, 0.5, (d <= fw))));\n\t\t\tlift = (-((1.0 - w)) * 0.6);\n\t\t}\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 3)) {\n\t\tvar half_: f32 = max(3.0, (n * 0.08));\n\t\tvar ad: f32 = abs(d);\n\t\tw = select(max(0.0, (1.0 - (((ad - half_)) / fw))), 1.0, (ad <= half_));\n\t\tlift = ((((1.0 - w)) * sign((d + 0.0001))) * 0.8);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - ad))));\n\t} else if ((mode == 6)) {\n\t\tvar age: f32 = max(0.0, -d);\n\t\tvar a: f32 = clamp((age / max(1.0, fr.uFr9.w)), 0.0, 1.0);\n\t\tw = (pow((1.0 - a), (0.5 + (fr.uFr9.y * 3.0))) * smoothstep(0.15, 1.0, age));\n\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((a - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (a * 2.0)), (a < 0.5));\n\t\ttint = (fr.uFr9.x * a);\n\t} else {\n\t\tvar span: f32 = max(1.5, (n * max(0.02, fr.uFr4.z)));\n\t\tif ((mode == 4)) {\n\t\t\tvar beam: f32 = exp(((-((d / span)) * ((d / span))) * 2.0));\n\t\t\tvar after: f32 = select(0.0, (exp((d / ((span * 2.4)))) * 0.4), (d < 0.0));\n\t\t\tw = ((0.18 + (beam * 1.5)) + after);\n\t\t\ttint = min(0.85, (beam * 0.8));\n\t\t\tlift = select(0.0, -min(0.35, ((-d / n) * 1.2)), (d < 0.0));\n\t\t} else {\n\t\t\tvar age: f32 = (-d / span);\n\t\t\tif ((d > 0.0)) {\n\t\t\t\tw = 0.0;\n\t\t\t} else {\n\t\t\t\tw = (max(0.0, (exp((-age * 1.1)) * 0.9)) + (1.35 * max(0.0, (1.0 - abs(d)))));\n\t\t\t\tvar t: f32 = min(1.0, age);\n\t\t\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));\n\t\t\t\ttint = (min(0.9, (0.3 + (age * 0.7))) * ((1.0 - max(0.0, (1.0 - abs(d))))));\n\t\t\t\tlift = -min(0.6, (age * 0.25));\n\t\t\t}\n\t\t}\n\t}\n\treturn vec4f(w, lift, tint, 0.0);\n}\n\nfn dzone(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar a: f32 = abs(x);\n\treturn ((sign(x) * max((a - fr.uDepthQ.x), 0.0)) / max((1.0 - fr.uDepthQ.x), 0.25));\n}\n\nfn depthShape(b_in: vec3f) -> vec3f {\n\tvar b: vec3f = b_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar A: f32 = fr.uDepth.x;\n\tvar sp: f32 = fr.uDepth.z;\n\tvar dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));\n\tvar fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));\n\tvar dd: f32 = dzone((dn - fo));\n\tvar md: i32 = i32((fr.uDepth.y + 0.5));\n\tif ((md == 0)) {\n\t\tb.z += ((dd * A) * 1.2);\n\t} else if ((md == 1)) {\n\t\tvar N: f32 = max(2.0, floor((fr.uDepthP.x + 0.5)));\n\t\tvar x: f32 = (dn * N);\n\t\tvar dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);\n\t\tb.z += ((dzone((dq - fo)) * A) * 1.5);\n\t} else {\n\t\tvar p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));\n\t\tb.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));\n\t}\n\tvar a: f32 = ((t * sp) * 0.8);\n\t{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }\n\treturn b;\n}\n\nfn hyperWarp(p_in: vec3f, c_in: vec3f, R_in: f32, md_in: f32, a_in: f32, w4: ptr<function, f32>) -> vec3f {\n\tvar p: vec3f = p_in;\n\tvar c: vec3f = c_in;\n\tvar R: f32 = R_in;\n\tvar md: f32 = md_in;\n\tvar a: f32 = a_in;\n\tvar q: vec3f = (((p - c)) / R);\n\tvar r2: f32 = dot(q, q);\n\tvar h: vec4f = (vec4f((2.0 * q), (r2 - 1.0)) / ((r2 + 1.0)));\n\tvar ca: f32 = cos(a);\n\tvar sa: f32 = sin(a);\n\tif ((md < 0.5)) {\n\t\t{ let _sw2 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw2.x, _sw2.y); }\n\t} else if ((md < 1.5)) {\n\t\t{ let _sw3 = vec2f(((h.x * ca) - (h.y * sa)), ((h.x * sa) + (h.y * ca))); h = vec4f(_sw3.x, _sw3.y, h.z, h.w); }\n\t\t{ let _sw4 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw4.x, _sw4.y); }\n\t} else if ((md < 2.5)) {\n\t\t{ let _sw5 = vec2f(((h.x * ca) - (h.w * sa)), ((h.x * sa) + (h.w * ca))); h = vec4f(_sw5.x, h.y, h.z, _sw5.y); }\n\t\tvar cb: f32 = cos((a * 0.618));\n\t\tvar sb: f32 = sin((a * 0.618));\n\t\t{ let _sw6 = vec2f(((h.y * cb) - (h.z * sb)), ((h.y * sb) + (h.z * cb))); h = vec4f(h.x, _sw6.x, _sw6.y, h.w); }\n\t} else {\n\t\tvar b: f32 = (2.4 * sin(a));\n\t\tvar cb: f32 = cos(b);\n\t\tvar sb: f32 = sin(b);\n\t\t{ let _sw7 = vec2f(((h.z * cb) - (h.w * sb)), ((h.z * sb) + (h.w * cb))); h = vec4f(h.x, h.y, _sw7.x, _sw7.y); }\n\t}\n\t(*w4) = h.w;\n\tvar o: vec3f = ((h.xyz / max((1.0 - h.w), 0.03)) * R);\n\tvar ol: f32 = length(o);\n\tvar oc: f32 = select((1.8 + ((1.0 - exp(-((ol - 1.8)))))), ol, (ol < 1.8));\n\treturn (c + (o * ((oc / max(ol, 1e-4)))));\n}\n\nfn chF(q_in: vec3f, n_in: f32, m_in: f32) -> f32 {\n\tvar q: vec3f = q_in;\n\tvar n: f32 = n_in;\n\tvar m: f32 = m_in;\n\tvar f: f32 = ((cos((n * q.x)) * cos((m * q.y))) - (cos((m * q.x)) * cos((n * q.y))));\n\tif ((fr.uFlat > 0.5)) {\n\t\treturn f;\n\t}\n\treturn ((((f + (cos((n * q.y)) * cos((m * q.z)))) - (cos((m * q.y)) * cos((n * q.z)))) + (cos((n * q.z)) * cos((m * q.x)))) - (cos((m * q.z)) * cos((n * q.x))));\n}\n\nfn chField(q_in: vec3f) -> f32 {\n\tvar q: vec3f = q_in;\n\tif ((fr.uCh.y < 0.001)) {\n\t\treturn chF(q, fr.uChA.x, fr.uChA.y);\n\t}\n\tif ((fr.uCh.y > 0.999)) {\n\t\treturn chF(q, fr.uChA.z, fr.uChA.w);\n\t}\n\treturn mix(chF(q, fr.uChA.x, fr.uChA.y), chF(q, fr.uChA.z, fr.uChA.w), fr.uCh.y);\n}\n\nfn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<function, vec3f>, maskV: ptr<function, f32>) -> vec3f {\n\tvar aOrigin: vec3f = aOrigin_in;\n\tvar aTarget: vec3f = aTarget_in;\n\tvar aIdx: f32 = aIdx_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar m: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t(*base) = aTarget;\n\tgMorphLT = select(1.0, morphLocal(aOrigin, aTarget, aIdx), (fr.uMorph < 0.9999));\n\tif (((fr.uFr.x > 0.5) && (fr.uMorph > 0.9999))) {\n\t\tvar fnrm: vec3f;\n\t\tvar fk: f32;\n\t\tvar fcell: vec2f;\n\t\t(*base) = frBlockPos(aIdx, &fnrm, &fk, &fcell);\n\t}\n\tif (((fr.uMorphO.w > 0.5) && (fr.uMorph < 0.9999))) {\n\t\tvar lt: f32 = gMorphLT;\n\t\tvar e: f32 = morphEase(lt);\n\t\tvar sc: f32 = fr.uMorphS.y;\n\t\tvar sty: i32 = i32((fr.uMorphS.x + 0.5));\n\t\tvar mid: vec3f = (((aOrigin + aTarget)) * 0.5);\n\t\tvar cn: vec3f = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));\n\t\tvar hA: f32 = hash11((aIdx * 5.31));\n\t\tvar hB: f32 = hash11((aIdx * 7.77));\n\t\tvar hC: f32 = hash11((aIdx * 2.13));\n\t\tvar flightK: f32 = sin((e * 3.1415926535));\n\t\tvar ctrl: vec3f = (mid + ((cn * sc) * 0.9));\n\t\tif ((sty == 3)) {\n\t\t\tctrl = (mid + ((cn * sc) * 0.3));\n\t\t}\n\t\tvar om: f32 = (1.0 - e);\n\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));\n\t\tif ((sty == 0)) {\n\t\t\tvar fq: f32 = pow(flightK, 1.2);\n\t\t\tvar tb1: vec3f = curlNoise((((*base) * 1.35) + vec3f(0.0, 0.0, (t * 0.35))));\n\t\t\tvar tb2: vec3f = curlNoise((((*base) * 3.2) - vec3f((t * 0.55), 0.0, 0.0)));\n\t\t\t(*base) += (((((tb1 * 0.5) + (tb2 * 0.18))) * sc) * fq);\n\t\t}\n\t\tif ((sty == 1)) {\n\t\t\tvar vxz: vec2f = ((*base).xz - fr.uCen.xz);\n\t\t\tvar vr: f32 = length(vxz);\n\t\t\tvar vang: f32 = ((((sin((e * 3.1415926535)) * fr.uMorphS.w) * 6.2831853) * ((0.7 + (0.3 * hash11((aIdx * 1.3)))))) * pow((1.0 / ((0.32 + vr))), 0.5));\n\t\t\tvar vcs: f32 = cos(vang);\n\t\t\tvar vsn: f32 = sin(vang);\n\t\t\tvxz = vec2f(((vxz.x * vcs) - (vxz.y * vsn)), ((vxz.x * vsn) + (vxz.y * vcs)));\n\t\t\tvxz *= vec2f((1.0 - ((0.38 * flightK) * smoothstep(0.0, 1.1, vr))));\n\t\t\t{ let _sw8 = (fr.uCen.xz + vxz); (*base) = vec3f(_sw8.x, (*base).y, _sw8.y); }\n\t\t\t(*base).y += ((((((hB - 0.3)) * 0.35) * sc) * flightK) * flightK);\n\t\t}\n\t\tif ((sty == 3)) {\n\t\t\tvar band: f32 = (smoothstep(0.0, 0.3, lt) * ((1.0 - smoothstep(0.6, 1.0, lt))));\n\t\t\tvar sq: vec3f = ((((floor(((((*base) - fr.uCen)) * 20.0)) + 0.5)) / 20.0) + fr.uCen);\n\t\t\t(*base) = mix((*base), sq, (band * 0.8));\n\t\t\t(*base) += ((((vec3f(hA, hB, hC) - 0.5)) * 0.045) * band);\n\t\t}\n\t\tif ((sty == 4)) {\n\t\t\tvar H: f32 = (((0.45 + (0.85 * hA))) * sc);\n\t\t\tvar cloud: vec3f = ((aOrigin + vec3f(0.0, H, 0.0)) + (((((cn * ((0.5 + (0.7 * hB)))) + (((vec3f(hA, hC, hB) - 0.5)) * 0.45))) * sc) * 0.8));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar u1: f32 = (1.0 - pow((1.0 - k1), 2.4));\n\t\t\tvar u2: f32 = (1.0 - pow((1.0 - k2), 2.0));\n\t\t\tvar p1: vec3f = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar p2: vec3f = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 5)) {\n\t\t\tvar fl5: f32 = (fr.uYR.x - 0.02);\n\t\t\tvar R5: f32 = (0.55 + (0.35 * sc));\n\t\t\tvar an5: f32 = (hA * 6.2831853);\n\t\t\tvar rr5: f32 = (sqrt(hB) * R5);\n\t\t\tvar hh5: f32 = ((pow(max(0.0, (1.0 - (rr5 / R5))), 0.85) * 0.85) * ((0.7 + (0.3 * hC))));\n\t\t\tvar heap: vec3f = vec3f((fr.uCen.x + (cos(an5) * rr5)), (fl5 + hh5), (fr.uCen.z + (sin(an5) * rr5)));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar fall: f32 = (k1 * k1);\n\t\t\tvar slide: f32 = (1.0 - pow((1.0 - k1), 2.0));\n\t\t\tvar p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));\n\t\t\t{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }\n\t\t\tvar gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tvar p2: vec3f = mix(heap, aTarget, gr);\n\t\t\tp2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));\n\t\t\tp2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 2)) {\n\t\t\tvar fl: f32 = (fr.uYR.x - 0.04);\n\t\t\tvar h1: f32 = hA;\n\t\t\tvar h2: f32 = hB;\n\t\t\tvar h3: f32 = hC;\n\t\t\tvar dx: vec3f = normalize(((vec3f(aOrigin.x, 0.0, aOrigin.z) + (vec3f((h1 - 0.5), 0.0, (h2 - 0.5)) * 0.9)) + vec3f(1e-3, 0.0, 0.0)));\n\t\t\tvar spd: f32 = (((0.35 + (h3 * 1.1))) * sc);\n\t\t\tvar vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);\n\t\t\tvar te: f32 = clamp((lt / 0.45), 0.0, 1.0);\n\t\t\tvar tau: f32 = (te * 1.6);\n\t\t\tvar gy: f32 = (fl + (h1 * 0.03));\n\t\t\tvar pl: vec3f = aOrigin;\n\t\t\t{ let _sw10 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw10.x, pl.y, _sw10.y); }\n\t\t\tpl.y = gy;\n\t\t\tvar pf: vec3f = aOrigin;\n\t\t\t{ let _sw11 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw11.x, pf.y, _sw11.y); }\n\t\t\tvar g2: f32 = 2.1;\n\t\t\tvar disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));\n\t\t\tvar tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));\n\t\t\tvar yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));\n\t\t\tif ((tau > tL)) {\n\t\t\t\tvar vI: f32 = (vy0 - ((2.0 * g2) * tL));\n\t\t\t\tvar v1: f32 = (-0.3 * vI);\n\t\t\t\tvar tb: f32 = (tau - tL);\n\t\t\t\tyb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));\n\t\t\t}\n\t\t\tpf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));\n\t\t\tvar tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);\n\t\t\tvar eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));\n\t\t\tvar c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));\n\t\t\tvar og: f32 = (1.0 - eg);\n\t\t\tvar pg: vec3f = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));\n\t\t\t(*base) = select((select(pg, pl, (lt < 0.58))), pf, (lt < 0.45));\n\t\t}\n\t\tif ((sty == 6)) {\n\t\t\tvar hw4: f32;\n\t\t\tvar q4: vec3f = mix(aOrigin, aTarget, smoothstep(0.38, 0.62, e));\n\t\t\t(*base) = hyperWarp(q4, fr.uCen, (1.3 * max(sc, 0.15)), select(0.0, 1.0, (fr.uMorphS.w > 1.05)), ((2.4 * sin((e * 3.1415926535))) * ((0.85 + (0.15 * hash11((aIdx * 2.7)))))), &hw4);\n\t\t\tgHypW = hw4;\n\t\t\tgHypF = max(gHypF, smoothstep(0.55, 0.97, hw4));\n\t\t}\n\t\tif ((sty == 7)) {\n\t\t\tvar co7: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar ct7: vec3f = (aTarget - fr.uCen);\n\t\t\tvar d17: vec3f = normalize((co7 + vec3f(1e-3)));\n\t\t\tvar d27: vec3f = normalize((ct7 + vec3f(1e-3)));\n\t\t\tvar R7: f32 = (0.7 + (0.5 * sc));\n\t\t\tvar k1: f32 = clamp((e / 0.35), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.35)) / 0.3), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.65)) / 0.35), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tif ((e < 0.35)) {\n\t\t\t\t(*base) = mix(aOrigin, (fr.uCen + (d17 * R7)), k1);\n\t\t\t} else if ((e < 0.65)) {\n\t\t\t\t(*base) = (fr.uCen + (normalize((mix(d17, d27, k2) + vec3f(1e-3))) * R7));\n\t\t\t} else {\n\t\t\t\t(*base) = mix((fr.uCen + (d27 * R7)), aTarget, k3);\n\t\t\t}\n\t\t\t(*base) += (((normalize((((*base) - fr.uCen) + vec3f(1e-3))) * 0.05) * sin(((dot(d17, vec3f(5.0, 7.0, 3.0)) * 2.0) + (t * 3.0)))) * sin((clamp(e, 0.0, 1.0) * 3.1415926535)));\n\t\t}\n\t\tif ((sty == 8)) {\n\t\t\tvar ch8: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t\t\tvar c8: vec3f = (mid + vec3f(0.0, (((0.35 + (0.8 * ch8))) * sc), 0.0));\n\t\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * c8)) + ((e * e) * aTarget));\n\t\t}\n\t\tif ((sty == 9)) {\n\t\t\tvar q9a: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar q9b: vec3f = (aTarget - fr.uCen);\n\t\t\tvar k1: f32 = clamp((e / 0.4), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.4)) / 0.2), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.6)) / 0.4), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar fa: vec3f = vec3f(0.0, q9a.y, q9a.z);\n\t\t\tvar fb: vec3f = vec3f(0.0, q9b.y, q9b.z);\n\t\t\tif ((e < 0.4)) {\n\t\t\t\t(*base) = (fr.uCen + mix(q9a, fa, k1));\n\t\t\t} else if ((e < 0.6)) {\n\t\t\t\t(*base) = (fr.uCen + mix(fa, fb, k2));\n\t\t\t} else {\n\t\t\t\t(*base) = (fr.uCen + mix(fb, q9b, k3));\n\t\t\t}\n\t\t}\n\t\tif ((sty == 10)) {\n\t\t\tvar dz: f32 = (1.6 * max(sc, 0.3));\n\t\t\tvar RA: vec3f = (aOrigin + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.x)));\n\t\t\tvar RB: vec3f = (aTarget + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.y)));\n\t\t\tvar k1: f32 = clamp((e / 0.3), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));\n\t\t\tvar o10: f32 = (1.0 - k2);\n\t\t\tvar mid10: vec3f = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));\n\t\t\tif ((e < 0.3)) {\n\t\t\t\t(*base) = mix(aOrigin, RA, k1);\n\t\t\t} else if ((e < 0.7)) {\n\t\t\t\t(*base) = mid10;\n\t\t\t} else {\n\t\t\t\t(*base) = mix(RB, aTarget, k3);\n\t\t\t}\n\t\t}\n\t\tif ((sty == 11)) {\n\t\t\tvar head: vec3f = vec3f(fr.uCen.x, (fr.uYR.y + 0.45), fr.uCen.z);\n\t\t\tvar nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));\n\t\t\tvar k1: f32 = clamp((e / 0.55), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);\n\t\t\tvar g11: vec3f = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar o11: f32 = (1.0 - k2);\n\t\t\tvar p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));\n\t\t\tp11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));\n\t\t\t(*base) = select(p11, g11, (e < 0.55));\n\t\t}\n\t\tif ((sty == 12)) {\n\t\t\tvar a12: f32 = ((hA * 6.2831853) + (t * 2.4));\n\t\t\tvar ring: vec3f = (fr.uCen + ((vec3f(cos(a12), sin(a12), 0.0) * ((0.32 + (0.06 * hB)))) * ((0.6 + (0.4 * sc)))));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar qa: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar qb: vec3f = (aTarget - fr.uCen);\n\t\t\tvar sw1: f32 = ((k1 * k1) * 5.0);\n\t\t\tvar sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);\n\t\t\tvar ra: vec3f = (fr.uCen + vec3f(((qa.x * cos(sw1)) - (qa.y * sin(sw1))), ((qa.x * sin(sw1)) + (qa.y * cos(sw1))), qa.z));\n\t\t\tvar rb: vec3f = (fr.uCen + vec3f(((qb.x * cos(sw2)) - (qb.y * sin(sw2))), ((qb.x * sin(sw2)) + (qb.y * cos(sw2))), qb.z));\n\t\t\tvar p1: vec3f = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));\n\t\t\tvar p2: vec3f = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 13)) {\n\t\t\tvar ca: vec3f = ((((floor((((aOrigin - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar cb: vec3f = ((((floor((((aTarget - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar sa: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar sb: f32 = hash11(dot(floor((((aTarget - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar k1: f32 = clamp((e / 0.6), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((1.0 - e)) / 0.6), 0.0, 1.0);\n\t\t\tvar da: vec3f = normalize((((ca - fr.uCen) + (vec3f((sa - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar db: vec3f = normalize((((cb - fr.uCen) + (vec3f((sb - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar ra: f32 = ((k1 * 3.1415926535) * ((0.8 + (1.6 * sa))));\n\t\t\tvar rb: f32 = ((k2 * 3.1415926535) * ((0.8 + (1.6 * sb))));\n\t\t\tvar la: vec3f = (aOrigin - ca);\n\t\t\tvar lb: vec3f = (aTarget - cb);\n\t\t\tla = vec3f(((la.x * cos(ra)) - (la.y * sin(ra))), ((la.x * sin(ra)) + (la.y * cos(ra))), la.z);\n\t\t\tlb = vec3f(((lb.x * cos(rb)) - (lb.y * sin(rb))), ((lb.x * sin(rb)) + (lb.y * cos(rb))), lb.z);\n\t\t\tvar P1: vec3f = (((ca + la) + ((((da * k1) * k1) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k1) * k1) * k1), 0.0));\n\t\t\tvar P2: vec3f = (((cb + lb) + ((((db * k2) * k2) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k2) * k2) * k2), 0.0));\n\t\t\t(*base) = mix(P1, P2, smoothstep(0.42, 0.58, e));\n\t\t}\n\t\tif ((sty == 14)) {\n\t\t\tvar ab: vec3f = (aTarget - aOrigin);\n\t\t\tvar L14: f32 = length(ab);\n\t\t\tvar ax: vec3f = select(vec3f(0.0, 1.0, 0.0), (ab / L14), (L14 > 1e-4));\n\t\t\tvar n1: vec3f = normalize(cross(ax, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(ax.y) < 0.9))));\n\t\t\tvar n2: vec3f = cross(ax, n1);\n\t\t\tvar bund: f32 = ((floor((hA * 10.0)) / 10.0) * 6.2831853);\n\t\t\tvar nb: vec3f = ((n1 * cos(bund)) + (n2 * sin(bund)));\n\t\t\t(*base) = (mix(aOrigin, aTarget, e) + ((((nb * sin((e * 3.1415926535))) * ((0.25 + (0.55 * L14)))) * sc) * ((0.85 + (0.3 * hB)))));\n\t\t}\n\t\tif ((sty == 15)) {\n\t\t\t(*base) = mix(aOrigin, aTarget, e);\n\t\t\t(*base) += ((vec3f(0.13, 0.16, 0.7) * sin((lt * 3.1415926535))) * sc);\n\t\t}\n\t\tif ((abs(fr.uMorphD.z) > 0.001)) {\n\t\t\tvar sm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t\t\tvar ra: f32 = ((fr.uMorphD.z * 6.2831853) * sm);\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\t(*base) = (fr.uCen + vec3f(((q.x * cos(ra)) - (q.z * sin(ra))), q.y, ((q.x * sin(ra)) + (q.z * cos(ra)))));\n\t\t}\n\t}\n\tif ((fr.uDepth.x > 0.001)) {\n\t\t(*base) = depthShape((*base));\n\t}\n\tvar rad: vec3f = normalize(((*base) + vec3f(1e-4)));\n\trad = normalize(mix(rad, vec3f(0.0, 0.0, 1.0), (0.8 * fr.uFlat)));\n\tif (((fr.uAnimN > 0.5) && (dot(gNormal, gNormal) > 0.01))) {\n\t\trad = normalize(gNormal);\n\t}\n\tvar pos: vec3f = (*base);\n\tif ((fr.uCh.x > 0.001)) {\n\t\tvar chh: f32 = (max((fr.uYR.y - fr.uYR.x), 0.5) * 0.5);\n\t\tvar chk: f32 = ((1.5708 * fr.uCh.z) / chh);\n\t\tvar chq: vec3f = (((pos - fr.uCen)) * chk);\n\t\tvar chn: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));\n\t\tfor (var ci: i32 = 0; (ci < 4); ci++) {\n\t\t\tvar cf: f32 = chField(chq);\n\t\t\tvar cg: vec3f = (vec3f((chField((chq + vec3f(0.02, 0.0, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.02, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.0, 0.02))) - cf)) / 0.02);\n\t\t\tcg -= (chn * dot(cg, chn));\n\t\t\tvar cst: vec3f = ((-cf * cg) / max(dot(cg, cg), 0.01));\n\t\t\tvar csl: f32 = length(cst);\n\t\t\tif ((csl > 0.7)) {\n\t\t\t\tcst *= vec3f((0.7 / csl));\n\t\t\t}\n\t\t\tchq += cst;\n\t\t}\n\t\tvar cfe: f32 = abs(chField(chq));\n\t\tgChN = exp((-cfe * 5.0));\n\t\tvar ctk: f32 = floor((t * 30.0));\n\t\tvar cbz: vec3f = (((((vec3f(hash11(((aIdx * 3.1) + ctk)), hash11(((aIdx * 5.7) + ctk)), hash11(((aIdx * 1.3) + ctk))) - 0.5)) * ((1.0 - gChN))) * fr.uCh.w) * ((0.03 + (fr.uBeat * 0.05))));\n\t\tpos = mix(pos, ((fr.uCen + (chq / chk)) + cbz), min(fr.uCh.x, 1.0));\n\t}\n\tif ((fr.uTwist.x > 0.001)) {\n\t\tvar y01t: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar tw: f32 = (fr.uTwist.x * ((1.0 + (select(0.0, (0.35 * sin(((t * fr.uTwist.z) * 2.0))), (fr.uTwist.z > 0.01))))));\n\t\tif ((fr.uTwist.y < 0.5)) {\n\t\t\tvar a: f32 = ((pos.y * tw) * 1.6);\n\t\t\tvar c: f32 = cos(a);\n\t\t\tvar s: f32 = sin(a);\n\t\t\t{ let _sw12 = (mat2x2f(c, -s, s, c) * pos.xz); pos = vec3f(_sw12.x, pos.y, _sw12.y); }\n\t\t} else if ((fr.uTwist.y < 1.5)) {\n\t\t\tpos.x += (((y01t * y01t) * tw) * 0.9);\n\t\t\tpos.y -= ((((y01t * y01t) * y01t) * tw) * 0.16);\n\t\t} else if ((fr.uTwist.y < 2.5)) {\n\t\t\t{ let _sw13 = (pos.xz * vec2f((1.0 + (((tw * 0.6) * ((0.5 - y01t))) * 2.0)))); pos = vec3f(_sw13.x, pos.y, _sw13.y); }\n\t\t} else if ((fr.uTwist.y < 3.5)) {\n\t\t\tvar sw: f32 = sin(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z)))));\n\t\t\tpos.x += ((sw * tw) * 0.2);\n\t\t\tpos.z += ((cos(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z))))) * tw) * 0.12);\n\t\t} else {\n\t\t\t{ let _sw14 = (pos.xz * vec2f((1.0 + ((tw * 0.3) * sin(((y01t * 6.2831) - (t * ((1.2 + fr.uTwist.z))))))))); pos = vec3f(_sw14.x, pos.y, _sw14.y); }\n\t\t}\n\t}\n\tif ((fr.uWave.x > 0.001)) {\n\t\tvar wv: f32 = 0.0;\n\t\tif ((fr.uWaveP.y < 0.5)) {\n\t\t\twv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 1.5)) {\n\t\t\tvar age: f32 = (fr.uTime - fr.uWaveP.w);\n\t\t\tif ((age > 0.0)) {\n\t\t\t\tvar d: f32 = distance((*base), fr.uWaveSrc.xyz);\n\t\t\t\tvar ring: f32 = ((age * fr.uWaveP.x) * 1.3);\n\t\t\t\twv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));\n\t\t\t}\n\t\t} else if ((fr.uWaveP.y < 2.5)) {\n\t\t\tvar wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));\n\t\t\twv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 3.5)) {\n\t\t\tvar yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\twv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else {\n\t\t\twv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t}\n\t\tpos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));\n\t}\n\tif ((fr.uSpec.x > 0.001)) {\n\t\tvar y01s: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tif ((fr.uSpec.y < 0.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f((abs(atan2((*base).z, (*base).x)) / 3.1415926535), 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 1.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(y01s, 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 2.5)) {\n\t\t\tvar ub: f32 = (floor(((abs(atan2((*base).z, (*base).x)) / 3.1415926535) * fr.uSpecP.y)) / fr.uSpecP.y);\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(ub, 0.5), 0.0).r) * fr.uSpec.x) * 0.8);\n\t\t} else {\n\t\t\tvar xs: f32 = clamp((abs((*base).x) / 1.2), 0.0, 1.0);\n\t\t\tpos.y += (((textureSampleLevel(specTex, linSamp, vec2f(xs, 0.5), 0.0).r * fr.uSpec.x) * 0.8) * ((0.35 + (0.65 * y01s))));\n\t\t}\n\t}\n\tvar pe: f32 = fr.uPulse.x;\n\tif ((fr.uPulseP.x > 0.5)) {\n\t\tvar age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));\n\t\tvar env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));\n\t\tvar age2: f32 = (age - 0.2);\n\t\tenv += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));\n\t\tpe = ((fr.uPulse.x * env) * 1.6);\n\t\tif ((fr.uPulseP.x > 1.5)) {\n\t\t\tpos.y *= (1.0 + (pe * 0.2));\n\t\t\t{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }\n\t\t\tpe = 0.0;\n\t\t}\n\t}\n\tpos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));\n\tpos *= vec3f((1.0 + (pe * 0.1)));\n\tif ((fr.uBlast.x > 0.001)) {\n\t\tvar age: f32 = (fr.uTime - fr.uBlast.w);\n\t\tif ((age > 0.0)) {\n\t\t\tvar env: f32 = (exp((-age * fr.uBlast.y)) * cos(((age * fr.uBlast.y) * 3.0)));\n\t\t\tvar rnd: f32 = (0.45 + (0.55 * mix(1.0, hash11((aIdx * 7.1)), fr.uBlast.z)));\n\t\t\tvar dir: vec3f = normalize((rad + ((((vec3f(hash11(aIdx), hash11((aIdx + 1.0)), hash11((aIdx + 2.0))) - 0.5)) * 0.7) * fr.uBlast.z)));\n\t\t\tpos += ((((dir * env) * rnd) * fr.uBlast.x) * 0.75);\n\t\t}\n\t}\n\tif ((fr.uFlow.x > 0.001)) {\n\t\tvar fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));\n\t\tvar tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));\n\t\ttg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));\n\t\tvar ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));\n\t\tpos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);\n\t}\n\tif (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {\n\t\tvar mkd: f32 = markK((*base));\n\t\tif ((fr.uMark.x < 4.5)) {\n\t\t\tpos += ((rad * mkd) * 0.22);\n\t\t} else {\n\t\t\tpos = mix(pos, (((floor((pos / 0.06)) + 0.5)) * 0.06), smoothstep(0.0, 0.4, mkd));\n\t\t}\n\t}\n\tif (((fr.uSliceM.x > 0.5) && (fr.uSliceM.x < 1.5))) {\n\t\tpos += ((rad * sliceK((*base))) * fr.uSliceM.y);\n\t}\n\tvar dk: f32 = disK((*base), aIdx);\n\tgDisK = dk;\n\tif ((dk > 0.0)) {\n\t\tvar sc: f32 = fr.uDisQ.y;\n\t\tvar ds: f32 = fr.uDisP.x;\n\t\tvar y01d: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar cl: f32 = floor((aIdx * 1800.0));\n\t\tvar ch: f32 = hash11((cl * 0.731));\n\t\tvar ch2: f32 = hash11(((cl * 1.913) + 3.1));\n\t\tvar cd: vec3f = ((*base) - fr.uCen);\n\t\tvar outd: vec3f = (cd / ((length(cd) + 1e-3)));\n\t\tvar dsp: vec3f = select(((*base) * 1.8), (vec3f(hash11((aIdx * 1.7)), hash11((aIdx * 2.3)), hash11((aIdx * 3.1))) * 8.0), (fr.uAnimN > 0.5));\n\t\tpos += ((((curlNoise((dsp + vec3f(0.0, (-t * 0.6), (t * 0.3)))) * dk) * fr.uDisT) * 0.22) * sc);\n\t\tif ((ds < 0.5)) {\n\t\t\tvar wv: vec3f = vec3f(((fr.uDis.w * 1.4) + 0.2), (-fr.uDis.z * 0.5), 0.3);\n\t\t\tvar sp: f32 = (0.65 + (0.35 * sin(((y01d * 7.0) + (t * 0.8)))));\n\t\t\tpos += (((((wv * dk) * dk) * 1.5) * sp) * sc);\n\t\t} else if ((ds < 1.5)) {\n\t\t\tpos.y += (((dk * dk) * ((0.7 + (0.5 * ch)))) * sc);\n\t\t\t{ let _sw16 = (pos.xz + ((((vec2f(sin(((t * 1.5) + (ch * 6.0))), cos(((t * 1.3) + (ch * 5.0)))) * dk) * 0.1) * sc) + ((vec2f((fr.uDis.w * 0.5), 0.0) * dk) * sc))); pos = vec3f(_sw16.x, pos.y, _sw16.y); }\n\t\t} else if ((ds < 2.5)) {\n\t\t\tpos += ((((outd * dk) * 0.12) * sc) + vec3f(0.0, ((dk * 0.05) * sc), 0.0));\n\t\t} else if ((ds < 3.5)) {\n\t\t\tvar band: f32 = floor(((y01d * 12.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tpos.x += (((((sg * dk) * dk) * 1.7) * sc) + ((fr.uDis.w * dk) * 0.3));\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.25) * sc);\n\t\t} else if ((ds < 4.5)) {\n\t\t\tvar mv: vec3f = vec3f(((((ch - 0.5)) * 0.9) + (fr.uDis.w * 0.3)), 0.0, (((ch2 - 0.5)) * 0.9));\n\t\t\tpos += ((mv * dk) * sc);\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 1.8) * sc)), (fr.uYR.x + (ch * 0.05)));\n\t\t} else if ((ds < 5.5)) {\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 2.2) * sc)), (fr.uYR.x + (hash11((aIdx * 5.1)) * 0.05)));\n\t\t\tpos.x += (((fr.uDis.w * dk) * 0.25) * sc);\n\t\t} else if ((ds < 6.5)) {\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\tvar ang: f32 = (((dk * dk) * ((3.2 + (fr.uDis.w * 1.2)))) * sc);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw17 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw17.x, q.y, _sw17.y); }\n\t\t\tq *= vec3f((1.0 - ((0.9 * dk) * dk)));\n\t\t\tpos = ((fr.uCen + q) + vec3f(0.0, (((dk * dk) * 0.45) * sc), 0.0));\n\t\t} else {\n\t\t\tpos += (((outd * pow(dk, 0.7)) * ((1.1 + (0.3 * ch)))) * sc);\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.8) * sc);\n\t\t}\n\t}\n\tif ((fr.uExp.x > 0.001)) {\n\t\tvar eg: f32 = max(1.0, floor((pow(fr.uExp.y, (1.0 / 3.0)) + 0.5)));\n\t\tvar ecs: f32 = ((max((fr.uYR.y - fr.uYR.x), 0.5) * 1.15) / eg);\n\t\tvar eq: vec3f = ((((*base) - fr.uCen)) / ecs);\n\t\teq += (vec3f(sin(((eq.y * 2.1) + 1.3)), sin(((eq.z * 1.7) + 0.4)), sin(((eq.x * 2.3) + 2.1))) * 0.22);\n\t\tvar ecell: vec3f = floor(eq);\n\t\tvar pid: f32 = glsl_mod_f(abs(dot(ecell, vec3f(17.0, 59.0, 131.0))), 4093.0);\n\t\tvar pc: vec3f = (fr.uCen + (((ecell + 0.5)) * ecs));\n\t\tvar h1: f32 = hash11((pid * 1.7));\n\t\tvar h2: f32 = hash11((pid * 2.9));\n\t\tvar h3: f32 = hash11((pid * 4.1));\n\t\tvar od: vec3f = (pc - fr.uCen);\n\t\tvar dr: vec3f = normalize(((od + ((((vec3f(h1, h2, h3) - 0.5)) * 0.35) * ((length(od) + 0.3)))) + vec3f(1e-4)));\n\t\tvar ke: f32 = clamp((((fr.uExp.x - (h2 * fr.uExp.z))) / max((1.0 - fr.uExp.z), 0.2)), 0.0, 1.0);\n\t\tke = ((ke * ke) * ((3.0 - (2.0 * ke))));\n\t\tvar ax: vec3f = normalize((vec3f((h1 - 0.5), (h3 - 0.5), (h2 - 0.5)) + vec3f(1e-3)));\n\t\tvar ang: f32 = (((ke * ((h3 - 0.5))) * 3.0) * fr.uExp.w);\n\t\tvar qe: vec3f = (pos - pc);\n\t\tqe = (((qe * cos(ang)) + (cross(ax, qe) * sin(ang))) + ((ax * dot(ax, qe)) * ((1.0 - cos(ang)))));\n\t\tpos = ((pc + qe) + (((dr * ke) * fr.uExpP.x) * ((0.5 + (0.5 * h1)))));\n\t}\n\tif ((fr.uGrowP.z > 0.5)) {\n\t\tgGrow = growK((*base), aIdx);\n\t\tgGrowE = ((gGrow * ((1.0 - gGrow))) * 4.0);\n\t\tpos += (((rad * gGrowE) * fr.uGrowP.x) * 0.12);\n\t\tvar yG: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t{ let _sw18 = (pos.xz + ((((vec2f(sin(((t * 1.2) + (yG * 5.0))), cos(((t * 0.9) + (yG * 4.0)))) * 0.018) * fr.uGrowP.y) * gGrow) * ((0.3 + yG)))); pos = vec3f(_sw18.x, pos.y, _sw18.y); }\n\t}\n\t{\n\t\tfor (var ji: i32 = 0; (ji < 3); ji++) {\n\t\t\tvar jage: f32 = (fr.uTime - fr.uJel[ji].w);\n\t\t\tif (((jage < 0.0) || (jage > 7.0))) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar jd: f32 = distance((*base), fr.uJelO[ji].xyz);\n\t\t\tvar ja: f32 = (jage - (jd * 0.45));\n\t\t\tif ((ja < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar env: f32 = (exp((-ja * fr.uJelP.y)) * sin((ja * fr.uJelP.x)));\n\t\t\tpos += (((fr.uJel[ji].xyz * env) * fr.uJelP.z) * 0.35);\n\t\t\tpos += ((((((((*base) - fr.uJelO[ji].xyz)) * env) * fr.uJelP.w) * fr.uJelP.z) * 0.16) * length(fr.uJel[ji].xyz));\n\t\t}\n\t}\n\tif ((fr.uGrav.x > 0.001)) {\n\t\tvar gq: vec3f = (pos - fr.uGravP.xyz);\n\t\tvar gr: f32 = (length(gq) + 1e-3);\n\t\tvar gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));\n\t\tvar ga: f32 = smoothstep(0.0, 1.0, clamp((fr.uGrav.x * gin), 0.0, 1.0));\n\t\tvar up: vec3f = normalize(vec3f((sin(fr.uGravT.x) * cos(fr.uGravT.y)), cos(fr.uGravT.x), (sin(fr.uGravT.x) * sin(fr.uGravT.y))));\n\t\tvar ref_: vec3f = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(up.y) < 0.99));\n\t\tvar e1: vec3f = normalize(cross(ref_, up));\n\t\tvar e2: vec3f = cross(up, e1);\n\t\tvar lx: f32 = dot(gq, e1);\n\t\tvar lh: f32 = dot(gq, up);\n\t\tvar lz: f32 = dot(gq, e2);\n\t\tif ((fr.uGrav.y < 0.5)) {\n\t\t\tvar ph0: f32 = ((t * fr.uGrav.z) * 0.45);\n\t\t\tvar ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar az: f32 = atan2(nz, nx);\n\t\t\tlh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));\n\t\t\tvar arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));\n\t\t\tvar ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));\n\t\t\tlx = (nx * ar);\n\t\t\tlz = (nz * ar);\n\t\t} else if ((fr.uGrav.y < 1.5)) {\n\t\t\tvar h1: f32 = hash11((aIdx * 91.7));\n\t\t\tvar ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (h1 > 0.5));\n\t\t\tvar r0: f32 = max(gr, 0.08);\n\t\t\tif (((ph < 0.8) || (fr.uGravT.w < 0.01))) {\n\t\t\t\tvar s: f32 = clamp((ph / 0.8), 0.0, 1.0);\n\t\t\t\tvar rr: f32 = ((r0 * pow((1.0 - s), 1.6)) + 0.03);\n\t\t\t\tvar ang: f32 = (((s * s) * 11.0) * ga);\n\t\t\t\tvar az0: f32 = atan2(lz, lx);\n\t\t\t\tvar flt: f32 = (1.0 - ((fr.uGrav.w * s) * ga));\n\t\t\t\tvar ha: f32 = (lh * flt);\n\t\t\t\tvar k: f32 = mix(1.0, (rr / r0), ga);\n\t\t\t\tvar rl: f32 = (length(vec2f(lx, lz)) * k);\n\t\t\t\tlx = (cos((az0 + ang)) * rl);\n\t\t\t\tlz = (sin((az0 + ang)) * rl);\n\t\t\t\tlh = (ha * mix(1.0, (rr / r0), ga));\n\t\t\t} else {\n\t\t\t\tvar u: f32 = (((ph - 0.8)) / 0.2);\n\t\t\t\tvar len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);\n\t\t\t\tvar az0: f32 = (atan2(lz, lx) + (t * 2.0));\n\t\t\t\tlx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlh = (sg * ((0.08 + len)));\n\t\t\t}\n\t\t} else if ((fr.uGrav.y > 3.5)) {\n\t\t\tvar rr0: f32 = length(vec2f(lx, lz));\n\t\t\tvar ringN: f32 = floor((rr0 * 5.0));\n\t\t\tvar rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));\n\t\t\tvar dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));\n\t\t\tvar az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));\n\t\t\tlx = (cos(az1) * rr1);\n\t\t\tlz = (sin(az1) * rr1);\n\t\t\tlh = (lh * ((1.0 - (fr.uGrav.w * ga))));\n\t\t} else if ((fr.uGrav.y > 2.5)) {\n\t\t\tvar q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));\n\t\t\tvar ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));\n\t\t\tvar ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));\n\t\t\tq = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));\n\t\t\tq *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));\n\t\t\tlx = dot(q, e1);\n\t\t\tlh = dot(q, up);\n\t\t\tlz = dot(q, e2);\n\t\t} else {\n\t\t\tvar sd: f32 = (aIdx * 61.0);\n\t\t\tvar ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar amp: f32 = (0.4 + (fr.uGravT.z * 1.2));\n\t\t\tlx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));\n\t\t\tlz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));\n\t\t\tlh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));\n\t\t\tvar br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));\n\t\t\tlx *= br;\n\t\t\tlz *= br;\n\t\t\tlh *= br;\n\t\t}\n\t\tpos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));\n\t}\n\tif ((fr.uCurl.x > 0.001)) {\n\t\tvar ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);\n\t\tvar thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);\n\t\tvar det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));\n\t\tvar cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);\n\t\tif ((fr.uCurlP.z > 1.5)) {\n\t\t\tvar yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\tvar band: f32 = floor(((yc * 8.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tvar ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);\n\t\t\tvar q: vec3f = (pos - fr.uCen);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw19 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw19.x, q.y, _sw19.y); }\n\t\t\tpos = (fr.uCen + q);\n\t\t\tcn = vec3f(0.0);\n\t\t} else if ((fr.uCurlP.z > 0.5)) {\n\t\t\tvar fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));\n\t\t\tvar ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));\n\t\t\tcn += ((((fd * ph) * det) * ca) * 0.9);\n\t\t}\n\t\tpos += cn;\n\t}\n\tif ((fr.uGlitch.x > 0.001)) {\n\t\tvar yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar spd: f32 = fr.uGlitchP.y;\n\t\tvar cyc: f32 = ((t * spd) * 1.1);\n\t\tvar bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));\n\t\tgBurst = bst;\n\t\tvar I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));\n\t\tvar gm: f32 = fr.uGlitchP.z;\n\t\tvar tick: f32 = floor(((t * 10.0) * spd));\n\t\tvar hit: bool = false;\n\t\tif ((gm < 0.5)) {\n\t\t\tvar band: f32 = floor((yg * fr.uGlitch.y));\n\t\t\tvar r: f32 = hash11(((band * 13.7) + tick));\n\t\t\tif ((r > 0.55)) {\n\t\t\t\tvar shf: f32 = (((((r - 0.5)) * 2.4) * ((hash11((band + 7.0)) - 0.5))) * I);\n\t\t\t\tpos.x += (shf * ((1.0 + fr.uFlat)));\n\t\t\t\tpos.z += (((shf * 1.6) * ((hash11((band + 3.0)) - 0.5))) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else if ((gm < 1.5)) {\n\t\t\tvar cell: vec3f = floor(((*base) * vec3f(4.0, (fr.uGlitch.y * 0.35), 4.0)));\n\t\t\tvar r: f32 = hash11((dot(cell, vec3f(12.9, 78.2, 37.7)) + (tick * 1.7)));\n\t\t\tif ((r > 0.62)) {\n\t\t\t\tvar hv: vec3f = (vec3f(hash11((r * 91.0)), hash11((r * 57.0)), hash11((r * 33.0))) - 0.5);\n\t\t\t\tpos += ((((hv * ((r - 0.55))) * 1.6) * I) * vec3f(1.0, 0.35, 1.0));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else {\n\t\t\tvar row: f32 = floor(((yg * fr.uGlitch.y) * 3.0));\n\t\t\tvar r: f32 = hash11(((row * 5.3) + (tick * 2.3)));\n\t\t\tif ((r > 0.8)) {\n\t\t\t\tpos.x += (((((hash11(((row * 9.1) + tick)) - 0.5)) * 2.4) * I) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t\tpos.x += ((((hash11((row + tick)) - 0.5)) * 0.02) * I);\n\t\t}\n\t\tif (hit) {\n\t\t\tgGl = I;\n\t\t\tif ((fr.uGlitchP.x > 0.5)) {\n\t\t\t\tvar chn: f32 = floor((hash11(((aIdx * 17.3) + tick)) * 3.0));\n\t\t\t\tpos.x += ((((chn - 1.0)) * 0.09) * I);\n\t\t\t\tgCh = chn;\n\t\t\t}\n\t\t}\n\t\tgDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));\n\t}\n\tif ((fr.uVoxel.x > 0.01)) {\n\t\tvar vm: f32 = fr.uVoxelP.x;\n\t\tvar amp: f32 = fr.uVoxelP.w;\n\t\tvar g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);\n\t\tif (((vm > 1.5) && (vm < 2.5))) {\n\t\t\tg *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));\n\t\t}\n\t\tvar cell: vec3f = floor((pos / g));\n\t\tvar q: vec3f = (((cell + 0.5)) * g);\n\t\tif (((vm > 0.5) && (vm < 1.5))) {\n\t\t\tvar h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));\n\t\t\tq.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));\n\t\t} else if (((vm > 2.5) && (vm < 3.5))) {\n\t\t\tq.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);\n\t\t} else if (((vm > 3.5) && (vm < 4.5))) {\n\t\t\tvar stp: f32 = ((g * 2.0) * max(amp, 0.3));\n\t\t\tq.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);\n\t\t} else if ((vm > 4.5)) {\n\t\t\tvar hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);\n\t\t\tq += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));\n\t\t}\n\t\tq.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);\n\t\tpos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));\n\t}\n\tif ((fr.uJitter.x > 0.001)) {\n\t\tpos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);\n\t}\n\tif ((fr.uHyp.x > 0.001)) {\n\t\tvar hw: f32;\n\t\tvar hp: vec3f = hyperWarp(pos, fr.uCen, (1.25 / max(fr.uHyp.w, 0.05)), fr.uHyp.z, (fr.uHyp.y - (fr.uTOff * fr.uHypP.w)), &hw);\n\t\tvar hk: f32 = min(fr.uHyp.x, 1.0);\n\t\tpos = mix(pos, hp, hk);\n\t\tgHypW = hw;\n\t\tgHypF = (smoothstep(mix(0.99, 0.6, fr.uHypP.z), 0.997, hw) * hk);\n\t}\n\t(*maskV) = 1.0;\n\tif ((fr.uMask.x > 0.5)) {\n\t\tvar y01: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar soft: f32 = max(fr.uMask.z, 0.02);\n\t\tif ((fr.uMask.x < 1.5)) {\n\t\t\t(*maskV) = smoothstep((fr.uMaskA.x - (soft * 0.5)), (fr.uMaskA.x + (soft * 0.5)), y01);\n\t\t} else if ((fr.uMask.x < 2.5)) {\n\t\t\tvar r: f32 = ((fr.uMask.y * 1.6) + 0.01);\n\t\t\t(*maskV) = (1.0 - smoothstep((r * ((1.0 - soft))), r, distance((*base), fr.uMaskA.xyz)));\n\t\t} else if ((fr.uMask.x < 3.5)) {\n\t\t\tvar n: f32 = ((snoise((((*base) * 1.6) + vec3f(0.0, fr.uMaskA.w, (fr.uMaskA.w * 0.6)))) * 0.5) + 0.5);\n\t\t\t(*maskV) = smoothstep(((1.0 - fr.uMask.y) - (soft * 0.3)), ((1.0 - fr.uMask.y) + (soft * 0.3)), n);\n\t\t} else {\n\t\t\tvar w: f32 = ((fr.uMask.y * 0.35) + 0.004);\n\t\t\t(*maskV) = (1.0 - smoothstep(w, ((w + (soft * 0.3)) + 0.02), abs((y01 - fr.uMaskA.x))));\n\t\t}\n\t\tif ((fr.uMask.w > 0.5)) {\n\t\t\t(*maskV) = (1.0 - (*maskV));\n\t\t}\n\t}\n\tpos = mix((*base), pos, (*maskV));\n\tif ((fr.uContact.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uTrk[i].xyz, fr.uTrk[i].w, (*base), rad, &pos);\n\t\t}\n\t\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uImp[i].xyz, fr.uImp[i].w, (*base), rad, &pos);\n\t\t}\n\t}\n\tif ((fr.uShockP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 4); i++) {\n\t\t\tvar age: f32 = fr.uShock[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uShock[i].xyz);\n\t\t\tvar x: f32 = (((dist - (age * fr.uShockP.y))) / 0.22);\n\t\t\tpos += ((((rad * exp((-x * x))) * exp((-age * 0.9))) * fr.uShockP.x) * 0.45);\n\t\t}\n\t}\n\tif ((fr.uBrushParam.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 20); i++) {\n\t\t\tvar age: f32 = fr.uBrushHits[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uBrushHits[i].xyz);\n\t\t\tvar r: f32 = fr.uBrushParam.y;\n\t\t\tif ((dist < r)) {\n\t\t\t\tvar life: f32 = (1.0 - (age / fr.uBrushParam.z));\n\t\t\t\tvar infl: f32 = ((((1.0 - (dist / r))) * life) * fr.uBrushParam.x);\n\t\t\t\tpos += ((rad * infl) * 0.35);\n\t\t\t}\n\t\t}\n\t}\n\tif ((fr.uPhysics.x > 0.001)) {\n\t\tvar crumble: bool = (fr.uCrumble.x > 0.5);\n\t\tvar chunkSize: f32 = fr.uCrumble.z;\n\t\tvar cb: vec3f = (*base);\n\t\tvar seed: f32 = hash11(((aIdx * 1234.56) + 17.1));\n\t\tvar seed2: f32 = hash11(((aIdx * 2345.67) + 39.3));\n\t\tvar seed3: f32 = hash11(((aIdx * 3456.78) + 81.7));\n\t\tvar flatSource: bool = (fr.uCrumble.x > 1.5);\n\t\tif ((crumble && flatSource)) {\n\t\t\tcb = vec3f((*base).xy, 0.0);\n\t\t}\n\t\tif ((crumble && (chunkSize > 0.004))) {\n\t\t\tvar cell: vec3f = select(floor(((*base) / chunkSize)), vec3f(floor(((*base).xy / chunkSize)), 0.0), flatSource);\n\t\t\tcb = select((((cell + 0.5)) * chunkSize), vec3f((((cell.xy + 0.5)) * chunkSize), 0.0), flatSource);\n\t\t\tvar cid: f32 = dot(cell, vec3f(1.0, 57.0, 113.0));\n\t\t\tseed = hash11(((cid * 1.37) + 17.1));\n\t\t\tseed2 = hash11(((cid * 2.11) + 39.3));\n\t\t\tseed3 = hash11(((cid * 3.07) + 81.7));\n\t\t}\n\t\tvar yP: f32 = clamp((((cb.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar live: f32 = 1.0;\n\t\tvar pt: f32;\n\t\tif (crumble) {\n\t\t\tvar thr: f32 = clamp(mix(seed, (1.0 - yP), (fr.uPhysP.y * 0.8)), 0.0, 0.999);\n\t\t\tvar bin: i32 = i32((thr * 255.0));\n\t\t\tvar crumbleRow: vec4f = fr.uCrumbleT[(bin / 4)];\n\t\t\tvar lane: i32 = (bin - (((bin / 4)) * 4));\n\t\t\tvar brokeAt: f32 = select((select((select(crumbleRow.w, crumbleRow.z, (lane == 2))), crumbleRow.y, (lane == 1))), crumbleRow.x, (lane == 0));\n\t\t\tlive = select(0.0, 1.0, (brokeAt > -0.5));\n\t\t\tpt = max(0.0, (fr.uCrumble.y - brokeAt));\n\t\t} else {\n\t\t\tvar onset: f32 = (((((1.0 - yP)) * fr.uPhysP.y) * 1.3) + (seed * 0.3));\n\t\t\tpt = max(0.0, (fr.uCollapseTime - onset));\n\t\t}\n\t\tvar radd: vec3f = normalize((cb + vec3f(1e-3)));\n\t\tvar tang: vec3f = normalize((vec3f(-cb.z, 0.0, cb.x) + vec3f(1e-3, 0.0, 0.0)));\n\t\tvar speedScale: f32 = select(1.0, 0.7, crumble);\n\t\tvar scatterAngle: f32 = (seed3 * 6.2831853);\n\t\tvar scatterDir: vec3f = vec3f(cos(scatterAngle), 0.0, sin(scatterAngle));\n\t\tvar throwDir: vec3f = select((radd * ((0.5 + (seed * 1.1)))), ((scatterDir * ((0.4 + (1.5 * seed)))) + (radd * 0.2)), crumble);\n\t\tvar v0: vec3f = ((((throwDir + ((tang * fr.uPhysP.z) * ((0.3 + (seed3 * 0.9)))))) * fr.uPhysP.x) * speedScale);\n\t\tvar vy0: f32 = ((((0.5 + (seed2 * 1.0))) * fr.uPhysP.x) * speedScale);\n\t\tvar g: f32 = (fr.uPhysics.y * 3.8);\n\t\tvar floorY: f32 = (fr.uYR.x - 0.04);\n\t\tvar drag: f32 = (1.0 - exp((-pt * 1.5)));\n\t\tvar pPhys: vec3f = cb;\n\t\tpPhys.x += (((v0.x * drag) / 1.5) + ((fr.uPhysics.w * 0.5) * drag));\n\t\tpPhys.z += ((v0.z * drag) / 1.5);\n\t\tvar h0: f32 = max((cb.y - floorY), 0.0);\n\t\tvar vimp: f32 = sqrt(((vy0 * vy0) + ((2.0 * g) * h0)));\n\t\tvar t1: f32 = (((vy0 + vimp)) / g);\n\t\tvar yy: f32;\n\t\tif ((pt < t1)) {\n\t\t\tyy = ((cb.y + (vy0 * pt)) - (((0.5 * g) * pt) * pt));\n\t\t} else {\n\t\t\tvar tt: f32 = (pt - t1);\n\t\t\tvar vy: f32 = (vimp * fr.uPhysics.z);\n\t\t\tvar hh: f32 = 0.0;\n\t\t\tfor (var b: i32 = 0; (b < 4); b++) {\n\t\t\t\tvar T: f32 = ((2.0 * vy) / g);\n\t\t\t\tif ((tt < T)) {\n\t\t\t\t\thh = ((vy * tt) - (((0.5 * g) * tt) * tt));\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t\ttt -= T;\n\t\t\t\tvy *= fr.uPhysics.z;\n\t\t\t}\n\t\t\tyy = (floorY + max(hh, 0.0));\n\t\t}\n\t\tpPhys.y = max(yy, floorY);\n\t\tif (crumble) {\n\t\t\tvar tumble: f32 = (((((1.0 - exp((-pt * 2.2)))) * ((seed2 - 0.5))) * 9.0) * ((0.4 + fr.uPhysP.z)));\n\t\t\tvar ct: f32 = cos(tumble);\n\t\t\tvar st: f32 = sin(tumble);\n\t\t\tvar offset: vec3f = ((*base) - cb);\n\t\t\tif (flatSource) {\n\t\t\t\toffset.z = mix((*base).z, 0.0, smoothstep(0.0, 0.4, pt));\n\t\t\t}\n\t\t\t{ let _sw20 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw20.x, offset.y, _sw20.y); }\n\t\t\t{ let _sw21 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw21.x, _sw21.y, offset.z); }\n\t\t\tpPhys += offset;\n\t\t\tpPhys.y = max(pPhys.y, floorY);\n\t\t} else {\n\t\t\tvar spinA: f32 = (((((1.0 - exp((-pt * 1.2)))) * fr.uPhysP.z) * ((seed2 - 0.5))) * 2.0);\n\t\t\tvar sq: vec2f = pPhys.xz;\n\t\t\tvar cs: f32 = cos(spinA);\n\t\t\tvar sn: f32 = sin(spinA);\n\t\t\t{ let _sw22 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw22.x, pPhys.y, _sw22.y); }\n\t\t}\n\t\tvar strength: f32 = (min(1.0, fr.uPhysics.x) * live);\n\t\tvar target_: vec3f = mix(pos, pPhys, strength);\n\t\tif ((fr.uAsm > 0.0)) {\n\t\t\tvar s0: f32 = ((yP * 0.42) + (seed * 0.2));\n\t\t\tvar sA: f32 = clamp(((((fr.uAsm * 1.4) - s0)) / 0.55), 0.0, 1.0);\n\t\t\tvar eA: f32 = ((sA * sA) * ((3.0 - (2.0 * sA))));\n\t\t\tvar side: vec3f = normalize((cross((pPhys - pos), vec3f(0.0, 1.0, 0.0)) + vec3f(1e-3)));\n\t\t\ttarget_ = mix(target_, pos, eA);\n\t\t\ttarget_ += (((side * sin((eA * 3.14159))) * 0.45) * ((seed3 - 0.3)));\n\t\t\ttarget_.y += ((sin((eA * 3.14159)) * 0.5) * ((0.4 + seed)));\n\t\t}\n\t\tif (crumble) {\n\t\t\tgCrumbleLive = live;\n\t\t\tgCrumblePos = target_;\n\t\t\tgCrumbleFade = (((live * smoothstep(1.6, 5.5, pt)) * fr.uCrumble.w) * ((1.0 - clamp((fr.uAsm * 1.6), 0.0, 1.0))));\n\t\t}\n\t\tpos = target_;\n\t}\n\tif ((fr.uHandP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 12); i++) {\n\t\t\tif ((f32(i) >= fr.uHandP.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tvar hd: vec3f = (pos - fr.uHand[i].xyz);\n\t\t\tvar r: f32 = fr.uHandP.y;\n\t\t\tvar d2: f32 = dot(hd, hd);\n\t\t\tif ((d2 < (r * r))) {\n\t\t\t\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\t\t\t\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\t\t\t\tvar hs: f32 = fr.uHand[i].w;\n\t\t\t\tif ((hs > 1.5)) {\n\t\t\t\t\ths -= 2.0;\n\t\t\t\t\tvar a: f32 = (((f * hs) * fr.uHandP.x) * 2.6);\n\t\t\t\t\tvar ca: f32 = cos(a);\n\t\t\t\t\tvar sa: f32 = sin(a);\n\t\t\t\t\tvar q: vec2f = (pos.xz - fr.uHand[i].xz);\n\t\t\t\t\t{ let _sw23 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw23.x, pos.y, _sw23.y); }\n\t\t\t\t\tpos.y += (((f * hs) * fr.uHandP.x) * 0.12);\n\t\t\t\t} else {\n\t\t\t\t\tpos += ((((normalize((hd + vec3f(1e-3))) * f) * hs) * fr.uHandP.x) * 0.75);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tif (((fr.uMouseOn > 0.5) && (fr.uCursor.x > 0.001))) {\n\t\tvar tm: vec3f = (pos - fr.uMouse);\n\t\tvar r2: f32 = (fr.uCursor.y * fr.uCursor.y);\n\t\tvar d2: f32 = dot(tm, tm);\n\t\tif ((d2 < r2)) {\n\t\t\tvar f: f32 = (1.0 - (d2 / r2));\n\t\t\tif ((fr.uCursor.z > 1.5)) {\n\t\t\t\tvar vax: vec3f = normalize((vec3f(fr.modelViewMatrix[0][2], fr.modelViewMatrix[1][2], fr.modelViewMatrix[2][2]) + vec3f(1e-5)));\n\t\t\t\tvar ca: f32 = (((f * f) * fr.uCursor.x) * 2.2);\n\t\t\t\tvar cc: f32 = cos(ca);\n\t\t\t\tvar cs: f32 = sin(ca);\n\t\t\t\tpos = (((fr.uMouse + (tm * cc)) + (cross(vax, tm) * cs)) + ((vax * dot(vax, tm)) * ((1.0 - cc))));\n\t\t\t} else {\n\t\t\t\tpos += (((((normalize((tm + vec3f(1e-3))) * f) * f) * fr.uCursor.x) * 0.6) * fr.uCursor.z);\n\t\t\t}\n\t\t}\n\t}\n\treturn pos;\n}\n\nfn main_() {\n\tvar bA: vec3f;\n\tvar bB: vec3f;\n\tvar mA: f32;\n\tvar mB: f32;\n\tgDepth = aDepth;\n\tgNormal = vec3f(0.0);\n\tvar pA: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &bA, &mA);\n\tgDepth = aDepthB;\n\tvar pB: vec3f = fxDisplace(aOriginB, aTargetB, aIdxB, &bB, &mB);\n\tvar maxLen: f32 = (fr.uLink.y * 1.9);\n\tvar len: f32 = distance(pA, pB);\n\tif ((len > maxLen)) {\n\t\tgl_Position = vec4f(2.0, 2.0, 2.0, 1.0);\n\t\treturn;\n\t}\n\tvar strain: f32 = clamp((((len - (fr.uLink.y * 0.4))) / max((fr.uLink.y * 1.3), 0.01)), 0.0, 1.0);\n\tvStrain = strain;\n\tvar col: vec3f = (mix(fr.uP0, fr.uP2, (0.35 + (fr.uBeat * 0.4))) * fr.uBright);\n\tif (((fr.uLinkP.y > 0.5) && (fr.uLinkP.y < 1.5))) {\n\t\tvar cyan: vec3f = vec3f(0.12, 0.88, 0.9);\n\t\tvar gold: vec3f = vec3f(1.0, 0.76, 0.18);\n\t\tvar ruby: vec3f = vec3f(1.0, 0.22, 0.28);\n\t\tcol = select(mix(gold, ruby, (((strain - 0.5)) * 2.0)), mix(cyan, gold, (strain * 2.0)), (strain < 0.5));\n\t\tcol *= vec3f((fr.uBright * ((1.1 + (fr.uBeat * 0.35)))));\n\t} else if (((fr.uLinkP.y > 1.5) && (fr.uLinkP.y < 2.5))) {\n\t\tcol = mix(vec3f(0.08, 0.72, 1.0), vec3f(1.0, 0.08, 0.76), fract(((aIdx * 7.13) + (aEnd * 0.5))));\n\t\tcol *= vec3f((fr.uBright * 1.35));\n\t} else if ((fr.uLinkP.y > 2.5)) {\n\t\tcol = ((((0.5 + (0.5 * cos((6.2831853 * ((((aIdx + (aEnd * 0.35)) + (fr.uTime * 0.18)) + vec3f(0.0, 0.33, 0.67)))))))) * fr.uBright) * 1.25);\n\t}\n\tvC = col;\n\tvA = (fr.uLink.x * ((1.0 - smoothstep((fr.uLink.y * 0.8), maxLen, len))));\n\tvEnd = aEnd;\n\tvIdx = aIdx;\n\tvSide = aSide;\n\tvar mvp: mat4x4f = (fr.projectionMatrix * fr.modelViewMatrix);\n\tvar cA: vec4f = (mvp * vec4f(pA, 1.0));\n\tvar cB: vec4f = (mvp * vec4f(pB, 1.0));\n\tif (((cA.w < 0.02) || (cB.w < 0.02))) {\n\t\tgl_Position = vec4f(2.0, 2.0, 2.0, 1.0);\n\t\treturn;\n\t}\n\tvar sA: vec2f = (cA.xy / cA.w);\n\tvar sB: vec2f = (cB.xy / cB.w);\n\tvar dir: vec2f = (((sB - sA)) * vec2f((fr.uRes.x / fr.uRes.y), 1.0));\n\tvar dl: f32 = length(dir);\n\tdir = select(vec2f(1.0, 0.0), (dir / dl), (dl > 1e-5));\n\tvar nrm: vec2f = (vec2f(-dir.y, dir.x) * vec2f((fr.uRes.y / fr.uRes.x), 1.0));\n\tvar c: vec4f = mix(cA, cB, aEnd);\n\tvar flare: f32 = 1.0;\n\tif ((fr.uLinkP.z > 0.5)) {\n\t\tvar endDist: f32 = min(aEnd, (1.0 - aEnd));\n\t\tflare += (((1.0 - smoothstep(0.0, 0.18, endDist))) * 1.9);\n\t}\n\tvar baseW: f32 = fr.uLinkW;\n\tif (((fr.uLinkP.x > 1.5) && (fr.uLinkP.x < 2.5))) {\n\t\tbaseW = max(0.65, (fr.uLinkW * 0.6));\n\t}\n\t{ let _sw24 = (c.xy + ((((nrm * aSide) * (((baseW * flare) + 1.0))) / fr.uRes.y) * c.w)); c = vec4f(_sw24.x, _sw24.y, c.z, c.w); }\n\tgl_Position = c;\n}\n\n\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3u) {\n\tlet i = gid.x;\n\tlet count = arrayLength(&inS0);\n\tif (i >= count) { return; }\n\tlet s0 = inS0[i];\n\tlet s1 = inS1[i];\n\tlet s2 = inS2[i];\n\tlet s3 = inS3[i];\n\tlet s4 = inS4[i];\n\taOrigin = s0.xyz;\n\taTarget = s1.xyz;\n\taIdx = s0.w;\n\taOriginB = s2.xyz;\n\taTargetB = s3.xyz;\n\taIdxB = s1.w;\n\taDepth = s2.w;\n\taDepthB = s3.w;\n\taEnd = s4.x;\n\taSide = s4.y;\n\tmain_();\n\toutClip[i] = gl_Position;\n\toutV0[i] = vec4f(vC, vA);\n\toutV1[i] = vec4f(vEnd, vIdx, vSide, vStrain);\n}\n",
-"render": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> outClip: array<vec4f>;\n@group(0) @binding(2) var<storage, read> outV0: array<vec4f>;\n@group(0) @binding(3) var<storage, read> outV1: array<vec4f>;\n@group(0) @binding(4) var atlasTex: texture_2d<f32>;\n@group(0) @binding(5) var linSamp: sampler;\n\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vEnd: f32;\nvar<private> vIdx: f32;\nvar<private> vSide: f32;\nvar<private> vStrain: f32;\nvar<private> gl_FragColor: vec4f;\n\nfn frag_main_() {\n\tvar edge: f32 = (1.0 - smoothstep(0.35, 1.0, abs(vSide)));\n\tvar col: vec3f = vC;\n\tvar pulseA: f32 = 1.0;\n\tvar mode: i32 = i32((fr.uLinkP.x + 0.5));\n\tif ((fr.uLink.w > 0.5)) {\n\t\tvar spd: f32 = fr.uLink.z;\n\t\tif ((mode == 0)) {\n\t\t\tvar p: f32 = sin((((vEnd * 16.0) - ((fr.uTime * spd) * 3.5)) + (vIdx * 24.0)));\n\t\t\tvar spark: f32 = (smoothstep(0.45, 0.98, p) * 2.8);\n\t\t\tpulseA = (0.5 + spark);\n\t\t\tcol += ((col * spark) * 1.5);\n\t\t} else if ((mode == 1)) {\n\t\t\tvar t1: f32 = fract((((vEnd * 2.0) - ((fr.uTime * spd) * 0.95)) + (vIdx * 13.37)));\n\t\t\tvar spike1: f32 = (exp((-t1 * 16.0)) * 4.0);\n\t\t\tvar t2: f32 = fract((((((1.0 - vEnd)) * 2.0) - ((fr.uTime * spd) * 0.75)) + (vIdx * 29.11)));\n\t\t\tvar spike2: f32 = (exp((-t2 * 16.0)) * 3.0);\n\t\t\tvar syn: f32 = (spike1 + spike2);\n\t\t\tpulseA = (0.35 + syn);\n\t\t\tcol = (mix(col, vec3f(1.0), clamp((syn * 0.55), 0.0, 0.85)) + ((col * syn) * 1.8));\n\t\t} else if ((mode == 2)) {\n\t\t\tvar shimmer: f32 = (0.65 + (0.35 * sin((((fr.uTime * 3.2) + (vIdx * 43.0)) + (vEnd * 6.28)))));\n\t\t\tpulseA = shimmer;\n\t\t\tcol = mix(col, vec3f(0.9, 0.96, 1.0), (0.35 * shimmer));\n\t\t} else if ((mode == 3)) {\n\t\t\tvar core: f32 = (1.0 - smoothstep(0.0, 0.32, abs(vSide)));\n\t\t\tvar bits: f32 = step(0.46, fract((((vEnd * 10.0) - ((fr.uTime * spd) * 3.2)) + (vIdx * 19.3))));\n\t\t\tpulseA = (0.55 + (bits * 2.2));\n\t\t\tcol = ((col * pulseA) + ((vec3f(1.0) * core) * 1.6));\n\t\t} else if ((mode == 4)) {\n\t\t\tvar wave: f32 = (0.5 + (0.5 * sin((((vEnd * 12.0) - ((fr.uTime * spd) * 2.6)) + (vStrain * 6.0)))));\n\t\t\tpulseA = (0.5 + (wave * ((1.0 + (vStrain * 2.2)))));\n\t\t\tcol += (((vec3f(1.0, 0.45, 0.18) * vStrain) * 2.0) * wave);\n\t\t}\n\t}\n\tif ((fr.uLinkP.z > 0.5)) {\n\t\tvar endDist: f32 = min(vEnd, (1.0 - vEnd));\n\t\tvar dNode: f32 = length(vec2f((endDist * 7.5), (vSide * 0.72)));\n\t\tvar beacon: f32 = (exp((-dNode * 3.8)) * 2.6);\n\t\tcol += (((vec3f(1.0) + (vC * 0.6))) * beacon);\n\t\tpulseA = max(pulseA, (beacon * 1.3));\n\t}\n\tvar alpha: f32 = clamp(((vA * pulseA) * edge), 0.0, 1.0);\n\tgl_FragColor = vec4f((col * alpha), alpha);\n}\n\n\n\nfn toneNeutral(c0: vec3f, exposure: f32) -> vec3f {\n\tlet startCompression = 0.8 - 0.04;\n\tlet desaturation = 0.15;\n\tvar color = c0 * exposure;\n\tlet x = min(color.r, min(color.g, color.b));\n\tlet offset = select(0.04, x - 6.25 * x * x, x < 0.08);\n\tcolor = color - offset;\n\tlet peak = max(color.r, max(color.g, color.b));\n\tif (peak < startCompression) { return color; }\n\tlet d = 1.0 - startCompression;\n\tlet newPeak = 1.0 - d * d / (peak + d - startCompression);\n\tcolor = color * (newPeak / peak);\n\tlet g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);\n\treturn mix(color, vec3f(newPeak), g);\n}\nfn rrtAndOdtFit(v: vec3f) -> vec3f {\n\tlet a = v * (v + 0.0245786) - 0.000090537;\n\tlet b = v * (0.983729 * v + 0.4329510) + 0.238081;\n\treturn a / b;\n}\nfn toneAces(c0: vec3f, exposure: f32) -> vec3f {\n\tlet inM = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));\n\tlet outM = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));\n\tvar color = c0 * (exposure / 0.6);\n\tcolor = inM * color;\n\tcolor = rrtAndOdtFit(color);\n\tcolor = outM * color;\n\treturn saturate(color);\n}\nfn agxContrast(x: vec3f) -> vec3f {\n\tlet x2 = x * x;\n\tlet x4 = x2 * x2;\n\treturn 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n}\nfn toneAgx(c0: vec3f, exposure: f32) -> vec3f {\n\tlet rec2020ToSrgb = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));\n\tlet srgbToRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));\n\tlet inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));\n\tlet outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));\n\tlet minEv = -12.47393;\n\tlet maxEv = 4.026069;\n\tvar color = c0 * exposure;\n\tcolor = srgbToRec2020 * color;\n\tcolor = inset * color;\n\tcolor = max(color, vec3f(1e-10));\n\tcolor = log2(color);\n\tcolor = (color - minEv) / (maxEv - minEv);\n\tcolor = clamp(color, vec3f(0.0), vec3f(1.0));\n\tcolor = agxContrast(color);\n\tcolor = outset * color;\n\tcolor = pow(max(vec3f(0.0), color), vec3f(2.2));\n\tcolor = rec2020ToSrgb * color;\n\treturn clamp(color, vec3f(0.0), vec3f(1.0));\n}\nfn toneMap(c: vec3f, exposure: f32, mode: f32) -> vec3f {\n\tif (mode < 0.5) { return c; }\n\tif (mode < 1.5) { return toneNeutral(c, exposure); }\n\tif (mode < 2.5) { return toneAces(c, exposure); }\n\treturn toneAgx(c, exposure);\n}\nfn linearToSrgb(v: vec3f) -> vec3f {\n\treturn select(pow(v, vec3f(0.41666)) * 1.055 - vec3f(0.055), v * 12.92, v <= vec3f(0.0031308));\n}\n\nstruct VOut {\n\t@builtin(position) clip: vec4f,\n\t@location(0) v0: vec4f,\n\t@location(1) v1: vec4f,\n}\n\n@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> VOut {\n\tvar clip = outClip[vi];\n\tclip.z = (clip.z + clip.w) * 0.5;\n\tvar o: VOut;\n\to.clip = clip;\n\to.v0 = outV0[vi];\n\to.v1 = outV1[vi];\n\treturn o;\n}\n\nfn setup_in(in: VOut) {\n\tvC = in.v0.xyz;\n\tvA = in.v0.w;\n\tvEnd = in.v1.x;\n\tvIdx = in.v1.y;\n\tvSide = in.v1.z;\n\tvStrain = in.v1.w;\n}\n\n@fragment\nfn fs(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn vec4f(linearToSrgb(toneMap(gl_FragColor.rgb, fr.uExposure, fr.uTone)), gl_FragColor.a);\n}\n\n@fragment\nfn fs_raw(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn gl_FragColor;\n}\n",
+"compute": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\tuSplat: vec4f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> inS0: array<vec4f>;\n@group(0) @binding(2) var<storage, read> inS1: array<vec4f>;\n@group(0) @binding(3) var<storage, read> inS2: array<vec4f>;\n@group(0) @binding(4) var<storage, read> inS3: array<vec4f>;\n@group(0) @binding(5) var<storage, read> inS4: array<vec4f>;\n@group(0) @binding(9) var<storage, read_write> outClip: array<vec4f>;\n@group(0) @binding(10) var<storage, read_write> outV0: array<vec4f>;\n@group(0) @binding(11) var<storage, read_write> outV1: array<vec4f>;\n@group(0) @binding(12) var specTex: texture_2d<f32>;\n@group(0) @binding(13) var linSamp: sampler;\n@group(0) @binding(14) var pieceTex: texture_2d<f32>;\n@group(0) @binding(15) var frTex: texture_2d_array<f32>;\n@group(0) @binding(16) var heroTex: texture_2d<f32>;\n@group(0) @binding(17) var scrTex: texture_2d<f32>;\n@group(0) @binding(18) var scrDep: texture_2d<f32>;\n@group(0) @binding(19) var scrMTex: texture_2d<f32>;\n@group(0) @binding(20) var slitTex: texture_2d_array<f32>;\n@group(0) @binding(21) var sortTex: texture_2d<f32>;\n@group(0) @binding(22) var experimentField: texture_2d<f32>;\n@group(0) @binding(23) var experimentShapes: texture_2d<f32>;\n@group(0) @binding(24) var splatTex: texture_2d<f32>;\n\nvar<private> aOrigin: vec3f;\nvar<private> aTarget: vec3f;\nvar<private> aIdx: f32;\nvar<private> aOriginB: vec3f;\nvar<private> aTargetB: vec3f;\nvar<private> aIdxB: f32;\nvar<private> aDepth: f32;\nvar<private> aDepthB: f32;\nvar<private> aEnd: f32;\nvar<private> aSide: f32;\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vEnd: f32;\nvar<private> vIdx: f32;\nvar<private> vSide: f32;\nvar<private> vStrain: f32;\nvar<private> gl_Position: vec4f;\n\nfn glsl_mod_f(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }\n\nvar<private> gGl: f32 = 0.0;\nvar<private> gCh: f32 = -1.0;\nvar<private> gDrop: f32 = 0.0;\nvar<private> gGrow: f32 = 1.0;\nvar<private> gGrowE: f32 = 0.0;\nvar<private> gBurst: f32 = 0.0;\nvar<private> gScopeG: f32 = 0.0;\nvar<private> gScopeT: f32 = 0.0;\nvar<private> gScopeD: f32 = 0.0;\nvar<private> gDepth: f32 = 0.5;\nvar<private> gMorphLT: f32 = 1.0;\nvar<private> gCrumbleLive: f32 = 0.0;\nvar<private> gCrumbleFade: f32 = 0.0;\nvar<private> gCrumblePos: vec3f = vec3f(0.0);\nvar<private> gDisK: f32 = 0.0;\nvar<private> gDepthG: f32 = 0.0;\nvar<private> gNormal: vec3f = vec3f(0.0);\nvar<private> gLum: f32 = 0.5;\nvar<private> gHypW: f32 = 0.0;\nvar<private> gHypF: f32 = 0.0;\nvar<private> gChN: f32 = 0.0;\n\nfn mod289_vec3(x_in: vec3f) -> vec3f {\n\tvar x: vec3f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn mod289_vec4(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn permute(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn mod289_vec4((((((x * 34.0)) + 1.0)) * x));\n}\n\nfn taylorInvSqrt(r_in: vec4f) -> vec4f {\n\tvar r: vec4f = r_in;\n\treturn (1.79284291400159 - (0.85373472095314 * r));\n}\n\nfn snoise(v_in: vec3f) -> f32 {\n\tvar v: vec3f = v_in;\n\tconst C: vec2f = vec2f((1.0 / 6.0), (1.0 / 3.0));\n\tconst D: vec4f = vec4f(0.0, 0.5, 1.0, 2.0);\n\tvar i: vec3f = floor((v + dot(v, C.yyy)));\n\tvar x0: vec3f = ((v - i) + dot(i, C.xxx));\n\tvar g: vec3f = step(x0.yzx, x0.xyz);\n\tvar l: vec3f = (1.0 - g);\n\tvar i1: vec3f = min(g.xyz, l.zxy);\n\tvar i2: vec3f = max(g.xyz, l.zxy);\n\tvar x1: vec3f = ((x0 - i1) + C.xxx);\n\tvar x2: vec3f = ((x0 - i2) + C.yyy);\n\tvar x3: vec3f = (x0 - D.yyy);\n\ti = mod289_vec3(i);\n\tvar p: vec4f = permute(((permute(((permute((i.z + vec4f(0.0, i1.z, i2.z, 1.0))) + i.y) + vec4f(0.0, i1.y, i2.y, 1.0))) + i.x) + vec4f(0.0, i1.x, i2.x, 1.0)));\n\tvar n_: f32 = 0.142857142857;\n\tvar ns: vec3f = ((n_ * D.wyz) - D.xzx);\n\tvar j: vec4f = (p - (49.0 * floor(((p * ns.z) * ns.z))));\n\tvar x_: vec4f = floor((j * ns.z));\n\tvar y_: vec4f = floor((j - (7.0 * x_)));\n\tvar x: vec4f = ((x_ * ns.x) + ns.yyyy);\n\tvar y: vec4f = ((y_ * ns.x) + ns.yyyy);\n\tvar h: vec4f = ((1.0 - abs(x)) - abs(y));\n\tvar b0: vec4f = vec4f(x.xy, y.xy);\n\tvar b1: vec4f = vec4f(x.zw, y.zw);\n\tvar s0: vec4f = ((floor(b0) * 2.0) + 1.0);\n\tvar s1: vec4f = ((floor(b1) * 2.0) + 1.0);\n\tvar sh: vec4f = -step(h, vec4f(0.0));\n\tvar a0: vec4f = (b0.xzyw + (s0.xzyw * sh.xxyy));\n\tvar a1: vec4f = (b1.xzyw + (s1.xzyw * sh.zzww));\n\tvar p0: vec3f = vec3f(a0.xy, h.x);\n\tvar p1: vec3f = vec3f(a0.zw, h.y);\n\tvar p2: vec3f = vec3f(a1.xy, h.z);\n\tvar p3: vec3f = vec3f(a1.zw, h.w);\n\tvar norm: vec4f = taylorInvSqrt(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));\n\tp0 *= vec3f(norm.x);\n\tp1 *= vec3f(norm.y);\n\tp2 *= vec3f(norm.z);\n\tp3 *= vec3f(norm.w);\n\tvar m: vec4f = max((0.6 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3))), vec4f(0.0));\n\tm = (m * m);\n\treturn (42.0 * dot((m * m), vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3))));\n}\n\nfn curlNoise(p_in: vec3f) -> vec3f {\n\tvar p: vec3f = p_in;\n\tconst e: f32 = 0.08;\n\tvar n1: f32 = snoise((p + vec3f(e, 0.0, 0.0)));\n\tvar n2: f32 = snoise((p - vec3f(e, 0.0, 0.0)));\n\tvar n3: f32 = snoise((p + vec3f(0.0, e, 0.0)));\n\tvar n4: f32 = snoise((p - vec3f(0.0, e, 0.0)));\n\tvar n5: f32 = snoise((p + vec3f(0.0, 0.0, e)));\n\tvar n6: f32 = snoise((p - vec3f(0.0, 0.0, e)));\n\treturn normalize((vec3f((((n4 - n3)) - ((n6 - n5))), (((n6 - n5)) - ((n2 - n1))), (((n2 - n1)) - ((n4 - n3)))) + 1e-5));\n}\n\nfn hash11(p_in: f32) -> f32 {\n\tvar p: f32 = p_in;\n\treturn fract((sin((p * 127.1)) * 43758.5453));\n}\n\nfn hit2(b_in: bool) -> f32 {\n\tvar b: bool = b_in;\n\treturn select(0.0, 1.0, b);\n}\n\nfn contactAt(c_in: vec3f, st_in: f32, base_in: vec3f, rad_in: vec3f, pos: ptr<function, vec3f>) {\n\tvar c: vec3f = c_in;\n\tvar st: f32 = st_in;\n\tvar base: vec3f = base_in;\n\tvar rad: vec3f = rad_in;\n\tvar dd: vec3f = (base - c);\n\tvar r: f32 = fr.uContact.y;\n\tvar d2: f32 = dot(dd, dd);\n\tif (((d2 >= (r * r)) || (st < 0.001))) {\n\t\treturn;\n\t}\n\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\tvar k: f32 = ((f * st) * fr.uContact.x);\n\tif ((fr.uContact.z < 0.5)) {\n\t\t(*pos) += ((rad * k) * 0.4);\n\t} else if ((fr.uContact.z < 1.5)) {\n\t\tvar ax: vec3f = normalize((c + vec3f(1e-4)));\n\t\tvar a: f32 = (k * 2.4);\n\t\tvar q: vec3f = ((*pos) - c);\n\t\t(*pos) = (((c + (q * cos(a))) + (cross(ax, q) * sin(a))) + ((ax * dot(ax, q)) * ((1.0 - cos(a)))));\n\t} else if ((fr.uContact.z < 2.5)) {\n\t\t(*pos) -= ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 3.5)) {\n\t\t(*pos) += ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 4.5)) {\n\t\t(*pos) += (((rad * sin(((length(dd) * 20.0) - (fr.uTime * 6.0)))) * k) * 0.14);\n\t} else if ((fr.uContact.z < 5.5)) {\n\t\tvar hh: f32 = fract((sin(dot(base.xz, vec2f(12.9898, 78.233))) * 43758.5453));\n\t\t(*pos).y -= (((k * k) * 0.55) * ((0.6 + (0.8 * hh))));\n\t\t{ let _sw0 = ((*pos).xz + vec2f(((((hh - 0.5)) * k) * 0.06))); (*pos) = vec3f(_sw0.x, (*pos).y, _sw0.y); }\n\t} else if ((fr.uContact.z < 6.5)) {\n\t\t(*pos) += ((curlNoise(((base * 3.0) + (fr.uTime * 0.8))) * k) * 0.45);\n\t}\n}\n\nfn contactK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar m: f32 = 0.0;\n\tvar r: f32 = (fr.uContact.y * ((1.0 + (0.12 * sin((fr.uTime * 4.0))))));\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uTrk[i].w));\n\t\t}\n\t}\n\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uImp[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uImp[i].w));\n\t\t}\n\t}\n\treturn clamp((m * fr.uContact.x), 0.0, 1.0);\n}\n\nfn markK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif (((fr.uMark.x < 0.5) || (fr.uContact.w < 0.5))) {\n\t\treturn 0.0;\n\t}\n\tvar m: f32 = 0.0;\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < fr.uMark.y)) {\n\t\t\tm = max(m, (1.0 - (d / fr.uMark.y)));\n\t\t}\n\t}\n\treturn (((m * m) * ((3.0 - (2.0 * m)))) * fr.uMark.z);\n}\n\nfn hueRot(c_in: vec3f, a_in: f32) -> vec3f {\n\tvar c: vec3f = c_in;\n\tvar a: f32 = a_in;\n\tvar k: vec3f = vec3f(0.57735);\n\treturn (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));\n}\n\nfn sliceK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif ((fr.uSlice.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);\n\tvar nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));\n\tvar c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));\n\tvar v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);\n\tvar coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);\n\treturn (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);\n}\n\nfn disK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tif ((fr.uDis.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar st: f32 = fr.uDisP.x;\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif (((st > 2.5) && (st < 3.5))) {\n\t\ty01 = (floor(((y01 * 12.0) + 0.001)) / 12.0);\n\t}\n\tvar h: f32 = select(hash11((idx * 37.3)), hash11((floor((idx * 1800.0)) * 0.731)), (((st > 3.5) && (st < 4.5))));\n\tvar jit: f32 = select(select(select(select(select(select(select(0.1, 0.12, (st < 6.5)), 0.18, (st < 5.5)), 0.3, (st < 4.5)), 0.0, (st < 3.5)), 0.03, (st < 2.5)), 0.28, (st < 1.5)), 0.16, (st < 0.5));\n\tvar m: f32 = fr.uDis.y;\n\tvar still: bool = (fr.uAnimN < 0.5);\n\tvar ord: f32;\n\tif ((m < 0.5)) {\n\t\tord = (1.0 - y01);\n\t} else if ((m < 1.5)) {\n\t\tord = select(hash11((idx * 13.7)), ((snoise((b * 1.7)) * 0.5) + 0.5), still);\n\t} else if ((m < 2.5)) {\n\t\tord = y01;\n\t} else if ((m < 3.5)) {\n\t\tord = select(y01, clamp(((((b.x - fr.uCen.x)) * 0.3) + 0.5), 0.0, 1.0), still);\n\t} else {\n\t\tvar r01: f32 = clamp((length((b - fr.uCen)) / max((((fr.uYR.y - fr.uYR.x)) * 0.6), 0.3)), 0.0, 1.0);\n\t\tord = select((1.0 - r01), r01, (m < 4.5));\n\t}\n\tord = ((ord * ((1.0 - jit))) + (h * jit));\n\tvar w: f32 = max(fr.uDisQ.x, 0.06);\n\tif (((st > 1.5) && (st < 2.5))) {\n\t\tw *= 0.45;\n\t}\n\treturn clamp(((((fr.uDis.x * ((1.0 + w))) - ord)) / w), 0.0, 1.0);\n}\n\nfn growK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tvar S: f32 = max((fr.uYR.y - fr.uYR.x), 0.5);\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tvar d: f32;\n\tif ((fr.uGrow.y < 0.5)) {\n\t\td = ((y01 * 0.8) + (clamp((length((b.xz - fr.uCen.xz)) / S), 0.0, 1.0) * 0.2));\n\t} else if ((fr.uGrow.y < 1.5)) {\n\t\td = clamp((distance(b, fr.uGrowSeed) / ((S * 1.5))), 0.0, 1.0);\n\t} else {\n\t\td = clamp((length((b - fr.uCen)) / ((S * 0.7))), 0.0, 1.0);\n\t}\n\tvar nz: f32 = select(hash11((floor((idx * 700.0)) * 0.37)), ((snoise(((b * 3.0) + 7.0)) * 0.5) + 0.5), (fr.uAnimN < 0.5));\n\td = clamp(((d + ((((nz - 0.5)) * 0.45) * fr.uGrow.z)) + (((hash11((idx * 9.1)) - 0.5)) * 0.03)), 0.0, 1.0);\n\tvar w: f32 = max(fr.uGrow.w, 0.04);\n\treturn clamp(((((fr.uGrow.x * ((1.0 + w))) - d)) / w), 0.0, 1.0);\n}\n\nfn morphLocal(A_in: vec3f, B_in: vec3f, idx_in: f32) -> f32 {\n\tvar A: vec3f = A_in;\n\tvar B: vec3f = B_in;\n\tvar idx: f32 = idx_in;\n\tvar h: f32 = hash11((idx * 3.17));\n\tvar msty: i32 = i32((fr.uMorphS.x + 0.5));\n\tif ((msty == 15)) {\n\t\tvar p: vec3f = ((((A + B)) * 0.5) - fr.uCen);\n\t\tvar freq: f32 = (4.0 + (fr.uMorphS.z * 4.0));\n\t\tvar band: f32 = ((sin(((((p.x + (p.z * 0.47))) * freq) + sin((p.y * 4.0)))) * 0.56) + (sin((((p.y - (p.z * 0.38))) * ((freq * 0.78)))) * 0.44));\n\t\tvar edge: f32 = (0.5 + (band * 0.40));\n\t\treturn smoothstep((edge - 0.034), (edge + 0.034), fr.uMorph);\n\t}\n\tif ((msty == 8)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t}\n\tif ((msty == 13)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t}\n\tvar ord: f32 = h;\n\tvar so: i32 = i32((fr.uMorphO.x + 0.5));\n\tvar yN: f32 = clamp((((A.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif ((so == 1)) {\n\t\tord = ((yN * 0.85) + (h * 0.15));\n\t} else if ((so == 2)) {\n\t\tord = ((((1.0 - yN)) * 0.85) + (h * 0.15));\n\t} else if ((so == 3)) {\n\t\tord = ((clamp((length(A) / 1.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 4)) {\n\t\tord = ((clamp((((A.x + 1.2)) / 2.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 5)) {\n\t\tord = ((((1.0 - gDepth)) * 0.85) + (h * 0.15));\n\t} else if ((so == 6)) {\n\t\tord = ((gDepth * 0.85) + (h * 0.15));\n\t}\n\tif ((msty == 10)) {\n\t\tord = ((((1.0 - gDepth)) * 0.8) + (h * 0.2));\n\t}\n\tif ((msty == 11)) {\n\t\tord = ((clamp((((B.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0) * 0.92) + (h * 0.08));\n\t}\n\tvar sg: f32 = fr.uMorphS.z;\n\treturn clamp(((fr.uMorph * ((1.0 + sg))) - (ord * sg)), 0.0, 1.0);\n}\n\nfn morphEase(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar e: i32 = i32((fr.uMorphO.y + 0.5));\n\tif ((e == 1)) {\n\t\treturn (((x * x) * x) * (((x * (((x * 6.0) - 15.0))) + 10.0)));\n\t}\n\tif ((e == 2)) {\n\t\tvar c1: f32 = 1.70158;\n\t\tvar y: f32 = (x - 1.0);\n\t\treturn ((1.0 + (((((c1 + 1.0)) * y) * y) * y)) + ((c1 * y) * y));\n\t}\n\treturn ((x * x) * ((3.0 - (2.0 * x))));\n}\n\nfn frDec(a_in: f32) -> f32 {\n\tvar a: f32 = a_in;\n\tif ((fr.uFr8.x < 0.5)) {\n\t\treturn a;\n\t}\n\treturn (glsl_mod_f(floor(((a * 255.0) + 0.5)), 128.0) / 127.0);\n}\n\nfn frPlace(lay_in: f32, k_in: f32, n_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar lay: f32 = lay_in;\n\tvar k: f32 = k_in;\n\tvar n: f32 = n_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar t: f32 = select(0.5, (k / ((n - 1.0))), (n > 1.0));\n\tvar W: f32 = fr.uFr2.z;\n\tvar H: f32 = fr.uFr2.w;\n\tvar depth: f32 = fr.uFr3.x;\n\t(*nrm) = vec3f(0.0, 0.0, 1.0);\n\tif (((lay > 0.5) && (lay < 1.5))) {\n\t\tvar gx: f32 = ceil(sqrt((n * ((W / H)))));\n\t\tvar gy: f32 = ceil((n / gx));\n\t\tvar s: f32 = min((2.4 / ((gx * W))), (2.4 / ((gy * H))));\n\t\tvar cx: f32 = glsl_mod_f(k, gx);\n\t\tvar cy: f32 = floor((k / gx));\n\t\treturn vec3f(((((((cx - (((gx - 1.0)) * 0.5))) * W) * s) * 1.04) + ((u * W) * s)), (((((((((gy - 1.0)) * 0.5) - cy)) * H) * s) * 1.04) + ((v * H) * s)), 0.0);\n\t}\n\tvar ad: f32 = (k - fr.uFr4.x);\n\tif ((lay > 4.5)) {\n\t\tvar R: f32 = 2.4;\n\t\tvar sc: f32 = mix(1.0, 0.7, min(abs(ad), 1.0));\n\t\tvar da: f32 = min(((W * 0.6) / R), (2.2 / max(1.0, (((n - 1.0)) * 0.5))));\n\t\tvar a: f32 = (sign(ad) * (((min(abs(ad), 1.0) * (((W * 0.86) / R))) + (max((abs(ad) - 1.0), 0.0) * da))));\n\t\t(*nrm) = vec3f(sin(a), 0.0, cos(a));\n\t\treturn ((vec3f((R * sin(a)), 0.0, ((R * cos(a)) - R)) + (((vec3f(cos(a), 0.0, -sin(a)) * u) * W) * sc)) + vec3f(0.0, ((v * H) * sc), 0.0));\n\t}\n\tif ((lay > 3.5)) {\n\t\tvar age: f32 = max(0.0, -ad);\n\t\treturn vec3f(((u * W) + (fr.uFr8.y * age)), ((v * H) + (fr.uFr8.z * age)), (-fr.uFr9.z * age));\n\t}\n\tif (((lay > 1.5) && (lay < 2.5))) {\n\t\tvar sc: f32 = 0.5;\n\t\tvar aa: f32 = abs(ad);\n\t\tvar c1: f32 = ((W * 0.54) + ((W * sc) * 0.53));\n\t\tvar c: f32 = select((c1 + (((((aa - 1.0)) * W) * sc) * 1.06)), (aa * c1), (aa < 1.0));\n\t\tvar s: f32 = mix(1.0, sc, min(aa, 1.0));\n\t\treturn vec3f(((sign(ad) * c) + ((u * W) * s)), ((v * H) * s), 0.0);\n\t}\n\tvar dz: f32 = select(1.0, -1.0, (((fr.uFr4.y > 0.5) && (fr.uFr4.y < 1.5))));\n\tvar kz: f32 = k;\n\tvar cen: f32 = select(fr.uFr4.x, (((n - 1.0)) * 0.5), (fr.uFr6.y > 0.5));\n\tvar ts: f32 = select(1.0, (1.0 - (0.72 * clamp((max(-ad, 0.0) / max((n - 1.0), 1.0)), 0.0, 1.0))), (lay > 2.5));\n\treturn vec3f(((u * W) * ts), ((v * H) * ts), (((((kz - cen)) * depth) / max((n - 1.0), 1.0)) * dz));\n}\n\nfn frMix(k_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar k: f32 = k_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar nA: vec3f;\n\tvar nB: vec3f;\n\tvar pA: vec3f = frPlace(fr.uFr3.y, k, fr.uFr.y, u, v, &nA);\n\tif ((fr.uFr3.w > 0.0001)) {\n\t\tvar pB: vec3f = frPlace(fr.uFr3.z, k, fr.uFr.y, u, v, &nB);\n\t\tvar m: f32 = ((fr.uFr3.w * fr.uFr3.w) * ((3.0 - (2.0 * fr.uFr3.w))));\n\t\t(*nrm) = normalize(mix(nA, nB, m));\n\t\treturn mix(pA, pB, m);\n\t}\n\t(*nrm) = nA;\n\treturn pA;\n}\n\nfn frBlockPos(aIdx_in: f32, nrm: ptr<function, vec3f>, kk: ptr<function, f32>, cell: ptr<function, vec2f>) -> vec3f {\n\tvar aIdx: f32 = aIdx_in;\n\tvar ip: f32 = floor(((aIdx * fr.uFr.w) + 0.5));\n\tvar k: f32 = floor((ip / fr.uFr.z));\n\tvar loc: f32 = (ip - (k * fr.uFr.z));\n\tvar ci: f32 = glsl_mod_f(loc, fr.uFr2.x);\n\tvar cj: f32 = floor((loc / fr.uFr2.x));\n\t(*kk) = k;\n\t(*cell) = vec2f(ci, cj);\n\tvar jt: vec2f = (vec2f(fract((sin((k * 12.9898)) * 43758.5453)), fract((sin(((k * 78.233) + 1.7)) * 24634.6345))) - 0.5);\n\treturn frMix(k, (((((ci + 0.5) + (jt.x * 0.9))) / fr.uFr2.x) - 0.5), (0.5 - ((((cj + 0.5) + (jt.y * 0.9))) / fr.uFr2.y)), nrm);\n}\n\nfn frShow(k_in: f32, tcol: ptr<function, vec3f>) -> vec4f {\n\tvar k: f32 = k_in;\n\tvar n: f32 = fr.uFr.y;\n\tvar idx: f32 = fr.uFr4.x;\n\tvar mode: i32 = i32((fr.uFr4.y + 0.5));\n\tvar d: f32 = (k - idx);\n\tvar fw: f32 = max(2.0, (n * 0.04));\n\tvar w: f32 = 1.0;\n\tvar lift: f32 = 0.0;\n\tvar tint: f32 = 0.0;\n\t(*tcol) = fr.uP2;\n\tif ((mode == 0)) {\n\t\tvar hl: f32 = fr.uFr4.w;\n\t\tif ((hl > 0.001)) {\n\t\t\tw = ((1.0 - (0.5 * hl)) + ((((0.5 + (1.4 * hl))) * max(0.0, (1.0 - (abs(d) / 2.5)))) * hl));\n\t\t}\n\t\tif ((d < -0.5)) {\n\t\t\tw *= (0.45 + (0.55 / ((1.0 + (0.2 * (-d))))));\n\t\t}\n\t\tif (((((d > 0.5) && (fr.uFr6.y < 0.5)) && (abs((fr.uFr3.y - 2.0)) > 0.5)) && (abs((fr.uFr3.y - 5.0)) > 0.5))) {\n\t\t\tw *= select(select(1.0, 0.4, (fr.uFr5.z > 0.5)), 0.0, (fr.uFr5.z > 1.5));\n\t\t}\n\t} else if ((mode == 1)) {\n\t\tif ((d < 0.0)) {\n\t\t\tw = max(0.0, (1.0 + (d / fw)));\n\t\t}\n\t\tlift = (1.0 - w);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 2)) {\n\t\tif ((d > 0.0)) {\n\t\t\tw = (max(0.0, (1.0 - (d / fw))) * (select(0.0, 0.5, (d <= fw))));\n\t\t\tlift = (-((1.0 - w)) * 0.6);\n\t\t}\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 3)) {\n\t\tvar half_: f32 = max(3.0, (n * 0.08));\n\t\tvar ad: f32 = abs(d);\n\t\tw = select(max(0.0, (1.0 - (((ad - half_)) / fw))), 1.0, (ad <= half_));\n\t\tlift = ((((1.0 - w)) * sign((d + 0.0001))) * 0.8);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - ad))));\n\t} else if ((mode == 6)) {\n\t\tvar age: f32 = max(0.0, -d);\n\t\tvar a: f32 = clamp((age / max(1.0, fr.uFr9.w)), 0.0, 1.0);\n\t\tw = (pow((1.0 - a), (0.5 + (fr.uFr9.y * 3.0))) * smoothstep(0.15, 1.0, age));\n\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((a - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (a * 2.0)), (a < 0.5));\n\t\ttint = (fr.uFr9.x * a);\n\t} else {\n\t\tvar span: f32 = max(1.5, (n * max(0.02, fr.uFr4.z)));\n\t\tif ((mode == 4)) {\n\t\t\tvar beam: f32 = exp(((-((d / span)) * ((d / span))) * 2.0));\n\t\t\tvar after: f32 = select(0.0, (exp((d / ((span * 2.4)))) * 0.4), (d < 0.0));\n\t\t\tw = ((0.18 + (beam * 1.5)) + after);\n\t\t\ttint = min(0.85, (beam * 0.8));\n\t\t\tlift = select(0.0, -min(0.35, ((-d / n) * 1.2)), (d < 0.0));\n\t\t} else {\n\t\t\tvar age: f32 = (-d / span);\n\t\t\tif ((d > 0.0)) {\n\t\t\t\tw = 0.0;\n\t\t\t} else {\n\t\t\t\tw = (max(0.0, (exp((-age * 1.1)) * 0.9)) + (1.35 * max(0.0, (1.0 - abs(d)))));\n\t\t\t\tvar t: f32 = min(1.0, age);\n\t\t\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));\n\t\t\t\ttint = (min(0.9, (0.3 + (age * 0.7))) * ((1.0 - max(0.0, (1.0 - abs(d))))));\n\t\t\t\tlift = -min(0.6, (age * 0.25));\n\t\t\t}\n\t\t}\n\t}\n\treturn vec4f(w, lift, tint, 0.0);\n}\n\nfn dzone(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar a: f32 = abs(x);\n\treturn ((sign(x) * max((a - fr.uDepthQ.x), 0.0)) / max((1.0 - fr.uDepthQ.x), 0.25));\n}\n\nfn depthShape(b_in: vec3f) -> vec3f {\n\tvar b: vec3f = b_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar A: f32 = fr.uDepth.x;\n\tvar sp: f32 = fr.uDepth.z;\n\tvar dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));\n\tvar fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));\n\tvar dd: f32 = dzone((dn - fo));\n\tvar md: i32 = i32((fr.uDepth.y + 0.5));\n\tif ((md == 0)) {\n\t\tb.z += ((dd * A) * 1.2);\n\t} else if ((md == 1)) {\n\t\tvar N: f32 = max(2.0, floor((fr.uDepthP.x + 0.5)));\n\t\tvar x: f32 = (dn * N);\n\t\tvar dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);\n\t\tb.z += ((dzone((dq - fo)) * A) * 1.5);\n\t} else {\n\t\tvar p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));\n\t\tb.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));\n\t}\n\tvar a: f32 = ((t * sp) * 0.8);\n\t{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }\n\treturn b;\n}\n\nfn hyperWarp(p_in: vec3f, c_in: vec3f, R_in: f32, md_in: f32, a_in: f32, w4: ptr<function, f32>) -> vec3f {\n\tvar p: vec3f = p_in;\n\tvar c: vec3f = c_in;\n\tvar R: f32 = R_in;\n\tvar md: f32 = md_in;\n\tvar a: f32 = a_in;\n\tvar q: vec3f = (((p - c)) / R);\n\tvar r2: f32 = dot(q, q);\n\tvar h: vec4f = (vec4f((2.0 * q), (r2 - 1.0)) / ((r2 + 1.0)));\n\tvar ca: f32 = cos(a);\n\tvar sa: f32 = sin(a);\n\tif ((md < 0.5)) {\n\t\t{ let _sw2 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw2.x, _sw2.y); }\n\t} else if ((md < 1.5)) {\n\t\t{ let _sw3 = vec2f(((h.x * ca) - (h.y * sa)), ((h.x * sa) + (h.y * ca))); h = vec4f(_sw3.x, _sw3.y, h.z, h.w); }\n\t\t{ let _sw4 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw4.x, _sw4.y); }\n\t} else if ((md < 2.5)) {\n\t\t{ let _sw5 = vec2f(((h.x * ca) - (h.w * sa)), ((h.x * sa) + (h.w * ca))); h = vec4f(_sw5.x, h.y, h.z, _sw5.y); }\n\t\tvar cb: f32 = cos((a * 0.618));\n\t\tvar sb: f32 = sin((a * 0.618));\n\t\t{ let _sw6 = vec2f(((h.y * cb) - (h.z * sb)), ((h.y * sb) + (h.z * cb))); h = vec4f(h.x, _sw6.x, _sw6.y, h.w); }\n\t} else {\n\t\tvar b: f32 = (2.4 * sin(a));\n\t\tvar cb: f32 = cos(b);\n\t\tvar sb: f32 = sin(b);\n\t\t{ let _sw7 = vec2f(((h.z * cb) - (h.w * sb)), ((h.z * sb) + (h.w * cb))); h = vec4f(h.x, h.y, _sw7.x, _sw7.y); }\n\t}\n\t(*w4) = h.w;\n\tvar o: vec3f = ((h.xyz / max((1.0 - h.w), 0.03)) * R);\n\tvar ol: f32 = length(o);\n\tvar oc: f32 = select((1.8 + ((1.0 - exp(-((ol - 1.8)))))), ol, (ol < 1.8));\n\treturn (c + (o * ((oc / max(ol, 1e-4)))));\n}\n\nfn chF(q_in: vec3f, n_in: f32, m_in: f32) -> f32 {\n\tvar q: vec3f = q_in;\n\tvar n: f32 = n_in;\n\tvar m: f32 = m_in;\n\tvar f: f32 = ((cos((n * q.x)) * cos((m * q.y))) - (cos((m * q.x)) * cos((n * q.y))));\n\tif ((fr.uFlat > 0.5)) {\n\t\treturn f;\n\t}\n\treturn ((((f + (cos((n * q.y)) * cos((m * q.z)))) - (cos((m * q.y)) * cos((n * q.z)))) + (cos((n * q.z)) * cos((m * q.x)))) - (cos((m * q.z)) * cos((n * q.x))));\n}\n\nfn chField(q_in: vec3f) -> f32 {\n\tvar q: vec3f = q_in;\n\tif ((fr.uCh.y < 0.001)) {\n\t\treturn chF(q, fr.uChA.x, fr.uChA.y);\n\t}\n\tif ((fr.uCh.y > 0.999)) {\n\t\treturn chF(q, fr.uChA.z, fr.uChA.w);\n\t}\n\treturn mix(chF(q, fr.uChA.x, fr.uChA.y), chF(q, fr.uChA.z, fr.uChA.w), fr.uCh.y);\n}\n\nfn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<function, vec3f>, maskV: ptr<function, f32>) -> vec3f {\n\tvar aOrigin: vec3f = aOrigin_in;\n\tvar aTarget: vec3f = aTarget_in;\n\tvar aIdx: f32 = aIdx_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar m: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t(*base) = aTarget;\n\tgMorphLT = select(1.0, morphLocal(aOrigin, aTarget, aIdx), (fr.uMorph < 0.9999));\n\tif (((fr.uFr.x > 0.5) && (fr.uMorph > 0.9999))) {\n\t\tvar fnrm: vec3f;\n\t\tvar fk: f32;\n\t\tvar fcell: vec2f;\n\t\t(*base) = frBlockPos(aIdx, &fnrm, &fk, &fcell);\n\t}\n\tif (((fr.uMorphO.w > 0.5) && (fr.uMorph < 0.9999))) {\n\t\tvar lt: f32 = gMorphLT;\n\t\tvar e: f32 = morphEase(lt);\n\t\tvar sc: f32 = fr.uMorphS.y;\n\t\tvar sty: i32 = i32((fr.uMorphS.x + 0.5));\n\t\tvar mid: vec3f = (((aOrigin + aTarget)) * 0.5);\n\t\tvar cn: vec3f = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));\n\t\tvar hA: f32 = hash11((aIdx * 5.31));\n\t\tvar hB: f32 = hash11((aIdx * 7.77));\n\t\tvar hC: f32 = hash11((aIdx * 2.13));\n\t\tvar flightK: f32 = sin((e * 3.1415926535));\n\t\tvar ctrl: vec3f = (mid + ((cn * sc) * 0.9));\n\t\tif ((sty == 3)) {\n\t\t\tctrl = (mid + ((cn * sc) * 0.3));\n\t\t}\n\t\tvar om: f32 = (1.0 - e);\n\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));\n\t\tif ((sty == 0)) {\n\t\t\tvar fq: f32 = pow(flightK, 1.2);\n\t\t\tvar tb1: vec3f = curlNoise((((*base) * 1.35) + vec3f(0.0, 0.0, (t * 0.35))));\n\t\t\tvar tb2: vec3f = curlNoise((((*base) * 3.2) - vec3f((t * 0.55), 0.0, 0.0)));\n\t\t\t(*base) += (((((tb1 * 0.5) + (tb2 * 0.18))) * sc) * fq);\n\t\t}\n\t\tif ((sty == 1)) {\n\t\t\tvar vxz: vec2f = ((*base).xz - fr.uCen.xz);\n\t\t\tvar vr: f32 = length(vxz);\n\t\t\tvar vang: f32 = ((((sin((e * 3.1415926535)) * fr.uMorphS.w) * 6.2831853) * ((0.7 + (0.3 * hash11((aIdx * 1.3)))))) * pow((1.0 / ((0.32 + vr))), 0.5));\n\t\t\tvar vcs: f32 = cos(vang);\n\t\t\tvar vsn: f32 = sin(vang);\n\t\t\tvxz = vec2f(((vxz.x * vcs) - (vxz.y * vsn)), ((vxz.x * vsn) + (vxz.y * vcs)));\n\t\t\tvxz *= vec2f((1.0 - ((0.38 * flightK) * smoothstep(0.0, 1.1, vr))));\n\t\t\t{ let _sw8 = (fr.uCen.xz + vxz); (*base) = vec3f(_sw8.x, (*base).y, _sw8.y); }\n\t\t\t(*base).y += ((((((hB - 0.3)) * 0.35) * sc) * flightK) * flightK);\n\t\t}\n\t\tif ((sty == 3)) {\n\t\t\tvar band: f32 = (smoothstep(0.0, 0.3, lt) * ((1.0 - smoothstep(0.6, 1.0, lt))));\n\t\t\tvar sq: vec3f = ((((floor(((((*base) - fr.uCen)) * 20.0)) + 0.5)) / 20.0) + fr.uCen);\n\t\t\t(*base) = mix((*base), sq, (band * 0.8));\n\t\t\t(*base) += ((((vec3f(hA, hB, hC) - 0.5)) * 0.045) * band);\n\t\t}\n\t\tif ((sty == 4)) {\n\t\t\tvar H: f32 = (((0.45 + (0.85 * hA))) * sc);\n\t\t\tvar cloud: vec3f = ((aOrigin + vec3f(0.0, H, 0.0)) + (((((cn * ((0.5 + (0.7 * hB)))) + (((vec3f(hA, hC, hB) - 0.5)) * 0.45))) * sc) * 0.8));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar u1: f32 = (1.0 - pow((1.0 - k1), 2.4));\n\t\t\tvar u2: f32 = (1.0 - pow((1.0 - k2), 2.0));\n\t\t\tvar p1: vec3f = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar p2: vec3f = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 5)) {\n\t\t\tvar fl5: f32 = (fr.uYR.x - 0.02);\n\t\t\tvar R5: f32 = (0.55 + (0.35 * sc));\n\t\t\tvar an5: f32 = (hA * 6.2831853);\n\t\t\tvar rr5: f32 = (sqrt(hB) * R5);\n\t\t\tvar hh5: f32 = ((pow(max(0.0, (1.0 - (rr5 / R5))), 0.85) * 0.85) * ((0.7 + (0.3 * hC))));\n\t\t\tvar heap: vec3f = vec3f((fr.uCen.x + (cos(an5) * rr5)), (fl5 + hh5), (fr.uCen.z + (sin(an5) * rr5)));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar fall: f32 = (k1 * k1);\n\t\t\tvar slide: f32 = (1.0 - pow((1.0 - k1), 2.0));\n\t\t\tvar p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));\n\t\t\t{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }\n\t\t\tvar gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tvar p2: vec3f = mix(heap, aTarget, gr);\n\t\t\tp2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));\n\t\t\tp2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 2)) {\n\t\t\tvar fl: f32 = (fr.uYR.x - 0.04);\n\t\t\tvar h1: f32 = hA;\n\t\t\tvar h2: f32 = hB;\n\t\t\tvar h3: f32 = hC;\n\t\t\tvar dx: vec3f = normalize(((vec3f(aOrigin.x, 0.0, aOrigin.z) + (vec3f((h1 - 0.5), 0.0, (h2 - 0.5)) * 0.9)) + vec3f(1e-3, 0.0, 0.0)));\n\t\t\tvar spd: f32 = (((0.35 + (h3 * 1.1))) * sc);\n\t\t\tvar vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);\n\t\t\tvar te: f32 = clamp((lt / 0.45), 0.0, 1.0);\n\t\t\tvar tau: f32 = (te * 1.6);\n\t\t\tvar gy: f32 = (fl + (h1 * 0.03));\n\t\t\tvar pl: vec3f = aOrigin;\n\t\t\t{ let _sw10 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw10.x, pl.y, _sw10.y); }\n\t\t\tpl.y = gy;\n\t\t\tvar pf: vec3f = aOrigin;\n\t\t\t{ let _sw11 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw11.x, pf.y, _sw11.y); }\n\t\t\tvar g2: f32 = 2.1;\n\t\t\tvar disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));\n\t\t\tvar tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));\n\t\t\tvar yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));\n\t\t\tif ((tau > tL)) {\n\t\t\t\tvar vI: f32 = (vy0 - ((2.0 * g2) * tL));\n\t\t\t\tvar v1: f32 = (-0.3 * vI);\n\t\t\t\tvar tb: f32 = (tau - tL);\n\t\t\t\tyb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));\n\t\t\t}\n\t\t\tpf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));\n\t\t\tvar tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);\n\t\t\tvar eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));\n\t\t\tvar c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));\n\t\t\tvar og: f32 = (1.0 - eg);\n\t\t\tvar pg: vec3f = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));\n\t\t\t(*base) = select((select(pg, pl, (lt < 0.58))), pf, (lt < 0.45));\n\t\t}\n\t\tif ((sty == 6)) {\n\t\t\tvar hw4: f32;\n\t\t\tvar q4: vec3f = mix(aOrigin, aTarget, smoothstep(0.38, 0.62, e));\n\t\t\t(*base) = hyperWarp(q4, fr.uCen, (1.3 * max(sc, 0.15)), select(0.0, 1.0, (fr.uMorphS.w > 1.05)), ((2.4 * sin((e * 3.1415926535))) * ((0.85 + (0.15 * hash11((aIdx * 2.7)))))), &hw4);\n\t\t\tgHypW = hw4;\n\t\t\tgHypF = max(gHypF, smoothstep(0.55, 0.97, hw4));\n\t\t}\n\t\tif ((sty == 7)) {\n\t\t\tvar co7: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar ct7: vec3f = (aTarget - fr.uCen);\n\t\t\tvar d17: vec3f = normalize((co7 + vec3f(1e-3)));\n\t\t\tvar d27: vec3f = normalize((ct7 + vec3f(1e-3)));\n\t\t\tvar R7: f32 = (0.7 + (0.5 * sc));\n\t\t\tvar k1: f32 = clamp((e / 0.35), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.35)) / 0.3), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.65)) / 0.35), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tif ((e < 0.35)) {\n\t\t\t\t(*base) = mix(aOrigin, (fr.uCen + (d17 * R7)), k1);\n\t\t\t} else if ((e < 0.65)) {\n\t\t\t\t(*base) = (fr.uCen + (normalize((mix(d17, d27, k2) + vec3f(1e-3))) * R7));\n\t\t\t} else {\n\t\t\t\t(*base) = mix((fr.uCen + (d27 * R7)), aTarget, k3);\n\t\t\t}\n\t\t\t(*base) += (((normalize((((*base) - fr.uCen) + vec3f(1e-3))) * 0.05) * sin(((dot(d17, vec3f(5.0, 7.0, 3.0)) * 2.0) + (t * 3.0)))) * sin((clamp(e, 0.0, 1.0) * 3.1415926535)));\n\t\t}\n\t\tif ((sty == 8)) {\n\t\t\tvar ch8: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t\t\tvar c8: vec3f = (mid + vec3f(0.0, (((0.35 + (0.8 * ch8))) * sc), 0.0));\n\t\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * c8)) + ((e * e) * aTarget));\n\t\t}\n\t\tif ((sty == 9)) {\n\t\t\tvar q9a: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar q9b: vec3f = (aTarget - fr.uCen);\n\t\t\tvar k1: f32 = clamp((e / 0.4), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.4)) / 0.2), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.6)) / 0.4), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar fa: vec3f = vec3f(0.0, q9a.y, q9a.z);\n\t\t\tvar fb: vec3f = vec3f(0.0, q9b.y, q9b.z);\n\t\t\tif ((e < 0.4)) {\n\t\t\t\t(*base) = (fr.uCen + mix(q9a, fa, k1));\n\t\t\t} else if ((e < 0.6)) {\n\t\t\t\t(*base) = (fr.uCen + mix(fa, fb, k2));\n\t\t\t} else {\n\t\t\t\t(*base) = (fr.uCen + mix(fb, q9b, k3));\n\t\t\t}\n\t\t}\n\t\tif ((sty == 10)) {\n\t\t\tvar dz: f32 = (1.6 * max(sc, 0.3));\n\t\t\tvar RA: vec3f = (aOrigin + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.x)));\n\t\t\tvar RB: vec3f = (aTarget + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.y)));\n\t\t\tvar k1: f32 = clamp((e / 0.3), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));\n\t\t\tvar o10: f32 = (1.0 - k2);\n\t\t\tvar mid10: vec3f = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));\n\t\t\tif ((e < 0.3)) {\n\t\t\t\t(*base) = mix(aOrigin, RA, k1);\n\t\t\t} else if ((e < 0.7)) {\n\t\t\t\t(*base) = mid10;\n\t\t\t} else {\n\t\t\t\t(*base) = mix(RB, aTarget, k3);\n\t\t\t}\n\t\t}\n\t\tif ((sty == 11)) {\n\t\t\tvar head: vec3f = vec3f(fr.uCen.x, (fr.uYR.y + 0.45), fr.uCen.z);\n\t\t\tvar nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));\n\t\t\tvar k1: f32 = clamp((e / 0.55), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);\n\t\t\tvar g11: vec3f = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar o11: f32 = (1.0 - k2);\n\t\t\tvar p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));\n\t\t\tp11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));\n\t\t\t(*base) = select(p11, g11, (e < 0.55));\n\t\t}\n\t\tif ((sty == 12)) {\n\t\t\tvar a12: f32 = ((hA * 6.2831853) + (t * 2.4));\n\t\t\tvar ring: vec3f = (fr.uCen + ((vec3f(cos(a12), sin(a12), 0.0) * ((0.32 + (0.06 * hB)))) * ((0.6 + (0.4 * sc)))));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar qa: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar qb: vec3f = (aTarget - fr.uCen);\n\t\t\tvar sw1: f32 = ((k1 * k1) * 5.0);\n\t\t\tvar sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);\n\t\t\tvar ra: vec3f = (fr.uCen + vec3f(((qa.x * cos(sw1)) - (qa.y * sin(sw1))), ((qa.x * sin(sw1)) + (qa.y * cos(sw1))), qa.z));\n\t\t\tvar rb: vec3f = (fr.uCen + vec3f(((qb.x * cos(sw2)) - (qb.y * sin(sw2))), ((qb.x * sin(sw2)) + (qb.y * cos(sw2))), qb.z));\n\t\t\tvar p1: vec3f = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));\n\t\t\tvar p2: vec3f = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 13)) {\n\t\t\tvar ca: vec3f = ((((floor((((aOrigin - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar cb: vec3f = ((((floor((((aTarget - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar sa: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar sb: f32 = hash11(dot(floor((((aTarget - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar k1: f32 = clamp((e / 0.6), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((1.0 - e)) / 0.6), 0.0, 1.0);\n\t\t\tvar da: vec3f = normalize((((ca - fr.uCen) + (vec3f((sa - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar db: vec3f = normalize((((cb - fr.uCen) + (vec3f((sb - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar ra: f32 = ((k1 * 3.1415926535) * ((0.8 + (1.6 * sa))));\n\t\t\tvar rb: f32 = ((k2 * 3.1415926535) * ((0.8 + (1.6 * sb))));\n\t\t\tvar la: vec3f = (aOrigin - ca);\n\t\t\tvar lb: vec3f = (aTarget - cb);\n\t\t\tla = vec3f(((la.x * cos(ra)) - (la.y * sin(ra))), ((la.x * sin(ra)) + (la.y * cos(ra))), la.z);\n\t\t\tlb = vec3f(((lb.x * cos(rb)) - (lb.y * sin(rb))), ((lb.x * sin(rb)) + (lb.y * cos(rb))), lb.z);\n\t\t\tvar P1: vec3f = (((ca + la) + ((((da * k1) * k1) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k1) * k1) * k1), 0.0));\n\t\t\tvar P2: vec3f = (((cb + lb) + ((((db * k2) * k2) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k2) * k2) * k2), 0.0));\n\t\t\t(*base) = mix(P1, P2, smoothstep(0.42, 0.58, e));\n\t\t}\n\t\tif ((sty == 14)) {\n\t\t\tvar ab: vec3f = (aTarget - aOrigin);\n\t\t\tvar L14: f32 = length(ab);\n\t\t\tvar ax: vec3f = select(vec3f(0.0, 1.0, 0.0), (ab / L14), (L14 > 1e-4));\n\t\t\tvar n1: vec3f = normalize(cross(ax, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(ax.y) < 0.9))));\n\t\t\tvar n2: vec3f = cross(ax, n1);\n\t\t\tvar bund: f32 = ((floor((hA * 10.0)) / 10.0) * 6.2831853);\n\t\t\tvar nb: vec3f = ((n1 * cos(bund)) + (n2 * sin(bund)));\n\t\t\t(*base) = (mix(aOrigin, aTarget, e) + ((((nb * sin((e * 3.1415926535))) * ((0.25 + (0.55 * L14)))) * sc) * ((0.85 + (0.3 * hB)))));\n\t\t}\n\t\tif ((sty == 15)) {\n\t\t\t(*base) = mix(aOrigin, aTarget, e);\n\t\t\t(*base) += ((vec3f(0.13, 0.16, 0.7) * sin((lt * 3.1415926535))) * sc);\n\t\t}\n\t\tif ((abs(fr.uMorphD.z) > 0.001)) {\n\t\t\tvar sm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t\t\tvar ra: f32 = ((fr.uMorphD.z * 6.2831853) * sm);\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\t(*base) = (fr.uCen + vec3f(((q.x * cos(ra)) - (q.z * sin(ra))), q.y, ((q.x * sin(ra)) + (q.z * cos(ra)))));\n\t\t}\n\t}\n\tif ((fr.uDepth.x > 0.001)) {\n\t\t(*base) = depthShape((*base));\n\t}\n\tvar rad: vec3f = normalize(((*base) + vec3f(1e-4)));\n\trad = normalize(mix(rad, vec3f(0.0, 0.0, 1.0), (0.8 * fr.uFlat)));\n\tif (((fr.uAnimN > 0.5) && (dot(gNormal, gNormal) > 0.01))) {\n\t\trad = normalize(gNormal);\n\t}\n\tvar pos: vec3f = (*base);\n\tif ((fr.uCh.x > 0.001)) {\n\t\tvar chh: f32 = (max((fr.uYR.y - fr.uYR.x), 0.5) * 0.5);\n\t\tvar chk: f32 = ((1.5708 * fr.uCh.z) / chh);\n\t\tvar chq: vec3f = (((pos - fr.uCen)) * chk);\n\t\tvar chn: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));\n\t\tfor (var ci: i32 = 0; (ci < 4); ci++) {\n\t\t\tvar cf: f32 = chField(chq);\n\t\t\tvar cg: vec3f = (vec3f((chField((chq + vec3f(0.02, 0.0, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.02, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.0, 0.02))) - cf)) / 0.02);\n\t\t\tcg -= (chn * dot(cg, chn));\n\t\t\tvar cst: vec3f = ((-cf * cg) / max(dot(cg, cg), 0.01));\n\t\t\tvar csl: f32 = length(cst);\n\t\t\tif ((csl > 0.7)) {\n\t\t\t\tcst *= vec3f((0.7 / csl));\n\t\t\t}\n\t\t\tchq += cst;\n\t\t}\n\t\tvar cfe: f32 = abs(chField(chq));\n\t\tgChN = exp((-cfe * 5.0));\n\t\tvar ctk: f32 = floor((t * 30.0));\n\t\tvar cbz: vec3f = (((((vec3f(hash11(((aIdx * 3.1) + ctk)), hash11(((aIdx * 5.7) + ctk)), hash11(((aIdx * 1.3) + ctk))) - 0.5)) * ((1.0 - gChN))) * fr.uCh.w) * ((0.03 + (fr.uBeat * 0.05))));\n\t\tpos = mix(pos, ((fr.uCen + (chq / chk)) + cbz), min(fr.uCh.x, 1.0));\n\t}\n\tif ((fr.uTwist.x > 0.001)) {\n\t\tvar y01t: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar tw: f32 = (fr.uTwist.x * ((1.0 + (select(0.0, (0.35 * sin(((t * fr.uTwist.z) * 2.0))), (fr.uTwist.z > 0.01))))));\n\t\tif ((fr.uTwist.y < 0.5)) {\n\t\t\tvar a: f32 = ((pos.y * tw) * 1.6);\n\t\t\tvar c: f32 = cos(a);\n\t\t\tvar s: f32 = sin(a);\n\t\t\t{ let _sw12 = (mat2x2f(c, -s, s, c) * pos.xz); pos = vec3f(_sw12.x, pos.y, _sw12.y); }\n\t\t} else if ((fr.uTwist.y < 1.5)) {\n\t\t\tpos.x += (((y01t * y01t) * tw) * 0.9);\n\t\t\tpos.y -= ((((y01t * y01t) * y01t) * tw) * 0.16);\n\t\t} else if ((fr.uTwist.y < 2.5)) {\n\t\t\t{ let _sw13 = (pos.xz * vec2f((1.0 + (((tw * 0.6) * ((0.5 - y01t))) * 2.0)))); pos = vec3f(_sw13.x, pos.y, _sw13.y); }\n\t\t} else if ((fr.uTwist.y < 3.5)) {\n\t\t\tvar sw: f32 = sin(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z)))));\n\t\t\tpos.x += ((sw * tw) * 0.2);\n\t\t\tpos.z += ((cos(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z))))) * tw) * 0.12);\n\t\t} else {\n\t\t\t{ let _sw14 = (pos.xz * vec2f((1.0 + ((tw * 0.3) * sin(((y01t * 6.2831) - (t * ((1.2 + fr.uTwist.z))))))))); pos = vec3f(_sw14.x, pos.y, _sw14.y); }\n\t\t}\n\t}\n\tif ((fr.uWave.x > 0.001)) {\n\t\tvar wv: f32 = 0.0;\n\t\tif ((fr.uWaveP.y < 0.5)) {\n\t\t\twv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 1.5)) {\n\t\t\tvar age: f32 = (fr.uTime - fr.uWaveP.w);\n\t\t\tif ((age > 0.0)) {\n\t\t\t\tvar d: f32 = distance((*base), fr.uWaveSrc.xyz);\n\t\t\t\tvar ring: f32 = ((age * fr.uWaveP.x) * 1.3);\n\t\t\t\twv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));\n\t\t\t}\n\t\t} else if ((fr.uWaveP.y < 2.5)) {\n\t\t\tvar wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));\n\t\t\twv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 3.5)) {\n\t\t\tvar yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\twv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else {\n\t\t\twv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t}\n\t\tpos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));\n\t}\n\tif ((fr.uSpec.x > 0.001)) {\n\t\tvar y01s: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tif ((fr.uSpec.y < 0.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f((abs(atan2((*base).z, (*base).x)) / 3.1415926535), 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 1.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(y01s, 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 2.5)) {\n\t\t\tvar ub: f32 = (floor(((abs(atan2((*base).z, (*base).x)) / 3.1415926535) * fr.uSpecP.y)) / fr.uSpecP.y);\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(ub, 0.5), 0.0).r) * fr.uSpec.x) * 0.8);\n\t\t} else {\n\t\t\tvar xs: f32 = clamp((abs((*base).x) / 1.2), 0.0, 1.0);\n\t\t\tpos.y += (((textureSampleLevel(specTex, linSamp, vec2f(xs, 0.5), 0.0).r * fr.uSpec.x) * 0.8) * ((0.35 + (0.65 * y01s))));\n\t\t}\n\t}\n\tvar pe: f32 = fr.uPulse.x;\n\tif ((fr.uPulseP.x > 0.5)) {\n\t\tvar age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));\n\t\tvar env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));\n\t\tvar age2: f32 = (age - 0.2);\n\t\tenv += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));\n\t\tpe = ((fr.uPulse.x * env) * 1.6);\n\t\tif ((fr.uPulseP.x > 1.5)) {\n\t\t\tpos.y *= (1.0 + (pe * 0.2));\n\t\t\t{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }\n\t\t\tpe = 0.0;\n\t\t}\n\t}\n\tpos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));\n\tpos *= vec3f((1.0 + (pe * 0.1)));\n\tif ((fr.uBlast.x > 0.001)) {\n\t\tvar age: f32 = (fr.uTime - fr.uBlast.w);\n\t\tif ((age > 0.0)) {\n\t\t\tvar env: f32 = (exp((-age * fr.uBlast.y)) * cos(((age * fr.uBlast.y) * 3.0)));\n\t\t\tvar rnd: f32 = (0.45 + (0.55 * mix(1.0, hash11((aIdx * 7.1)), fr.uBlast.z)));\n\t\t\tvar dir: vec3f = normalize((rad + ((((vec3f(hash11(aIdx), hash11((aIdx + 1.0)), hash11((aIdx + 2.0))) - 0.5)) * 0.7) * fr.uBlast.z)));\n\t\t\tpos += ((((dir * env) * rnd) * fr.uBlast.x) * 0.75);\n\t\t}\n\t}\n\tif ((fr.uFlow.x > 0.001)) {\n\t\tvar fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));\n\t\tvar tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));\n\t\ttg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));\n\t\tvar ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));\n\t\tpos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);\n\t}\n\tif (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {\n\t\tvar mkd: f32 = markK((*base));\n\t\tif ((fr.uMark.x < 4.5)) {\n\t\t\tpos += ((rad * mkd) * 0.22);\n\t\t} else {\n\t\t\tpos = mix(pos, (((floor((pos / 0.06)) + 0.5)) * 0.06), smoothstep(0.0, 0.4, mkd));\n\t\t}\n\t}\n\tif (((fr.uSliceM.x > 0.5) && (fr.uSliceM.x < 1.5))) {\n\t\tpos += ((rad * sliceK((*base))) * fr.uSliceM.y);\n\t}\n\tvar dk: f32 = disK((*base), aIdx);\n\tgDisK = dk;\n\tif ((dk > 0.0)) {\n\t\tvar sc: f32 = fr.uDisQ.y;\n\t\tvar ds: f32 = fr.uDisP.x;\n\t\tvar y01d: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar cl: f32 = floor((aIdx * 1800.0));\n\t\tvar ch: f32 = hash11((cl * 0.731));\n\t\tvar ch2: f32 = hash11(((cl * 1.913) + 3.1));\n\t\tvar cd: vec3f = ((*base) - fr.uCen);\n\t\tvar outd: vec3f = (cd / ((length(cd) + 1e-3)));\n\t\tvar dsp: vec3f = select(((*base) * 1.8), (vec3f(hash11((aIdx * 1.7)), hash11((aIdx * 2.3)), hash11((aIdx * 3.1))) * 8.0), (fr.uAnimN > 0.5));\n\t\tpos += ((((curlNoise((dsp + vec3f(0.0, (-t * 0.6), (t * 0.3)))) * dk) * fr.uDisT) * 0.22) * sc);\n\t\tif ((ds < 0.5)) {\n\t\t\tvar wv: vec3f = vec3f(((fr.uDis.w * 1.4) + 0.2), (-fr.uDis.z * 0.5), 0.3);\n\t\t\tvar sp: f32 = (0.65 + (0.35 * sin(((y01d * 7.0) + (t * 0.8)))));\n\t\t\tpos += (((((wv * dk) * dk) * 1.5) * sp) * sc);\n\t\t} else if ((ds < 1.5)) {\n\t\t\tpos.y += (((dk * dk) * ((0.7 + (0.5 * ch)))) * sc);\n\t\t\t{ let _sw16 = (pos.xz + ((((vec2f(sin(((t * 1.5) + (ch * 6.0))), cos(((t * 1.3) + (ch * 5.0)))) * dk) * 0.1) * sc) + ((vec2f((fr.uDis.w * 0.5), 0.0) * dk) * sc))); pos = vec3f(_sw16.x, pos.y, _sw16.y); }\n\t\t} else if ((ds < 2.5)) {\n\t\t\tpos += ((((outd * dk) * 0.12) * sc) + vec3f(0.0, ((dk * 0.05) * sc), 0.0));\n\t\t} else if ((ds < 3.5)) {\n\t\t\tvar band: f32 = floor(((y01d * 12.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tpos.x += (((((sg * dk) * dk) * 1.7) * sc) + ((fr.uDis.w * dk) * 0.3));\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.25) * sc);\n\t\t} else if ((ds < 4.5)) {\n\t\t\tvar mv: vec3f = vec3f(((((ch - 0.5)) * 0.9) + (fr.uDis.w * 0.3)), 0.0, (((ch2 - 0.5)) * 0.9));\n\t\t\tpos += ((mv * dk) * sc);\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 1.8) * sc)), (fr.uYR.x + (ch * 0.05)));\n\t\t} else if ((ds < 5.5)) {\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 2.2) * sc)), (fr.uYR.x + (hash11((aIdx * 5.1)) * 0.05)));\n\t\t\tpos.x += (((fr.uDis.w * dk) * 0.25) * sc);\n\t\t} else if ((ds < 6.5)) {\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\tvar ang: f32 = (((dk * dk) * ((3.2 + (fr.uDis.w * 1.2)))) * sc);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw17 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw17.x, q.y, _sw17.y); }\n\t\t\tq *= vec3f((1.0 - ((0.9 * dk) * dk)));\n\t\t\tpos = ((fr.uCen + q) + vec3f(0.0, (((dk * dk) * 0.45) * sc), 0.0));\n\t\t} else {\n\t\t\tpos += (((outd * pow(dk, 0.7)) * ((1.1 + (0.3 * ch)))) * sc);\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.8) * sc);\n\t\t}\n\t}\n\tif ((fr.uExp.x > 0.001)) {\n\t\tvar eg: f32 = max(1.0, floor((pow(fr.uExp.y, (1.0 / 3.0)) + 0.5)));\n\t\tvar ecs: f32 = ((max((fr.uYR.y - fr.uYR.x), 0.5) * 1.15) / eg);\n\t\tvar eq: vec3f = ((((*base) - fr.uCen)) / ecs);\n\t\teq += (vec3f(sin(((eq.y * 2.1) + 1.3)), sin(((eq.z * 1.7) + 0.4)), sin(((eq.x * 2.3) + 2.1))) * 0.22);\n\t\tvar ecell: vec3f = floor(eq);\n\t\tvar pid: f32 = glsl_mod_f(abs(dot(ecell, vec3f(17.0, 59.0, 131.0))), 4093.0);\n\t\tvar pc: vec3f = (fr.uCen + (((ecell + 0.5)) * ecs));\n\t\tvar h1: f32 = hash11((pid * 1.7));\n\t\tvar h2: f32 = hash11((pid * 2.9));\n\t\tvar h3: f32 = hash11((pid * 4.1));\n\t\tvar od: vec3f = (pc - fr.uCen);\n\t\tvar dr: vec3f = normalize(((od + ((((vec3f(h1, h2, h3) - 0.5)) * 0.35) * ((length(od) + 0.3)))) + vec3f(1e-4)));\n\t\tvar ke: f32 = clamp((((fr.uExp.x - (h2 * fr.uExp.z))) / max((1.0 - fr.uExp.z), 0.2)), 0.0, 1.0);\n\t\tke = ((ke * ke) * ((3.0 - (2.0 * ke))));\n\t\tvar ax: vec3f = normalize((vec3f((h1 - 0.5), (h3 - 0.5), (h2 - 0.5)) + vec3f(1e-3)));\n\t\tvar ang: f32 = (((ke * ((h3 - 0.5))) * 3.0) * fr.uExp.w);\n\t\tvar qe: vec3f = (pos - pc);\n\t\tqe = (((qe * cos(ang)) + (cross(ax, qe) * sin(ang))) + ((ax * dot(ax, qe)) * ((1.0 - cos(ang)))));\n\t\tpos = ((pc + qe) + (((dr * ke) * fr.uExpP.x) * ((0.5 + (0.5 * h1)))));\n\t}\n\tif ((fr.uGrowP.z > 0.5)) {\n\t\tgGrow = growK((*base), aIdx);\n\t\tgGrowE = ((gGrow * ((1.0 - gGrow))) * 4.0);\n\t\tpos += (((rad * gGrowE) * fr.uGrowP.x) * 0.12);\n\t\tvar yG: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t{ let _sw18 = (pos.xz + ((((vec2f(sin(((t * 1.2) + (yG * 5.0))), cos(((t * 0.9) + (yG * 4.0)))) * 0.018) * fr.uGrowP.y) * gGrow) * ((0.3 + yG)))); pos = vec3f(_sw18.x, pos.y, _sw18.y); }\n\t}\n\t{\n\t\tfor (var ji: i32 = 0; (ji < 3); ji++) {\n\t\t\tvar jage: f32 = (fr.uTime - fr.uJel[ji].w);\n\t\t\tif (((jage < 0.0) || (jage > 7.0))) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar jd: f32 = distance((*base), fr.uJelO[ji].xyz);\n\t\t\tvar ja: f32 = (jage - (jd * 0.45));\n\t\t\tif ((ja < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar env: f32 = (exp((-ja * fr.uJelP.y)) * sin((ja * fr.uJelP.x)));\n\t\t\tpos += (((fr.uJel[ji].xyz * env) * fr.uJelP.z) * 0.35);\n\t\t\tpos += ((((((((*base) - fr.uJelO[ji].xyz)) * env) * fr.uJelP.w) * fr.uJelP.z) * 0.16) * length(fr.uJel[ji].xyz));\n\t\t}\n\t}\n\tif ((fr.uGrav.x > 0.001)) {\n\t\tvar gq: vec3f = (pos - fr.uGravP.xyz);\n\t\tvar gr: f32 = (length(gq) + 1e-3);\n\t\tvar gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));\n\t\tvar ga: f32 = smoothstep(0.0, 1.0, clamp((fr.uGrav.x * gin), 0.0, 1.0));\n\t\tvar up: vec3f = normalize(vec3f((sin(fr.uGravT.x) * cos(fr.uGravT.y)), cos(fr.uGravT.x), (sin(fr.uGravT.x) * sin(fr.uGravT.y))));\n\t\tvar ref_: vec3f = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(up.y) < 0.99));\n\t\tvar e1: vec3f = normalize(cross(ref_, up));\n\t\tvar e2: vec3f = cross(up, e1);\n\t\tvar lx: f32 = dot(gq, e1);\n\t\tvar lh: f32 = dot(gq, up);\n\t\tvar lz: f32 = dot(gq, e2);\n\t\tif ((fr.uGrav.y < 0.5)) {\n\t\t\tvar ph0: f32 = ((t * fr.uGrav.z) * 0.45);\n\t\t\tvar ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar az: f32 = atan2(nz, nx);\n\t\t\tlh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));\n\t\t\tvar arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));\n\t\t\tvar ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));\n\t\t\tlx = (nx * ar);\n\t\t\tlz = (nz * ar);\n\t\t} else if ((fr.uGrav.y < 1.5)) {\n\t\t\tvar h1: f32 = hash11((aIdx * 91.7));\n\t\t\tvar ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (h1 > 0.5));\n\t\t\tvar r0: f32 = max(gr, 0.08);\n\t\t\tif (((ph < 0.8) || (fr.uGravT.w < 0.01))) {\n\t\t\t\tvar s: f32 = clamp((ph / 0.8), 0.0, 1.0);\n\t\t\t\tvar rr: f32 = ((r0 * pow((1.0 - s), 1.6)) + 0.03);\n\t\t\t\tvar ang: f32 = (((s * s) * 11.0) * ga);\n\t\t\t\tvar az0: f32 = atan2(lz, lx);\n\t\t\t\tvar flt: f32 = (1.0 - ((fr.uGrav.w * s) * ga));\n\t\t\t\tvar ha: f32 = (lh * flt);\n\t\t\t\tvar k: f32 = mix(1.0, (rr / r0), ga);\n\t\t\t\tvar rl: f32 = (length(vec2f(lx, lz)) * k);\n\t\t\t\tlx = (cos((az0 + ang)) * rl);\n\t\t\t\tlz = (sin((az0 + ang)) * rl);\n\t\t\t\tlh = (ha * mix(1.0, (rr / r0), ga));\n\t\t\t} else {\n\t\t\t\tvar u: f32 = (((ph - 0.8)) / 0.2);\n\t\t\t\tvar len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);\n\t\t\t\tvar az0: f32 = (atan2(lz, lx) + (t * 2.0));\n\t\t\t\tlx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlh = (sg * ((0.08 + len)));\n\t\t\t}\n\t\t} else if ((fr.uGrav.y > 3.5)) {\n\t\t\tvar rr0: f32 = length(vec2f(lx, lz));\n\t\t\tvar ringN: f32 = floor((rr0 * 5.0));\n\t\t\tvar rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));\n\t\t\tvar dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));\n\t\t\tvar az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));\n\t\t\tlx = (cos(az1) * rr1);\n\t\t\tlz = (sin(az1) * rr1);\n\t\t\tlh = (lh * ((1.0 - (fr.uGrav.w * ga))));\n\t\t} else if ((fr.uGrav.y > 2.5)) {\n\t\t\tvar q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));\n\t\t\tvar ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));\n\t\t\tvar ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));\n\t\t\tq = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));\n\t\t\tq *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));\n\t\t\tlx = dot(q, e1);\n\t\t\tlh = dot(q, up);\n\t\t\tlz = dot(q, e2);\n\t\t} else {\n\t\t\tvar sd: f32 = (aIdx * 61.0);\n\t\t\tvar ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar amp: f32 = (0.4 + (fr.uGravT.z * 1.2));\n\t\t\tlx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));\n\t\t\tlz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));\n\t\t\tlh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));\n\t\t\tvar br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));\n\t\t\tlx *= br;\n\t\t\tlz *= br;\n\t\t\tlh *= br;\n\t\t}\n\t\tpos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));\n\t}\n\tif ((fr.uCurl.x > 0.001)) {\n\t\tvar ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);\n\t\tvar thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);\n\t\tvar det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));\n\t\tvar cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);\n\t\tif ((fr.uCurlP.z > 1.5)) {\n\t\t\tvar yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\tvar band: f32 = floor(((yc * 8.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tvar ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);\n\t\t\tvar q: vec3f = (pos - fr.uCen);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw19 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw19.x, q.y, _sw19.y); }\n\t\t\tpos = (fr.uCen + q);\n\t\t\tcn = vec3f(0.0);\n\t\t} else if ((fr.uCurlP.z > 0.5)) {\n\t\t\tvar fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));\n\t\t\tvar ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));\n\t\t\tcn += ((((fd * ph) * det) * ca) * 0.9);\n\t\t}\n\t\tpos += cn;\n\t}\n\tif ((fr.uGlitch.x > 0.001)) {\n\t\tvar yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar spd: f32 = fr.uGlitchP.y;\n\t\tvar cyc: f32 = ((t * spd) * 1.1);\n\t\tvar bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));\n\t\tgBurst = bst;\n\t\tvar I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));\n\t\tvar gm: f32 = fr.uGlitchP.z;\n\t\tvar tick: f32 = floor(((t * 10.0) * spd));\n\t\tvar hit: bool = false;\n\t\tif ((gm < 0.5)) {\n\t\t\tvar band: f32 = floor((yg * fr.uGlitch.y));\n\t\t\tvar r: f32 = hash11(((band * 13.7) + tick));\n\t\t\tif ((r > 0.55)) {\n\t\t\t\tvar shf: f32 = (((((r - 0.5)) * 2.4) * ((hash11((band + 7.0)) - 0.5))) * I);\n\t\t\t\tpos.x += (shf * ((1.0 + fr.uFlat)));\n\t\t\t\tpos.z += (((shf * 1.6) * ((hash11((band + 3.0)) - 0.5))) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else if ((gm < 1.5)) {\n\t\t\tvar cell: vec3f = floor(((*base) * vec3f(4.0, (fr.uGlitch.y * 0.35), 4.0)));\n\t\t\tvar r: f32 = hash11((dot(cell, vec3f(12.9, 78.2, 37.7)) + (tick * 1.7)));\n\t\t\tif ((r > 0.62)) {\n\t\t\t\tvar hv: vec3f = (vec3f(hash11((r * 91.0)), hash11((r * 57.0)), hash11((r * 33.0))) - 0.5);\n\t\t\t\tpos += ((((hv * ((r - 0.55))) * 1.6) * I) * vec3f(1.0, 0.35, 1.0));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else {\n\t\t\tvar row: f32 = floor(((yg * fr.uGlitch.y) * 3.0));\n\t\t\tvar r: f32 = hash11(((row * 5.3) + (tick * 2.3)));\n\t\t\tif ((r > 0.8)) {\n\t\t\t\tpos.x += (((((hash11(((row * 9.1) + tick)) - 0.5)) * 2.4) * I) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t\tpos.x += ((((hash11((row + tick)) - 0.5)) * 0.02) * I);\n\t\t}\n\t\tif (hit) {\n\t\t\tgGl = I;\n\t\t\tif ((fr.uGlitchP.x > 0.5)) {\n\t\t\t\tvar chn: f32 = floor((hash11(((aIdx * 17.3) + tick)) * 3.0));\n\t\t\t\tpos.x += ((((chn - 1.0)) * 0.09) * I);\n\t\t\t\tgCh = chn;\n\t\t\t}\n\t\t}\n\t\tgDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));\n\t}\n\tif ((fr.uVoxel.x > 0.01)) {\n\t\tvar vm: f32 = fr.uVoxelP.x;\n\t\tvar amp: f32 = fr.uVoxelP.w;\n\t\tvar g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);\n\t\tif (((vm > 1.5) && (vm < 2.5))) {\n\t\t\tg *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));\n\t\t}\n\t\tvar cell: vec3f = floor((pos / g));\n\t\tvar q: vec3f = (((cell + 0.5)) * g);\n\t\tif (((vm > 0.5) && (vm < 1.5))) {\n\t\t\tvar h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));\n\t\t\tq.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));\n\t\t} else if (((vm > 2.5) && (vm < 3.5))) {\n\t\t\tq.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);\n\t\t} else if (((vm > 3.5) && (vm < 4.5))) {\n\t\t\tvar stp: f32 = ((g * 2.0) * max(amp, 0.3));\n\t\t\tq.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);\n\t\t} else if ((vm > 4.5)) {\n\t\t\tvar hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);\n\t\t\tq += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));\n\t\t}\n\t\tq.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);\n\t\tpos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));\n\t}\n\tif ((fr.uJitter.x > 0.001)) {\n\t\tpos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);\n\t}\n\tif ((fr.uHyp.x > 0.001)) {\n\t\tvar hw: f32;\n\t\tvar hp: vec3f = hyperWarp(pos, fr.uCen, (1.25 / max(fr.uHyp.w, 0.05)), fr.uHyp.z, (fr.uHyp.y - (fr.uTOff * fr.uHypP.w)), &hw);\n\t\tvar hk: f32 = min(fr.uHyp.x, 1.0);\n\t\tpos = mix(pos, hp, hk);\n\t\tgHypW = hw;\n\t\tgHypF = (smoothstep(mix(0.99, 0.6, fr.uHypP.z), 0.997, hw) * hk);\n\t}\n\t(*maskV) = 1.0;\n\tif ((fr.uMask.x > 0.5)) {\n\t\tvar y01: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar soft: f32 = max(fr.uMask.z, 0.02);\n\t\tif ((fr.uMask.x < 1.5)) {\n\t\t\t(*maskV) = smoothstep((fr.uMaskA.x - (soft * 0.5)), (fr.uMaskA.x + (soft * 0.5)), y01);\n\t\t} else if ((fr.uMask.x < 2.5)) {\n\t\t\tvar r: f32 = ((fr.uMask.y * 1.6) + 0.01);\n\t\t\t(*maskV) = (1.0 - smoothstep((r * ((1.0 - soft))), r, distance((*base), fr.uMaskA.xyz)));\n\t\t} else if ((fr.uMask.x < 3.5)) {\n\t\t\tvar n: f32 = ((snoise((((*base) * 1.6) + vec3f(0.0, fr.uMaskA.w, (fr.uMaskA.w * 0.6)))) * 0.5) + 0.5);\n\t\t\t(*maskV) = smoothstep(((1.0 - fr.uMask.y) - (soft * 0.3)), ((1.0 - fr.uMask.y) + (soft * 0.3)), n);\n\t\t} else {\n\t\t\tvar w: f32 = ((fr.uMask.y * 0.35) + 0.004);\n\t\t\t(*maskV) = (1.0 - smoothstep(w, ((w + (soft * 0.3)) + 0.02), abs((y01 - fr.uMaskA.x))));\n\t\t}\n\t\tif ((fr.uMask.w > 0.5)) {\n\t\t\t(*maskV) = (1.0 - (*maskV));\n\t\t}\n\t}\n\tpos = mix((*base), pos, (*maskV));\n\tif ((fr.uContact.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uTrk[i].xyz, fr.uTrk[i].w, (*base), rad, &pos);\n\t\t}\n\t\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uImp[i].xyz, fr.uImp[i].w, (*base), rad, &pos);\n\t\t}\n\t}\n\tif ((fr.uShockP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 4); i++) {\n\t\t\tvar age: f32 = fr.uShock[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uShock[i].xyz);\n\t\t\tvar x: f32 = (((dist - (age * fr.uShockP.y))) / 0.22);\n\t\t\tpos += ((((rad * exp((-x * x))) * exp((-age * 0.9))) * fr.uShockP.x) * 0.45);\n\t\t}\n\t}\n\tif ((fr.uBrushParam.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 20); i++) {\n\t\t\tvar age: f32 = fr.uBrushHits[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uBrushHits[i].xyz);\n\t\t\tvar r: f32 = fr.uBrushParam.y;\n\t\t\tif ((dist < r)) {\n\t\t\t\tvar life: f32 = (1.0 - (age / fr.uBrushParam.z));\n\t\t\t\tvar infl: f32 = ((((1.0 - (dist / r))) * life) * fr.uBrushParam.x);\n\t\t\t\tpos += ((rad * infl) * 0.35);\n\t\t\t}\n\t\t}\n\t}\n\tif ((fr.uPhysics.x > 0.001)) {\n\t\tvar crumble: bool = (fr.uCrumble.x > 0.5);\n\t\tvar chunkSize: f32 = fr.uCrumble.z;\n\t\tvar cb: vec3f = (*base);\n\t\tvar seed: f32 = hash11(((aIdx * 1234.56) + 17.1));\n\t\tvar seed2: f32 = hash11(((aIdx * 2345.67) + 39.3));\n\t\tvar seed3: f32 = hash11(((aIdx * 3456.78) + 81.7));\n\t\tvar flatSource: bool = (fr.uCrumble.x > 1.5);\n\t\tif ((crumble && flatSource)) {\n\t\t\tcb = vec3f((*base).xy, 0.0);\n\t\t}\n\t\tif ((crumble && (chunkSize > 0.004))) {\n\t\t\tvar cell: vec3f = select(floor(((*base) / chunkSize)), vec3f(floor(((*base).xy / chunkSize)), 0.0), flatSource);\n\t\t\tcb = select((((cell + 0.5)) * chunkSize), vec3f((((cell.xy + 0.5)) * chunkSize), 0.0), flatSource);\n\t\t\tvar cid: f32 = dot(cell, vec3f(1.0, 57.0, 113.0));\n\t\t\tseed = hash11(((cid * 1.37) + 17.1));\n\t\t\tseed2 = hash11(((cid * 2.11) + 39.3));\n\t\t\tseed3 = hash11(((cid * 3.07) + 81.7));\n\t\t}\n\t\tvar yP: f32 = clamp((((cb.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar live: f32 = 1.0;\n\t\tvar pt: f32;\n\t\tif (crumble) {\n\t\t\tvar thr: f32 = clamp(mix(seed, (1.0 - yP), (fr.uPhysP.y * 0.8)), 0.0, 0.999);\n\t\t\tvar bin: i32 = i32((thr * 255.0));\n\t\t\tvar crumbleRow: vec4f = fr.uCrumbleT[(bin / 4)];\n\t\t\tvar lane: i32 = (bin - (((bin / 4)) * 4));\n\t\t\tvar brokeAt: f32 = select((select((select(crumbleRow.w, crumbleRow.z, (lane == 2))), crumbleRow.y, (lane == 1))), crumbleRow.x, (lane == 0));\n\t\t\tlive = select(0.0, 1.0, (brokeAt > -0.5));\n\t\t\tpt = max(0.0, (fr.uCrumble.y - brokeAt));\n\t\t} else {\n\t\t\tvar onset: f32 = (((((1.0 - yP)) * fr.uPhysP.y) * 1.3) + (seed * 0.3));\n\t\t\tpt = max(0.0, (fr.uCollapseTime - onset));\n\t\t}\n\t\tvar radd: vec3f = normalize((cb + vec3f(1e-3)));\n\t\tvar tang: vec3f = normalize((vec3f(-cb.z, 0.0, cb.x) + vec3f(1e-3, 0.0, 0.0)));\n\t\tvar speedScale: f32 = select(1.0, 0.7, crumble);\n\t\tvar scatterAngle: f32 = (seed3 * 6.2831853);\n\t\tvar scatterDir: vec3f = vec3f(cos(scatterAngle), 0.0, sin(scatterAngle));\n\t\tvar throwDir: vec3f = select((radd * ((0.5 + (seed * 1.1)))), ((scatterDir * ((0.4 + (1.5 * seed)))) + (radd * 0.2)), crumble);\n\t\tvar v0: vec3f = ((((throwDir + ((tang * fr.uPhysP.z) * ((0.3 + (seed3 * 0.9)))))) * fr.uPhysP.x) * speedScale);\n\t\tvar vy0: f32 = ((((0.5 + (seed2 * 1.0))) * fr.uPhysP.x) * speedScale);\n\t\tvar g: f32 = (fr.uPhysics.y * 3.8);\n\t\tvar floorY: f32 = (fr.uYR.x - 0.04);\n\t\tvar drag: f32 = (1.0 - exp((-pt * 1.5)));\n\t\tvar pPhys: vec3f = cb;\n\t\tpPhys.x += (((v0.x * drag) / 1.5) + ((fr.uPhysics.w * 0.5) * drag));\n\t\tpPhys.z += ((v0.z * drag) / 1.5);\n\t\tvar h0: f32 = max((cb.y - floorY), 0.0);\n\t\tvar vimp: f32 = sqrt(((vy0 * vy0) + ((2.0 * g) * h0)));\n\t\tvar t1: f32 = (((vy0 + vimp)) / g);\n\t\tvar yy: f32;\n\t\tif ((pt < t1)) {\n\t\t\tyy = ((cb.y + (vy0 * pt)) - (((0.5 * g) * pt) * pt));\n\t\t} else {\n\t\t\tvar tt: f32 = (pt - t1);\n\t\t\tvar vy: f32 = (vimp * fr.uPhysics.z);\n\t\t\tvar hh: f32 = 0.0;\n\t\t\tfor (var b: i32 = 0; (b < 4); b++) {\n\t\t\t\tvar T: f32 = ((2.0 * vy) / g);\n\t\t\t\tif ((tt < T)) {\n\t\t\t\t\thh = ((vy * tt) - (((0.5 * g) * tt) * tt));\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t\ttt -= T;\n\t\t\t\tvy *= fr.uPhysics.z;\n\t\t\t}\n\t\t\tyy = (floorY + max(hh, 0.0));\n\t\t}\n\t\tpPhys.y = max(yy, floorY);\n\t\tif (crumble) {\n\t\t\tvar tumble: f32 = (((((1.0 - exp((-pt * 2.2)))) * ((seed2 - 0.5))) * 9.0) * ((0.4 + fr.uPhysP.z)));\n\t\t\tvar ct: f32 = cos(tumble);\n\t\t\tvar st: f32 = sin(tumble);\n\t\t\tvar offset: vec3f = ((*base) - cb);\n\t\t\tif (flatSource) {\n\t\t\t\toffset.z = mix((*base).z, 0.0, smoothstep(0.0, 0.4, pt));\n\t\t\t}\n\t\t\t{ let _sw20 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw20.x, offset.y, _sw20.y); }\n\t\t\t{ let _sw21 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw21.x, _sw21.y, offset.z); }\n\t\t\tpPhys += offset;\n\t\t\tpPhys.y = max(pPhys.y, floorY);\n\t\t} else {\n\t\t\tvar spinA: f32 = (((((1.0 - exp((-pt * 1.2)))) * fr.uPhysP.z) * ((seed2 - 0.5))) * 2.0);\n\t\t\tvar sq: vec2f = pPhys.xz;\n\t\t\tvar cs: f32 = cos(spinA);\n\t\t\tvar sn: f32 = sin(spinA);\n\t\t\t{ let _sw22 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw22.x, pPhys.y, _sw22.y); }\n\t\t}\n\t\tvar strength: f32 = (min(1.0, fr.uPhysics.x) * live);\n\t\tvar target_: vec3f = mix(pos, pPhys, strength);\n\t\tif ((fr.uAsm > 0.0)) {\n\t\t\tvar s0: f32 = ((yP * 0.42) + (seed * 0.2));\n\t\t\tvar sA: f32 = clamp(((((fr.uAsm * 1.4) - s0)) / 0.55), 0.0, 1.0);\n\t\t\tvar eA: f32 = ((sA * sA) * ((3.0 - (2.0 * sA))));\n\t\t\tvar side: vec3f = normalize((cross((pPhys - pos), vec3f(0.0, 1.0, 0.0)) + vec3f(1e-3)));\n\t\t\ttarget_ = mix(target_, pos, eA);\n\t\t\ttarget_ += (((side * sin((eA * 3.14159))) * 0.45) * ((seed3 - 0.3)));\n\t\t\ttarget_.y += ((sin((eA * 3.14159)) * 0.5) * ((0.4 + seed)));\n\t\t}\n\t\tif (crumble) {\n\t\t\tgCrumbleLive = live;\n\t\t\tgCrumblePos = target_;\n\t\t\tgCrumbleFade = (((live * smoothstep(1.6, 5.5, pt)) * fr.uCrumble.w) * ((1.0 - clamp((fr.uAsm * 1.6), 0.0, 1.0))));\n\t\t}\n\t\tpos = target_;\n\t}\n\tif ((fr.uHandP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 12); i++) {\n\t\t\tif ((f32(i) >= fr.uHandP.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tvar hd: vec3f = (pos - fr.uHand[i].xyz);\n\t\t\tvar r: f32 = fr.uHandP.y;\n\t\t\tvar d2: f32 = dot(hd, hd);\n\t\t\tif ((d2 < (r * r))) {\n\t\t\t\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\t\t\t\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\t\t\t\tvar hs: f32 = fr.uHand[i].w;\n\t\t\t\tif ((hs > 1.5)) {\n\t\t\t\t\ths -= 2.0;\n\t\t\t\t\tvar a: f32 = (((f * hs) * fr.uHandP.x) * 2.6);\n\t\t\t\t\tvar ca: f32 = cos(a);\n\t\t\t\t\tvar sa: f32 = sin(a);\n\t\t\t\t\tvar q: vec2f = (pos.xz - fr.uHand[i].xz);\n\t\t\t\t\t{ let _sw23 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw23.x, pos.y, _sw23.y); }\n\t\t\t\t\tpos.y += (((f * hs) * fr.uHandP.x) * 0.12);\n\t\t\t\t} else {\n\t\t\t\t\tpos += ((((normalize((hd + vec3f(1e-3))) * f) * hs) * fr.uHandP.x) * 0.75);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tif (((fr.uMouseOn > 0.5) && (fr.uCursor.x > 0.001))) {\n\t\tvar tm: vec3f = (pos - fr.uMouse);\n\t\tvar r2: f32 = (fr.uCursor.y * fr.uCursor.y);\n\t\tvar d2: f32 = dot(tm, tm);\n\t\tif ((d2 < r2)) {\n\t\t\tvar f: f32 = (1.0 - (d2 / r2));\n\t\t\tif ((fr.uCursor.z > 1.5)) {\n\t\t\t\tvar vax: vec3f = normalize((vec3f(fr.modelViewMatrix[0][2], fr.modelViewMatrix[1][2], fr.modelViewMatrix[2][2]) + vec3f(1e-5)));\n\t\t\t\tvar ca: f32 = (((f * f) * fr.uCursor.x) * 2.2);\n\t\t\t\tvar cc: f32 = cos(ca);\n\t\t\t\tvar cs: f32 = sin(ca);\n\t\t\t\tpos = (((fr.uMouse + (tm * cc)) + (cross(vax, tm) * cs)) + ((vax * dot(vax, tm)) * ((1.0 - cc))));\n\t\t\t} else {\n\t\t\t\tpos += (((((normalize((tm + vec3f(1e-3))) * f) * f) * fr.uCursor.x) * 0.6) * fr.uCursor.z);\n\t\t\t}\n\t\t}\n\t}\n\treturn pos;\n}\n\nfn main_() {\n\tvar bA: vec3f;\n\tvar bB: vec3f;\n\tvar mA: f32;\n\tvar mB: f32;\n\tgDepth = aDepth;\n\tgNormal = vec3f(0.0);\n\tvar pA: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &bA, &mA);\n\tgDepth = aDepthB;\n\tvar pB: vec3f = fxDisplace(aOriginB, aTargetB, aIdxB, &bB, &mB);\n\tvar maxLen: f32 = (fr.uLink.y * 1.9);\n\tvar len: f32 = distance(pA, pB);\n\tif ((len > maxLen)) {\n\t\tgl_Position = vec4f(2.0, 2.0, 2.0, 1.0);\n\t\treturn;\n\t}\n\tvar strain: f32 = clamp((((len - (fr.uLink.y * 0.4))) / max((fr.uLink.y * 1.3), 0.01)), 0.0, 1.0);\n\tvStrain = strain;\n\tvar col: vec3f = (mix(fr.uP0, fr.uP2, (0.35 + (fr.uBeat * 0.4))) * fr.uBright);\n\tif (((fr.uLinkP.y > 0.5) && (fr.uLinkP.y < 1.5))) {\n\t\tvar cyan: vec3f = vec3f(0.12, 0.88, 0.9);\n\t\tvar gold: vec3f = vec3f(1.0, 0.76, 0.18);\n\t\tvar ruby: vec3f = vec3f(1.0, 0.22, 0.28);\n\t\tcol = select(mix(gold, ruby, (((strain - 0.5)) * 2.0)), mix(cyan, gold, (strain * 2.0)), (strain < 0.5));\n\t\tcol *= vec3f((fr.uBright * ((1.1 + (fr.uBeat * 0.35)))));\n\t} else if (((fr.uLinkP.y > 1.5) && (fr.uLinkP.y < 2.5))) {\n\t\tcol = mix(vec3f(0.08, 0.72, 1.0), vec3f(1.0, 0.08, 0.76), fract(((aIdx * 7.13) + (aEnd * 0.5))));\n\t\tcol *= vec3f((fr.uBright * 1.35));\n\t} else if ((fr.uLinkP.y > 2.5)) {\n\t\tcol = ((((0.5 + (0.5 * cos((6.2831853 * ((((aIdx + (aEnd * 0.35)) + (fr.uTime * 0.18)) + vec3f(0.0, 0.33, 0.67)))))))) * fr.uBright) * 1.25);\n\t}\n\tvC = col;\n\tvA = (fr.uLink.x * ((1.0 - smoothstep((fr.uLink.y * 0.8), maxLen, len))));\n\tvEnd = aEnd;\n\tvIdx = aIdx;\n\tvSide = aSide;\n\tvar mvp: mat4x4f = (fr.projectionMatrix * fr.modelViewMatrix);\n\tvar cA: vec4f = (mvp * vec4f(pA, 1.0));\n\tvar cB: vec4f = (mvp * vec4f(pB, 1.0));\n\tif (((cA.w < 0.02) || (cB.w < 0.02))) {\n\t\tgl_Position = vec4f(2.0, 2.0, 2.0, 1.0);\n\t\treturn;\n\t}\n\tvar sA: vec2f = (cA.xy / cA.w);\n\tvar sB: vec2f = (cB.xy / cB.w);\n\tvar dir: vec2f = (((sB - sA)) * vec2f((fr.uRes.x / fr.uRes.y), 1.0));\n\tvar dl: f32 = length(dir);\n\tdir = select(vec2f(1.0, 0.0), (dir / dl), (dl > 1e-5));\n\tvar nrm: vec2f = (vec2f(-dir.y, dir.x) * vec2f((fr.uRes.y / fr.uRes.x), 1.0));\n\tvar c: vec4f = mix(cA, cB, aEnd);\n\tvar flare: f32 = 1.0;\n\tif ((fr.uLinkP.z > 0.5)) {\n\t\tvar endDist: f32 = min(aEnd, (1.0 - aEnd));\n\t\tflare += (((1.0 - smoothstep(0.0, 0.18, endDist))) * 1.9);\n\t}\n\tvar baseW: f32 = fr.uLinkW;\n\tif (((fr.uLinkP.x > 1.5) && (fr.uLinkP.x < 2.5))) {\n\t\tbaseW = max(0.65, (fr.uLinkW * 0.6));\n\t}\n\t{ let _sw24 = (c.xy + ((((nrm * aSide) * (((baseW * flare) + 1.0))) / fr.uRes.y) * c.w)); c = vec4f(_sw24.x, _sw24.y, c.z, c.w); }\n\tgl_Position = c;\n}\n\n\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3u) {\n\tlet i = gid.x;\n\tlet count = arrayLength(&inS0);\n\tif (i >= count) { return; }\n\tlet s0 = inS0[i];\n\tlet s1 = inS1[i];\n\tlet s2 = inS2[i];\n\tlet s3 = inS3[i];\n\tlet s4 = inS4[i];\n\taOrigin = s0.xyz;\n\taTarget = s1.xyz;\n\taIdx = s0.w;\n\taOriginB = s2.xyz;\n\taTargetB = s3.xyz;\n\taIdxB = s1.w;\n\taDepth = s2.w;\n\taDepthB = s3.w;\n\taEnd = s4.x;\n\taSide = s4.y;\n\tmain_();\n\toutClip[i] = gl_Position;\n\toutV0[i] = vec4f(vC, vA);\n\toutV1[i] = vec4f(vEnd, vIdx, vSide, vStrain);\n}\n",
+"render": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\tuSplat: vec4f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> outClip: array<vec4f>;\n@group(0) @binding(2) var<storage, read> outV0: array<vec4f>;\n@group(0) @binding(3) var<storage, read> outV1: array<vec4f>;\n@group(0) @binding(4) var atlasTex: texture_2d<f32>;\n@group(0) @binding(5) var linSamp: sampler;\n\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vEnd: f32;\nvar<private> vIdx: f32;\nvar<private> vSide: f32;\nvar<private> vStrain: f32;\nvar<private> gl_FragColor: vec4f;\n\nfn frag_main_() {\n\tvar edge: f32 = (1.0 - smoothstep(0.35, 1.0, abs(vSide)));\n\tvar col: vec3f = vC;\n\tvar pulseA: f32 = 1.0;\n\tvar mode: i32 = i32((fr.uLinkP.x + 0.5));\n\tif ((fr.uLink.w > 0.5)) {\n\t\tvar spd: f32 = fr.uLink.z;\n\t\tif ((mode == 0)) {\n\t\t\tvar p: f32 = sin((((vEnd * 16.0) - ((fr.uTime * spd) * 3.5)) + (vIdx * 24.0)));\n\t\t\tvar spark: f32 = (smoothstep(0.45, 0.98, p) * 2.8);\n\t\t\tpulseA = (0.5 + spark);\n\t\t\tcol += ((col * spark) * 1.5);\n\t\t} else if ((mode == 1)) {\n\t\t\tvar t1: f32 = fract((((vEnd * 2.0) - ((fr.uTime * spd) * 0.95)) + (vIdx * 13.37)));\n\t\t\tvar spike1: f32 = (exp((-t1 * 16.0)) * 4.0);\n\t\t\tvar t2: f32 = fract((((((1.0 - vEnd)) * 2.0) - ((fr.uTime * spd) * 0.75)) + (vIdx * 29.11)));\n\t\t\tvar spike2: f32 = (exp((-t2 * 16.0)) * 3.0);\n\t\t\tvar syn: f32 = (spike1 + spike2);\n\t\t\tpulseA = (0.35 + syn);\n\t\t\tcol = (mix(col, vec3f(1.0), clamp((syn * 0.55), 0.0, 0.85)) + ((col * syn) * 1.8));\n\t\t} else if ((mode == 2)) {\n\t\t\tvar shimmer: f32 = (0.65 + (0.35 * sin((((fr.uTime * 3.2) + (vIdx * 43.0)) + (vEnd * 6.28)))));\n\t\t\tpulseA = shimmer;\n\t\t\tcol = mix(col, vec3f(0.9, 0.96, 1.0), (0.35 * shimmer));\n\t\t} else if ((mode == 3)) {\n\t\t\tvar core: f32 = (1.0 - smoothstep(0.0, 0.32, abs(vSide)));\n\t\t\tvar bits: f32 = step(0.46, fract((((vEnd * 10.0) - ((fr.uTime * spd) * 3.2)) + (vIdx * 19.3))));\n\t\t\tpulseA = (0.55 + (bits * 2.2));\n\t\t\tcol = ((col * pulseA) + ((vec3f(1.0) * core) * 1.6));\n\t\t} else if ((mode == 4)) {\n\t\t\tvar wave: f32 = (0.5 + (0.5 * sin((((vEnd * 12.0) - ((fr.uTime * spd) * 2.6)) + (vStrain * 6.0)))));\n\t\t\tpulseA = (0.5 + (wave * ((1.0 + (vStrain * 2.2)))));\n\t\t\tcol += (((vec3f(1.0, 0.45, 0.18) * vStrain) * 2.0) * wave);\n\t\t}\n\t}\n\tif ((fr.uLinkP.z > 0.5)) {\n\t\tvar endDist: f32 = min(vEnd, (1.0 - vEnd));\n\t\tvar dNode: f32 = length(vec2f((endDist * 7.5), (vSide * 0.72)));\n\t\tvar beacon: f32 = (exp((-dNode * 3.8)) * 2.6);\n\t\tcol += (((vec3f(1.0) + (vC * 0.6))) * beacon);\n\t\tpulseA = max(pulseA, (beacon * 1.3));\n\t}\n\tvar alpha: f32 = clamp(((vA * pulseA) * edge), 0.0, 1.0);\n\tgl_FragColor = vec4f((col * alpha), alpha);\n}\n\n\n\nfn toneNeutral(c0: vec3f, exposure: f32) -> vec3f {\n\tlet startCompression = 0.8 - 0.04;\n\tlet desaturation = 0.15;\n\tvar color = c0 * exposure;\n\tlet x = min(color.r, min(color.g, color.b));\n\tlet offset = select(0.04, x - 6.25 * x * x, x < 0.08);\n\tcolor = color - offset;\n\tlet peak = max(color.r, max(color.g, color.b));\n\tif (peak < startCompression) { return color; }\n\tlet d = 1.0 - startCompression;\n\tlet newPeak = 1.0 - d * d / (peak + d - startCompression);\n\tcolor = color * (newPeak / peak);\n\tlet g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);\n\treturn mix(color, vec3f(newPeak), g);\n}\nfn rrtAndOdtFit(v: vec3f) -> vec3f {\n\tlet a = v * (v + 0.0245786) - 0.000090537;\n\tlet b = v * (0.983729 * v + 0.4329510) + 0.238081;\n\treturn a / b;\n}\nfn toneAces(c0: vec3f, exposure: f32) -> vec3f {\n\tlet inM = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));\n\tlet outM = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));\n\tvar color = c0 * (exposure / 0.6);\n\tcolor = inM * color;\n\tcolor = rrtAndOdtFit(color);\n\tcolor = outM * color;\n\treturn saturate(color);\n}\nfn agxContrast(x: vec3f) -> vec3f {\n\tlet x2 = x * x;\n\tlet x4 = x2 * x2;\n\treturn 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n}\nfn toneAgx(c0: vec3f, exposure: f32) -> vec3f {\n\tlet rec2020ToSrgb = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));\n\tlet srgbToRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));\n\tlet inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));\n\tlet outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));\n\tlet minEv = -12.47393;\n\tlet maxEv = 4.026069;\n\tvar color = c0 * exposure;\n\tcolor = srgbToRec2020 * color;\n\tcolor = inset * color;\n\tcolor = max(color, vec3f(1e-10));\n\tcolor = log2(color);\n\tcolor = (color - minEv) / (maxEv - minEv);\n\tcolor = clamp(color, vec3f(0.0), vec3f(1.0));\n\tcolor = agxContrast(color);\n\tcolor = outset * color;\n\tcolor = pow(max(vec3f(0.0), color), vec3f(2.2));\n\tcolor = rec2020ToSrgb * color;\n\treturn clamp(color, vec3f(0.0), vec3f(1.0));\n}\nfn toneMap(c: vec3f, exposure: f32, mode: f32) -> vec3f {\n\tif (mode < 0.5) { return c; }\n\tif (mode < 1.5) { return toneNeutral(c, exposure); }\n\tif (mode < 2.5) { return toneAces(c, exposure); }\n\treturn toneAgx(c, exposure);\n}\nfn linearToSrgb(v: vec3f) -> vec3f {\n\treturn select(pow(v, vec3f(0.41666)) * 1.055 - vec3f(0.055), v * 12.92, v <= vec3f(0.0031308));\n}\n\nstruct VOut {\n\t@builtin(position) clip: vec4f,\n\t@location(0) v0: vec4f,\n\t@location(1) v1: vec4f,\n}\n\n@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> VOut {\n\tvar clip = outClip[vi];\n\tclip.z = (clip.z + clip.w) * 0.5;\n\tvar o: VOut;\n\to.clip = clip;\n\to.v0 = outV0[vi];\n\to.v1 = outV1[vi];\n\treturn o;\n}\n\nfn setup_in(in: VOut) {\n\tvC = in.v0.xyz;\n\tvA = in.v0.w;\n\tvEnd = in.v1.x;\n\tvIdx = in.v1.y;\n\tvSide = in.v1.z;\n\tvStrain = in.v1.w;\n}\n\n@fragment\nfn fs(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn vec4f(linearToSrgb(toneMap(gl_FragColor.rgb, fr.uExposure, fr.uTone)), gl_FragColor.a);\n}\n\n@fragment\nfn fs_raw(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn gl_FragColor;\n}\n",
 "attrs": [
 [
 "aOrigin",
@@ -77481,8 +81144,8 @@ const MESH_PROGRAMS = {
 "vslots": 2
 },
 "scope": {
-"compute": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> inS0: array<vec4f>;\n@group(0) @binding(2) var<storage, read> inS1: array<vec4f>;\n@group(0) @binding(3) var<storage, read> inS2: array<vec4f>;\n@group(0) @binding(4) var<storage, read> inS3: array<vec4f>;\n@group(0) @binding(5) var<storage, read> inS4: array<vec4f>;\n@group(0) @binding(9) var<storage, read_write> outClip: array<vec4f>;\n@group(0) @binding(10) var<storage, read_write> outV0: array<vec4f>;\n@group(0) @binding(11) var<storage, read_write> outV1: array<vec4f>;\n@group(0) @binding(12) var specTex: texture_2d<f32>;\n@group(0) @binding(13) var linSamp: sampler;\n@group(0) @binding(14) var pieceTex: texture_2d<f32>;\n@group(0) @binding(15) var frTex: texture_2d_array<f32>;\n@group(0) @binding(16) var heroTex: texture_2d<f32>;\n@group(0) @binding(17) var scrTex: texture_2d<f32>;\n@group(0) @binding(18) var scrDep: texture_2d<f32>;\n@group(0) @binding(19) var scrMTex: texture_2d<f32>;\n@group(0) @binding(20) var slitTex: texture_2d_array<f32>;\n@group(0) @binding(21) var sortTex: texture_2d<f32>;\n@group(0) @binding(22) var experimentField: texture_2d<f32>;\n@group(0) @binding(23) var experimentShapes: texture_2d<f32>;\n\nvar<private> aOrigin: vec3f;\nvar<private> aTarget: vec3f;\nvar<private> aIdx: f32;\nvar<private> aOriginB: vec3f;\nvar<private> aTargetB: vec3f;\nvar<private> aIdxB: f32;\nvar<private> aDepth: f32;\nvar<private> aDepthB: f32;\nvar<private> aEnd: f32;\nvar<private> aSide: f32;\nvar<private> aSeg: f32;\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vSide: f32;\nvar<private> gl_Position: vec4f;\n\nfn glsl_mod_f(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }\n\nvar<private> gGl: f32 = 0.0;\nvar<private> gCh: f32 = -1.0;\nvar<private> gDrop: f32 = 0.0;\nvar<private> gGrow: f32 = 1.0;\nvar<private> gGrowE: f32 = 0.0;\nvar<private> gBurst: f32 = 0.0;\nvar<private> gScopeG: f32 = 0.0;\nvar<private> gScopeT: f32 = 0.0;\nvar<private> gScopeD: f32 = 0.0;\nvar<private> gDepth: f32 = 0.5;\nvar<private> gMorphLT: f32 = 1.0;\nvar<private> gCrumbleLive: f32 = 0.0;\nvar<private> gCrumbleFade: f32 = 0.0;\nvar<private> gCrumblePos: vec3f = vec3f(0.0);\nvar<private> gDisK: f32 = 0.0;\nvar<private> gDepthG: f32 = 0.0;\nvar<private> gNormal: vec3f = vec3f(0.0);\nvar<private> gLum: f32 = 0.5;\nvar<private> gHypW: f32 = 0.0;\nvar<private> gHypF: f32 = 0.0;\nvar<private> gChN: f32 = 0.0;\n\nfn mod289_vec3(x_in: vec3f) -> vec3f {\n\tvar x: vec3f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn mod289_vec4(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn permute(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn mod289_vec4((((((x * 34.0)) + 1.0)) * x));\n}\n\nfn taylorInvSqrt(r_in: vec4f) -> vec4f {\n\tvar r: vec4f = r_in;\n\treturn (1.79284291400159 - (0.85373472095314 * r));\n}\n\nfn snoise(v_in: vec3f) -> f32 {\n\tvar v: vec3f = v_in;\n\tconst C: vec2f = vec2f((1.0 / 6.0), (1.0 / 3.0));\n\tconst D: vec4f = vec4f(0.0, 0.5, 1.0, 2.0);\n\tvar i: vec3f = floor((v + dot(v, C.yyy)));\n\tvar x0: vec3f = ((v - i) + dot(i, C.xxx));\n\tvar g: vec3f = step(x0.yzx, x0.xyz);\n\tvar l: vec3f = (1.0 - g);\n\tvar i1: vec3f = min(g.xyz, l.zxy);\n\tvar i2: vec3f = max(g.xyz, l.zxy);\n\tvar x1: vec3f = ((x0 - i1) + C.xxx);\n\tvar x2: vec3f = ((x0 - i2) + C.yyy);\n\tvar x3: vec3f = (x0 - D.yyy);\n\ti = mod289_vec3(i);\n\tvar p: vec4f = permute(((permute(((permute((i.z + vec4f(0.0, i1.z, i2.z, 1.0))) + i.y) + vec4f(0.0, i1.y, i2.y, 1.0))) + i.x) + vec4f(0.0, i1.x, i2.x, 1.0)));\n\tvar n_: f32 = 0.142857142857;\n\tvar ns: vec3f = ((n_ * D.wyz) - D.xzx);\n\tvar j: vec4f = (p - (49.0 * floor(((p * ns.z) * ns.z))));\n\tvar x_: vec4f = floor((j * ns.z));\n\tvar y_: vec4f = floor((j - (7.0 * x_)));\n\tvar x: vec4f = ((x_ * ns.x) + ns.yyyy);\n\tvar y: vec4f = ((y_ * ns.x) + ns.yyyy);\n\tvar h: vec4f = ((1.0 - abs(x)) - abs(y));\n\tvar b0: vec4f = vec4f(x.xy, y.xy);\n\tvar b1: vec4f = vec4f(x.zw, y.zw);\n\tvar s0: vec4f = ((floor(b0) * 2.0) + 1.0);\n\tvar s1: vec4f = ((floor(b1) * 2.0) + 1.0);\n\tvar sh: vec4f = -step(h, vec4f(0.0));\n\tvar a0: vec4f = (b0.xzyw + (s0.xzyw * sh.xxyy));\n\tvar a1: vec4f = (b1.xzyw + (s1.xzyw * sh.zzww));\n\tvar p0: vec3f = vec3f(a0.xy, h.x);\n\tvar p1: vec3f = vec3f(a0.zw, h.y);\n\tvar p2: vec3f = vec3f(a1.xy, h.z);\n\tvar p3: vec3f = vec3f(a1.zw, h.w);\n\tvar norm: vec4f = taylorInvSqrt(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));\n\tp0 *= vec3f(norm.x);\n\tp1 *= vec3f(norm.y);\n\tp2 *= vec3f(norm.z);\n\tp3 *= vec3f(norm.w);\n\tvar m: vec4f = max((0.6 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3))), vec4f(0.0));\n\tm = (m * m);\n\treturn (42.0 * dot((m * m), vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3))));\n}\n\nfn curlNoise(p_in: vec3f) -> vec3f {\n\tvar p: vec3f = p_in;\n\tconst e: f32 = 0.08;\n\tvar n1: f32 = snoise((p + vec3f(e, 0.0, 0.0)));\n\tvar n2: f32 = snoise((p - vec3f(e, 0.0, 0.0)));\n\tvar n3: f32 = snoise((p + vec3f(0.0, e, 0.0)));\n\tvar n4: f32 = snoise((p - vec3f(0.0, e, 0.0)));\n\tvar n5: f32 = snoise((p + vec3f(0.0, 0.0, e)));\n\tvar n6: f32 = snoise((p - vec3f(0.0, 0.0, e)));\n\treturn normalize((vec3f((((n4 - n3)) - ((n6 - n5))), (((n6 - n5)) - ((n2 - n1))), (((n2 - n1)) - ((n4 - n3)))) + 1e-5));\n}\n\nfn hash11(p_in: f32) -> f32 {\n\tvar p: f32 = p_in;\n\treturn fract((sin((p * 127.1)) * 43758.5453));\n}\n\nfn hit2(b_in: bool) -> f32 {\n\tvar b: bool = b_in;\n\treturn select(0.0, 1.0, b);\n}\n\nfn contactAt(c_in: vec3f, st_in: f32, base_in: vec3f, rad_in: vec3f, pos: ptr<function, vec3f>) {\n\tvar c: vec3f = c_in;\n\tvar st: f32 = st_in;\n\tvar base: vec3f = base_in;\n\tvar rad: vec3f = rad_in;\n\tvar dd: vec3f = (base - c);\n\tvar r: f32 = fr.uContact.y;\n\tvar d2: f32 = dot(dd, dd);\n\tif (((d2 >= (r * r)) || (st < 0.001))) {\n\t\treturn;\n\t}\n\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\tvar k: f32 = ((f * st) * fr.uContact.x);\n\tif ((fr.uContact.z < 0.5)) {\n\t\t(*pos) += ((rad * k) * 0.4);\n\t} else if ((fr.uContact.z < 1.5)) {\n\t\tvar ax: vec3f = normalize((c + vec3f(1e-4)));\n\t\tvar a: f32 = (k * 2.4);\n\t\tvar q: vec3f = ((*pos) - c);\n\t\t(*pos) = (((c + (q * cos(a))) + (cross(ax, q) * sin(a))) + ((ax * dot(ax, q)) * ((1.0 - cos(a)))));\n\t} else if ((fr.uContact.z < 2.5)) {\n\t\t(*pos) -= ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 3.5)) {\n\t\t(*pos) += ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 4.5)) {\n\t\t(*pos) += (((rad * sin(((length(dd) * 20.0) - (fr.uTime * 6.0)))) * k) * 0.14);\n\t} else if ((fr.uContact.z < 5.5)) {\n\t\tvar hh: f32 = fract((sin(dot(base.xz, vec2f(12.9898, 78.233))) * 43758.5453));\n\t\t(*pos).y -= (((k * k) * 0.55) * ((0.6 + (0.8 * hh))));\n\t\t{ let _sw0 = ((*pos).xz + vec2f(((((hh - 0.5)) * k) * 0.06))); (*pos) = vec3f(_sw0.x, (*pos).y, _sw0.y); }\n\t} else if ((fr.uContact.z < 6.5)) {\n\t\t(*pos) += ((curlNoise(((base * 3.0) + (fr.uTime * 0.8))) * k) * 0.45);\n\t}\n}\n\nfn contactK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar m: f32 = 0.0;\n\tvar r: f32 = (fr.uContact.y * ((1.0 + (0.12 * sin((fr.uTime * 4.0))))));\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uTrk[i].w));\n\t\t}\n\t}\n\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uImp[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uImp[i].w));\n\t\t}\n\t}\n\treturn clamp((m * fr.uContact.x), 0.0, 1.0);\n}\n\nfn markK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif (((fr.uMark.x < 0.5) || (fr.uContact.w < 0.5))) {\n\t\treturn 0.0;\n\t}\n\tvar m: f32 = 0.0;\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < fr.uMark.y)) {\n\t\t\tm = max(m, (1.0 - (d / fr.uMark.y)));\n\t\t}\n\t}\n\treturn (((m * m) * ((3.0 - (2.0 * m)))) * fr.uMark.z);\n}\n\nfn hueRot(c_in: vec3f, a_in: f32) -> vec3f {\n\tvar c: vec3f = c_in;\n\tvar a: f32 = a_in;\n\tvar k: vec3f = vec3f(0.57735);\n\treturn (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));\n}\n\nfn sliceK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif ((fr.uSlice.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);\n\tvar nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));\n\tvar c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));\n\tvar v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);\n\tvar coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);\n\treturn (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);\n}\n\nfn disK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tif ((fr.uDis.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar st: f32 = fr.uDisP.x;\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif (((st > 2.5) && (st < 3.5))) {\n\t\ty01 = (floor(((y01 * 12.0) + 0.001)) / 12.0);\n\t}\n\tvar h: f32 = select(hash11((idx * 37.3)), hash11((floor((idx * 1800.0)) * 0.731)), (((st > 3.5) && (st < 4.5))));\n\tvar jit: f32 = select(select(select(select(select(select(select(0.1, 0.12, (st < 6.5)), 0.18, (st < 5.5)), 0.3, (st < 4.5)), 0.0, (st < 3.5)), 0.03, (st < 2.5)), 0.28, (st < 1.5)), 0.16, (st < 0.5));\n\tvar m: f32 = fr.uDis.y;\n\tvar still: bool = (fr.uAnimN < 0.5);\n\tvar ord: f32;\n\tif ((m < 0.5)) {\n\t\tord = (1.0 - y01);\n\t} else if ((m < 1.5)) {\n\t\tord = select(hash11((idx * 13.7)), ((snoise((b * 1.7)) * 0.5) + 0.5), still);\n\t} else if ((m < 2.5)) {\n\t\tord = y01;\n\t} else if ((m < 3.5)) {\n\t\tord = select(y01, clamp(((((b.x - fr.uCen.x)) * 0.3) + 0.5), 0.0, 1.0), still);\n\t} else {\n\t\tvar r01: f32 = clamp((length((b - fr.uCen)) / max((((fr.uYR.y - fr.uYR.x)) * 0.6), 0.3)), 0.0, 1.0);\n\t\tord = select((1.0 - r01), r01, (m < 4.5));\n\t}\n\tord = ((ord * ((1.0 - jit))) + (h * jit));\n\tvar w: f32 = max(fr.uDisQ.x, 0.06);\n\tif (((st > 1.5) && (st < 2.5))) {\n\t\tw *= 0.45;\n\t}\n\treturn clamp(((((fr.uDis.x * ((1.0 + w))) - ord)) / w), 0.0, 1.0);\n}\n\nfn growK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tvar S: f32 = max((fr.uYR.y - fr.uYR.x), 0.5);\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tvar d: f32;\n\tif ((fr.uGrow.y < 0.5)) {\n\t\td = ((y01 * 0.8) + (clamp((length((b.xz - fr.uCen.xz)) / S), 0.0, 1.0) * 0.2));\n\t} else if ((fr.uGrow.y < 1.5)) {\n\t\td = clamp((distance(b, fr.uGrowSeed) / ((S * 1.5))), 0.0, 1.0);\n\t} else {\n\t\td = clamp((length((b - fr.uCen)) / ((S * 0.7))), 0.0, 1.0);\n\t}\n\tvar nz: f32 = select(hash11((floor((idx * 700.0)) * 0.37)), ((snoise(((b * 3.0) + 7.0)) * 0.5) + 0.5), (fr.uAnimN < 0.5));\n\td = clamp(((d + ((((nz - 0.5)) * 0.45) * fr.uGrow.z)) + (((hash11((idx * 9.1)) - 0.5)) * 0.03)), 0.0, 1.0);\n\tvar w: f32 = max(fr.uGrow.w, 0.04);\n\treturn clamp(((((fr.uGrow.x * ((1.0 + w))) - d)) / w), 0.0, 1.0);\n}\n\nfn morphLocal(A_in: vec3f, B_in: vec3f, idx_in: f32) -> f32 {\n\tvar A: vec3f = A_in;\n\tvar B: vec3f = B_in;\n\tvar idx: f32 = idx_in;\n\tvar h: f32 = hash11((idx * 3.17));\n\tvar msty: i32 = i32((fr.uMorphS.x + 0.5));\n\tif ((msty == 15)) {\n\t\tvar p: vec3f = ((((A + B)) * 0.5) - fr.uCen);\n\t\tvar freq: f32 = (4.0 + (fr.uMorphS.z * 4.0));\n\t\tvar band: f32 = ((sin(((((p.x + (p.z * 0.47))) * freq) + sin((p.y * 4.0)))) * 0.56) + (sin((((p.y - (p.z * 0.38))) * ((freq * 0.78)))) * 0.44));\n\t\tvar edge: f32 = (0.5 + (band * 0.40));\n\t\treturn smoothstep((edge - 0.034), (edge + 0.034), fr.uMorph);\n\t}\n\tif ((msty == 8)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t}\n\tif ((msty == 13)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t}\n\tvar ord: f32 = h;\n\tvar so: i32 = i32((fr.uMorphO.x + 0.5));\n\tvar yN: f32 = clamp((((A.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif ((so == 1)) {\n\t\tord = ((yN * 0.85) + (h * 0.15));\n\t} else if ((so == 2)) {\n\t\tord = ((((1.0 - yN)) * 0.85) + (h * 0.15));\n\t} else if ((so == 3)) {\n\t\tord = ((clamp((length(A) / 1.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 4)) {\n\t\tord = ((clamp((((A.x + 1.2)) / 2.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 5)) {\n\t\tord = ((((1.0 - gDepth)) * 0.85) + (h * 0.15));\n\t} else if ((so == 6)) {\n\t\tord = ((gDepth * 0.85) + (h * 0.15));\n\t}\n\tif ((msty == 10)) {\n\t\tord = ((((1.0 - gDepth)) * 0.8) + (h * 0.2));\n\t}\n\tif ((msty == 11)) {\n\t\tord = ((clamp((((B.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0) * 0.92) + (h * 0.08));\n\t}\n\tvar sg: f32 = fr.uMorphS.z;\n\treturn clamp(((fr.uMorph * ((1.0 + sg))) - (ord * sg)), 0.0, 1.0);\n}\n\nfn morphEase(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar e: i32 = i32((fr.uMorphO.y + 0.5));\n\tif ((e == 1)) {\n\t\treturn (((x * x) * x) * (((x * (((x * 6.0) - 15.0))) + 10.0)));\n\t}\n\tif ((e == 2)) {\n\t\tvar c1: f32 = 1.70158;\n\t\tvar y: f32 = (x - 1.0);\n\t\treturn ((1.0 + (((((c1 + 1.0)) * y) * y) * y)) + ((c1 * y) * y));\n\t}\n\treturn ((x * x) * ((3.0 - (2.0 * x))));\n}\n\nfn frDec(a_in: f32) -> f32 {\n\tvar a: f32 = a_in;\n\tif ((fr.uFr8.x < 0.5)) {\n\t\treturn a;\n\t}\n\treturn (glsl_mod_f(floor(((a * 255.0) + 0.5)), 128.0) / 127.0);\n}\n\nfn frPlace(lay_in: f32, k_in: f32, n_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar lay: f32 = lay_in;\n\tvar k: f32 = k_in;\n\tvar n: f32 = n_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar t: f32 = select(0.5, (k / ((n - 1.0))), (n > 1.0));\n\tvar W: f32 = fr.uFr2.z;\n\tvar H: f32 = fr.uFr2.w;\n\tvar depth: f32 = fr.uFr3.x;\n\t(*nrm) = vec3f(0.0, 0.0, 1.0);\n\tif (((lay > 0.5) && (lay < 1.5))) {\n\t\tvar gx: f32 = ceil(sqrt((n * ((W / H)))));\n\t\tvar gy: f32 = ceil((n / gx));\n\t\tvar s: f32 = min((2.4 / ((gx * W))), (2.4 / ((gy * H))));\n\t\tvar cx: f32 = glsl_mod_f(k, gx);\n\t\tvar cy: f32 = floor((k / gx));\n\t\treturn vec3f(((((((cx - (((gx - 1.0)) * 0.5))) * W) * s) * 1.04) + ((u * W) * s)), (((((((((gy - 1.0)) * 0.5) - cy)) * H) * s) * 1.04) + ((v * H) * s)), 0.0);\n\t}\n\tvar ad: f32 = (k - fr.uFr4.x);\n\tif ((lay > 4.5)) {\n\t\tvar R: f32 = 2.4;\n\t\tvar sc: f32 = mix(1.0, 0.7, min(abs(ad), 1.0));\n\t\tvar da: f32 = min(((W * 0.6) / R), (2.2 / max(1.0, (((n - 1.0)) * 0.5))));\n\t\tvar a: f32 = (sign(ad) * (((min(abs(ad), 1.0) * (((W * 0.86) / R))) + (max((abs(ad) - 1.0), 0.0) * da))));\n\t\t(*nrm) = vec3f(sin(a), 0.0, cos(a));\n\t\treturn ((vec3f((R * sin(a)), 0.0, ((R * cos(a)) - R)) + (((vec3f(cos(a), 0.0, -sin(a)) * u) * W) * sc)) + vec3f(0.0, ((v * H) * sc), 0.0));\n\t}\n\tif ((lay > 3.5)) {\n\t\tvar age: f32 = max(0.0, -ad);\n\t\treturn vec3f(((u * W) + (fr.uFr8.y * age)), ((v * H) + (fr.uFr8.z * age)), (-fr.uFr9.z * age));\n\t}\n\tif (((lay > 1.5) && (lay < 2.5))) {\n\t\tvar sc: f32 = 0.5;\n\t\tvar aa: f32 = abs(ad);\n\t\tvar c1: f32 = ((W * 0.54) + ((W * sc) * 0.53));\n\t\tvar c: f32 = select((c1 + (((((aa - 1.0)) * W) * sc) * 1.06)), (aa * c1), (aa < 1.0));\n\t\tvar s: f32 = mix(1.0, sc, min(aa, 1.0));\n\t\treturn vec3f(((sign(ad) * c) + ((u * W) * s)), ((v * H) * s), 0.0);\n\t}\n\tvar dz: f32 = select(1.0, -1.0, (((fr.uFr4.y > 0.5) && (fr.uFr4.y < 1.5))));\n\tvar kz: f32 = k;\n\tvar cen: f32 = select(fr.uFr4.x, (((n - 1.0)) * 0.5), (fr.uFr6.y > 0.5));\n\tvar ts: f32 = select(1.0, (1.0 - (0.72 * clamp((max(-ad, 0.0) / max((n - 1.0), 1.0)), 0.0, 1.0))), (lay > 2.5));\n\treturn vec3f(((u * W) * ts), ((v * H) * ts), (((((kz - cen)) * depth) / max((n - 1.0), 1.0)) * dz));\n}\n\nfn frMix(k_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar k: f32 = k_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar nA: vec3f;\n\tvar nB: vec3f;\n\tvar pA: vec3f = frPlace(fr.uFr3.y, k, fr.uFr.y, u, v, &nA);\n\tif ((fr.uFr3.w > 0.0001)) {\n\t\tvar pB: vec3f = frPlace(fr.uFr3.z, k, fr.uFr.y, u, v, &nB);\n\t\tvar m: f32 = ((fr.uFr3.w * fr.uFr3.w) * ((3.0 - (2.0 * fr.uFr3.w))));\n\t\t(*nrm) = normalize(mix(nA, nB, m));\n\t\treturn mix(pA, pB, m);\n\t}\n\t(*nrm) = nA;\n\treturn pA;\n}\n\nfn frBlockPos(aIdx_in: f32, nrm: ptr<function, vec3f>, kk: ptr<function, f32>, cell: ptr<function, vec2f>) -> vec3f {\n\tvar aIdx: f32 = aIdx_in;\n\tvar ip: f32 = floor(((aIdx * fr.uFr.w) + 0.5));\n\tvar k: f32 = floor((ip / fr.uFr.z));\n\tvar loc: f32 = (ip - (k * fr.uFr.z));\n\tvar ci: f32 = glsl_mod_f(loc, fr.uFr2.x);\n\tvar cj: f32 = floor((loc / fr.uFr2.x));\n\t(*kk) = k;\n\t(*cell) = vec2f(ci, cj);\n\tvar jt: vec2f = (vec2f(fract((sin((k * 12.9898)) * 43758.5453)), fract((sin(((k * 78.233) + 1.7)) * 24634.6345))) - 0.5);\n\treturn frMix(k, (((((ci + 0.5) + (jt.x * 0.9))) / fr.uFr2.x) - 0.5), (0.5 - ((((cj + 0.5) + (jt.y * 0.9))) / fr.uFr2.y)), nrm);\n}\n\nfn frShow(k_in: f32, tcol: ptr<function, vec3f>) -> vec4f {\n\tvar k: f32 = k_in;\n\tvar n: f32 = fr.uFr.y;\n\tvar idx: f32 = fr.uFr4.x;\n\tvar mode: i32 = i32((fr.uFr4.y + 0.5));\n\tvar d: f32 = (k - idx);\n\tvar fw: f32 = max(2.0, (n * 0.04));\n\tvar w: f32 = 1.0;\n\tvar lift: f32 = 0.0;\n\tvar tint: f32 = 0.0;\n\t(*tcol) = fr.uP2;\n\tif ((mode == 0)) {\n\t\tvar hl: f32 = fr.uFr4.w;\n\t\tif ((hl > 0.001)) {\n\t\t\tw = ((1.0 - (0.5 * hl)) + ((((0.5 + (1.4 * hl))) * max(0.0, (1.0 - (abs(d) / 2.5)))) * hl));\n\t\t}\n\t\tif ((d < -0.5)) {\n\t\t\tw *= (0.45 + (0.55 / ((1.0 + (0.2 * (-d))))));\n\t\t}\n\t\tif (((((d > 0.5) && (fr.uFr6.y < 0.5)) && (abs((fr.uFr3.y - 2.0)) > 0.5)) && (abs((fr.uFr3.y - 5.0)) > 0.5))) {\n\t\t\tw *= select(select(1.0, 0.4, (fr.uFr5.z > 0.5)), 0.0, (fr.uFr5.z > 1.5));\n\t\t}\n\t} else if ((mode == 1)) {\n\t\tif ((d < 0.0)) {\n\t\t\tw = max(0.0, (1.0 + (d / fw)));\n\t\t}\n\t\tlift = (1.0 - w);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 2)) {\n\t\tif ((d > 0.0)) {\n\t\t\tw = (max(0.0, (1.0 - (d / fw))) * (select(0.0, 0.5, (d <= fw))));\n\t\t\tlift = (-((1.0 - w)) * 0.6);\n\t\t}\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 3)) {\n\t\tvar half_: f32 = max(3.0, (n * 0.08));\n\t\tvar ad: f32 = abs(d);\n\t\tw = select(max(0.0, (1.0 - (((ad - half_)) / fw))), 1.0, (ad <= half_));\n\t\tlift = ((((1.0 - w)) * sign((d + 0.0001))) * 0.8);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - ad))));\n\t} else if ((mode == 6)) {\n\t\tvar age: f32 = max(0.0, -d);\n\t\tvar a: f32 = clamp((age / max(1.0, fr.uFr9.w)), 0.0, 1.0);\n\t\tw = (pow((1.0 - a), (0.5 + (fr.uFr9.y * 3.0))) * smoothstep(0.15, 1.0, age));\n\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((a - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (a * 2.0)), (a < 0.5));\n\t\ttint = (fr.uFr9.x * a);\n\t} else {\n\t\tvar span: f32 = max(1.5, (n * max(0.02, fr.uFr4.z)));\n\t\tif ((mode == 4)) {\n\t\t\tvar beam: f32 = exp(((-((d / span)) * ((d / span))) * 2.0));\n\t\t\tvar after: f32 = select(0.0, (exp((d / ((span * 2.4)))) * 0.4), (d < 0.0));\n\t\t\tw = ((0.18 + (beam * 1.5)) + after);\n\t\t\ttint = min(0.85, (beam * 0.8));\n\t\t\tlift = select(0.0, -min(0.35, ((-d / n) * 1.2)), (d < 0.0));\n\t\t} else {\n\t\t\tvar age: f32 = (-d / span);\n\t\t\tif ((d > 0.0)) {\n\t\t\t\tw = 0.0;\n\t\t\t} else {\n\t\t\t\tw = (max(0.0, (exp((-age * 1.1)) * 0.9)) + (1.35 * max(0.0, (1.0 - abs(d)))));\n\t\t\t\tvar t: f32 = min(1.0, age);\n\t\t\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));\n\t\t\t\ttint = (min(0.9, (0.3 + (age * 0.7))) * ((1.0 - max(0.0, (1.0 - abs(d))))));\n\t\t\t\tlift = -min(0.6, (age * 0.25));\n\t\t\t}\n\t\t}\n\t}\n\treturn vec4f(w, lift, tint, 0.0);\n}\n\nfn dzone(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar a: f32 = abs(x);\n\treturn ((sign(x) * max((a - fr.uDepthQ.x), 0.0)) / max((1.0 - fr.uDepthQ.x), 0.25));\n}\n\nfn depthShape(b_in: vec3f) -> vec3f {\n\tvar b: vec3f = b_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar A: f32 = fr.uDepth.x;\n\tvar sp: f32 = fr.uDepth.z;\n\tvar dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));\n\tvar fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));\n\tvar dd: f32 = dzone((dn - fo));\n\tvar md: i32 = i32((fr.uDepth.y + 0.5));\n\tif ((md == 0)) {\n\t\tb.z += ((dd * A) * 1.2);\n\t} else if ((md == 1)) {\n\t\tvar N: f32 = max(2.0, floor((fr.uDepthP.x + 0.5)));\n\t\tvar x: f32 = (dn * N);\n\t\tvar dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);\n\t\tb.z += ((dzone((dq - fo)) * A) * 1.5);\n\t} else {\n\t\tvar p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));\n\t\tb.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));\n\t}\n\tvar a: f32 = ((t * sp) * 0.8);\n\t{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }\n\treturn b;\n}\n\nfn hyperWarp(p_in: vec3f, c_in: vec3f, R_in: f32, md_in: f32, a_in: f32, w4: ptr<function, f32>) -> vec3f {\n\tvar p: vec3f = p_in;\n\tvar c: vec3f = c_in;\n\tvar R: f32 = R_in;\n\tvar md: f32 = md_in;\n\tvar a: f32 = a_in;\n\tvar q: vec3f = (((p - c)) / R);\n\tvar r2: f32 = dot(q, q);\n\tvar h: vec4f = (vec4f((2.0 * q), (r2 - 1.0)) / ((r2 + 1.0)));\n\tvar ca: f32 = cos(a);\n\tvar sa: f32 = sin(a);\n\tif ((md < 0.5)) {\n\t\t{ let _sw2 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw2.x, _sw2.y); }\n\t} else if ((md < 1.5)) {\n\t\t{ let _sw3 = vec2f(((h.x * ca) - (h.y * sa)), ((h.x * sa) + (h.y * ca))); h = vec4f(_sw3.x, _sw3.y, h.z, h.w); }\n\t\t{ let _sw4 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw4.x, _sw4.y); }\n\t} else if ((md < 2.5)) {\n\t\t{ let _sw5 = vec2f(((h.x * ca) - (h.w * sa)), ((h.x * sa) + (h.w * ca))); h = vec4f(_sw5.x, h.y, h.z, _sw5.y); }\n\t\tvar cb: f32 = cos((a * 0.618));\n\t\tvar sb: f32 = sin((a * 0.618));\n\t\t{ let _sw6 = vec2f(((h.y * cb) - (h.z * sb)), ((h.y * sb) + (h.z * cb))); h = vec4f(h.x, _sw6.x, _sw6.y, h.w); }\n\t} else {\n\t\tvar b: f32 = (2.4 * sin(a));\n\t\tvar cb: f32 = cos(b);\n\t\tvar sb: f32 = sin(b);\n\t\t{ let _sw7 = vec2f(((h.z * cb) - (h.w * sb)), ((h.z * sb) + (h.w * cb))); h = vec4f(h.x, h.y, _sw7.x, _sw7.y); }\n\t}\n\t(*w4) = h.w;\n\tvar o: vec3f = ((h.xyz / max((1.0 - h.w), 0.03)) * R);\n\tvar ol: f32 = length(o);\n\tvar oc: f32 = select((1.8 + ((1.0 - exp(-((ol - 1.8)))))), ol, (ol < 1.8));\n\treturn (c + (o * ((oc / max(ol, 1e-4)))));\n}\n\nfn chF(q_in: vec3f, n_in: f32, m_in: f32) -> f32 {\n\tvar q: vec3f = q_in;\n\tvar n: f32 = n_in;\n\tvar m: f32 = m_in;\n\tvar f: f32 = ((cos((n * q.x)) * cos((m * q.y))) - (cos((m * q.x)) * cos((n * q.y))));\n\tif ((fr.uFlat > 0.5)) {\n\t\treturn f;\n\t}\n\treturn ((((f + (cos((n * q.y)) * cos((m * q.z)))) - (cos((m * q.y)) * cos((n * q.z)))) + (cos((n * q.z)) * cos((m * q.x)))) - (cos((m * q.z)) * cos((n * q.x))));\n}\n\nfn chField(q_in: vec3f) -> f32 {\n\tvar q: vec3f = q_in;\n\tif ((fr.uCh.y < 0.001)) {\n\t\treturn chF(q, fr.uChA.x, fr.uChA.y);\n\t}\n\tif ((fr.uCh.y > 0.999)) {\n\t\treturn chF(q, fr.uChA.z, fr.uChA.w);\n\t}\n\treturn mix(chF(q, fr.uChA.x, fr.uChA.y), chF(q, fr.uChA.z, fr.uChA.w), fr.uCh.y);\n}\n\nfn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<function, vec3f>, maskV: ptr<function, f32>) -> vec3f {\n\tvar aOrigin: vec3f = aOrigin_in;\n\tvar aTarget: vec3f = aTarget_in;\n\tvar aIdx: f32 = aIdx_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar m: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t(*base) = aTarget;\n\tgMorphLT = select(1.0, morphLocal(aOrigin, aTarget, aIdx), (fr.uMorph < 0.9999));\n\tif (((fr.uFr.x > 0.5) && (fr.uMorph > 0.9999))) {\n\t\tvar fnrm: vec3f;\n\t\tvar fk: f32;\n\t\tvar fcell: vec2f;\n\t\t(*base) = frBlockPos(aIdx, &fnrm, &fk, &fcell);\n\t}\n\tif (((fr.uMorphO.w > 0.5) && (fr.uMorph < 0.9999))) {\n\t\tvar lt: f32 = gMorphLT;\n\t\tvar e: f32 = morphEase(lt);\n\t\tvar sc: f32 = fr.uMorphS.y;\n\t\tvar sty: i32 = i32((fr.uMorphS.x + 0.5));\n\t\tvar mid: vec3f = (((aOrigin + aTarget)) * 0.5);\n\t\tvar cn: vec3f = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));\n\t\tvar hA: f32 = hash11((aIdx * 5.31));\n\t\tvar hB: f32 = hash11((aIdx * 7.77));\n\t\tvar hC: f32 = hash11((aIdx * 2.13));\n\t\tvar flightK: f32 = sin((e * 3.1415926535));\n\t\tvar ctrl: vec3f = (mid + ((cn * sc) * 0.9));\n\t\tif ((sty == 3)) {\n\t\t\tctrl = (mid + ((cn * sc) * 0.3));\n\t\t}\n\t\tvar om: f32 = (1.0 - e);\n\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));\n\t\tif ((sty == 0)) {\n\t\t\tvar fq: f32 = pow(flightK, 1.2);\n\t\t\tvar tb1: vec3f = curlNoise((((*base) * 1.35) + vec3f(0.0, 0.0, (t * 0.35))));\n\t\t\tvar tb2: vec3f = curlNoise((((*base) * 3.2) - vec3f((t * 0.55), 0.0, 0.0)));\n\t\t\t(*base) += (((((tb1 * 0.5) + (tb2 * 0.18))) * sc) * fq);\n\t\t}\n\t\tif ((sty == 1)) {\n\t\t\tvar vxz: vec2f = ((*base).xz - fr.uCen.xz);\n\t\t\tvar vr: f32 = length(vxz);\n\t\t\tvar vang: f32 = ((((sin((e * 3.1415926535)) * fr.uMorphS.w) * 6.2831853) * ((0.7 + (0.3 * hash11((aIdx * 1.3)))))) * pow((1.0 / ((0.32 + vr))), 0.5));\n\t\t\tvar vcs: f32 = cos(vang);\n\t\t\tvar vsn: f32 = sin(vang);\n\t\t\tvxz = vec2f(((vxz.x * vcs) - (vxz.y * vsn)), ((vxz.x * vsn) + (vxz.y * vcs)));\n\t\t\tvxz *= vec2f((1.0 - ((0.38 * flightK) * smoothstep(0.0, 1.1, vr))));\n\t\t\t{ let _sw8 = (fr.uCen.xz + vxz); (*base) = vec3f(_sw8.x, (*base).y, _sw8.y); }\n\t\t\t(*base).y += ((((((hB - 0.3)) * 0.35) * sc) * flightK) * flightK);\n\t\t}\n\t\tif ((sty == 3)) {\n\t\t\tvar band: f32 = (smoothstep(0.0, 0.3, lt) * ((1.0 - smoothstep(0.6, 1.0, lt))));\n\t\t\tvar sq: vec3f = ((((floor(((((*base) - fr.uCen)) * 20.0)) + 0.5)) / 20.0) + fr.uCen);\n\t\t\t(*base) = mix((*base), sq, (band * 0.8));\n\t\t\t(*base) += ((((vec3f(hA, hB, hC) - 0.5)) * 0.045) * band);\n\t\t}\n\t\tif ((sty == 4)) {\n\t\t\tvar H: f32 = (((0.45 + (0.85 * hA))) * sc);\n\t\t\tvar cloud: vec3f = ((aOrigin + vec3f(0.0, H, 0.0)) + (((((cn * ((0.5 + (0.7 * hB)))) + (((vec3f(hA, hC, hB) - 0.5)) * 0.45))) * sc) * 0.8));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar u1: f32 = (1.0 - pow((1.0 - k1), 2.4));\n\t\t\tvar u2: f32 = (1.0 - pow((1.0 - k2), 2.0));\n\t\t\tvar p1: vec3f = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar p2: vec3f = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 5)) {\n\t\t\tvar fl5: f32 = (fr.uYR.x - 0.02);\n\t\t\tvar R5: f32 = (0.55 + (0.35 * sc));\n\t\t\tvar an5: f32 = (hA * 6.2831853);\n\t\t\tvar rr5: f32 = (sqrt(hB) * R5);\n\t\t\tvar hh5: f32 = ((pow(max(0.0, (1.0 - (rr5 / R5))), 0.85) * 0.85) * ((0.7 + (0.3 * hC))));\n\t\t\tvar heap: vec3f = vec3f((fr.uCen.x + (cos(an5) * rr5)), (fl5 + hh5), (fr.uCen.z + (sin(an5) * rr5)));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar fall: f32 = (k1 * k1);\n\t\t\tvar slide: f32 = (1.0 - pow((1.0 - k1), 2.0));\n\t\t\tvar p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));\n\t\t\t{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }\n\t\t\tvar gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tvar p2: vec3f = mix(heap, aTarget, gr);\n\t\t\tp2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));\n\t\t\tp2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 2)) {\n\t\t\tvar fl: f32 = (fr.uYR.x - 0.04);\n\t\t\tvar h1: f32 = hA;\n\t\t\tvar h2: f32 = hB;\n\t\t\tvar h3: f32 = hC;\n\t\t\tvar dx: vec3f = normalize(((vec3f(aOrigin.x, 0.0, aOrigin.z) + (vec3f((h1 - 0.5), 0.0, (h2 - 0.5)) * 0.9)) + vec3f(1e-3, 0.0, 0.0)));\n\t\t\tvar spd: f32 = (((0.35 + (h3 * 1.1))) * sc);\n\t\t\tvar vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);\n\t\t\tvar te: f32 = clamp((lt / 0.45), 0.0, 1.0);\n\t\t\tvar tau: f32 = (te * 1.6);\n\t\t\tvar gy: f32 = (fl + (h1 * 0.03));\n\t\t\tvar pl: vec3f = aOrigin;\n\t\t\t{ let _sw10 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw10.x, pl.y, _sw10.y); }\n\t\t\tpl.y = gy;\n\t\t\tvar pf: vec3f = aOrigin;\n\t\t\t{ let _sw11 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw11.x, pf.y, _sw11.y); }\n\t\t\tvar g2: f32 = 2.1;\n\t\t\tvar disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));\n\t\t\tvar tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));\n\t\t\tvar yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));\n\t\t\tif ((tau > tL)) {\n\t\t\t\tvar vI: f32 = (vy0 - ((2.0 * g2) * tL));\n\t\t\t\tvar v1: f32 = (-0.3 * vI);\n\t\t\t\tvar tb: f32 = (tau - tL);\n\t\t\t\tyb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));\n\t\t\t}\n\t\t\tpf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));\n\t\t\tvar tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);\n\t\t\tvar eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));\n\t\t\tvar c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));\n\t\t\tvar og: f32 = (1.0 - eg);\n\t\t\tvar pg: vec3f = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));\n\t\t\t(*base) = select((select(pg, pl, (lt < 0.58))), pf, (lt < 0.45));\n\t\t}\n\t\tif ((sty == 6)) {\n\t\t\tvar hw4: f32;\n\t\t\tvar q4: vec3f = mix(aOrigin, aTarget, smoothstep(0.38, 0.62, e));\n\t\t\t(*base) = hyperWarp(q4, fr.uCen, (1.3 * max(sc, 0.15)), select(0.0, 1.0, (fr.uMorphS.w > 1.05)), ((2.4 * sin((e * 3.1415926535))) * ((0.85 + (0.15 * hash11((aIdx * 2.7)))))), &hw4);\n\t\t\tgHypW = hw4;\n\t\t\tgHypF = max(gHypF, smoothstep(0.55, 0.97, hw4));\n\t\t}\n\t\tif ((sty == 7)) {\n\t\t\tvar co7: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar ct7: vec3f = (aTarget - fr.uCen);\n\t\t\tvar d17: vec3f = normalize((co7 + vec3f(1e-3)));\n\t\t\tvar d27: vec3f = normalize((ct7 + vec3f(1e-3)));\n\t\t\tvar R7: f32 = (0.7 + (0.5 * sc));\n\t\t\tvar k1: f32 = clamp((e / 0.35), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.35)) / 0.3), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.65)) / 0.35), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tif ((e < 0.35)) {\n\t\t\t\t(*base) = mix(aOrigin, (fr.uCen + (d17 * R7)), k1);\n\t\t\t} else if ((e < 0.65)) {\n\t\t\t\t(*base) = (fr.uCen + (normalize((mix(d17, d27, k2) + vec3f(1e-3))) * R7));\n\t\t\t} else {\n\t\t\t\t(*base) = mix((fr.uCen + (d27 * R7)), aTarget, k3);\n\t\t\t}\n\t\t\t(*base) += (((normalize((((*base) - fr.uCen) + vec3f(1e-3))) * 0.05) * sin(((dot(d17, vec3f(5.0, 7.0, 3.0)) * 2.0) + (t * 3.0)))) * sin((clamp(e, 0.0, 1.0) * 3.1415926535)));\n\t\t}\n\t\tif ((sty == 8)) {\n\t\t\tvar ch8: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t\t\tvar c8: vec3f = (mid + vec3f(0.0, (((0.35 + (0.8 * ch8))) * sc), 0.0));\n\t\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * c8)) + ((e * e) * aTarget));\n\t\t}\n\t\tif ((sty == 9)) {\n\t\t\tvar q9a: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar q9b: vec3f = (aTarget - fr.uCen);\n\t\t\tvar k1: f32 = clamp((e / 0.4), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.4)) / 0.2), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.6)) / 0.4), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar fa: vec3f = vec3f(0.0, q9a.y, q9a.z);\n\t\t\tvar fb: vec3f = vec3f(0.0, q9b.y, q9b.z);\n\t\t\tif ((e < 0.4)) {\n\t\t\t\t(*base) = (fr.uCen + mix(q9a, fa, k1));\n\t\t\t} else if ((e < 0.6)) {\n\t\t\t\t(*base) = (fr.uCen + mix(fa, fb, k2));\n\t\t\t} else {\n\t\t\t\t(*base) = (fr.uCen + mix(fb, q9b, k3));\n\t\t\t}\n\t\t}\n\t\tif ((sty == 10)) {\n\t\t\tvar dz: f32 = (1.6 * max(sc, 0.3));\n\t\t\tvar RA: vec3f = (aOrigin + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.x)));\n\t\t\tvar RB: vec3f = (aTarget + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.y)));\n\t\t\tvar k1: f32 = clamp((e / 0.3), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));\n\t\t\tvar o10: f32 = (1.0 - k2);\n\t\t\tvar mid10: vec3f = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));\n\t\t\tif ((e < 0.3)) {\n\t\t\t\t(*base) = mix(aOrigin, RA, k1);\n\t\t\t} else if ((e < 0.7)) {\n\t\t\t\t(*base) = mid10;\n\t\t\t} else {\n\t\t\t\t(*base) = mix(RB, aTarget, k3);\n\t\t\t}\n\t\t}\n\t\tif ((sty == 11)) {\n\t\t\tvar head: vec3f = vec3f(fr.uCen.x, (fr.uYR.y + 0.45), fr.uCen.z);\n\t\t\tvar nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));\n\t\t\tvar k1: f32 = clamp((e / 0.55), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);\n\t\t\tvar g11: vec3f = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar o11: f32 = (1.0 - k2);\n\t\t\tvar p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));\n\t\t\tp11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));\n\t\t\t(*base) = select(p11, g11, (e < 0.55));\n\t\t}\n\t\tif ((sty == 12)) {\n\t\t\tvar a12: f32 = ((hA * 6.2831853) + (t * 2.4));\n\t\t\tvar ring: vec3f = (fr.uCen + ((vec3f(cos(a12), sin(a12), 0.0) * ((0.32 + (0.06 * hB)))) * ((0.6 + (0.4 * sc)))));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar qa: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar qb: vec3f = (aTarget - fr.uCen);\n\t\t\tvar sw1: f32 = ((k1 * k1) * 5.0);\n\t\t\tvar sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);\n\t\t\tvar ra: vec3f = (fr.uCen + vec3f(((qa.x * cos(sw1)) - (qa.y * sin(sw1))), ((qa.x * sin(sw1)) + (qa.y * cos(sw1))), qa.z));\n\t\t\tvar rb: vec3f = (fr.uCen + vec3f(((qb.x * cos(sw2)) - (qb.y * sin(sw2))), ((qb.x * sin(sw2)) + (qb.y * cos(sw2))), qb.z));\n\t\t\tvar p1: vec3f = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));\n\t\t\tvar p2: vec3f = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 13)) {\n\t\t\tvar ca: vec3f = ((((floor((((aOrigin - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar cb: vec3f = ((((floor((((aTarget - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar sa: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar sb: f32 = hash11(dot(floor((((aTarget - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar k1: f32 = clamp((e / 0.6), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((1.0 - e)) / 0.6), 0.0, 1.0);\n\t\t\tvar da: vec3f = normalize((((ca - fr.uCen) + (vec3f((sa - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar db: vec3f = normalize((((cb - fr.uCen) + (vec3f((sb - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar ra: f32 = ((k1 * 3.1415926535) * ((0.8 + (1.6 * sa))));\n\t\t\tvar rb: f32 = ((k2 * 3.1415926535) * ((0.8 + (1.6 * sb))));\n\t\t\tvar la: vec3f = (aOrigin - ca);\n\t\t\tvar lb: vec3f = (aTarget - cb);\n\t\t\tla = vec3f(((la.x * cos(ra)) - (la.y * sin(ra))), ((la.x * sin(ra)) + (la.y * cos(ra))), la.z);\n\t\t\tlb = vec3f(((lb.x * cos(rb)) - (lb.y * sin(rb))), ((lb.x * sin(rb)) + (lb.y * cos(rb))), lb.z);\n\t\t\tvar P1: vec3f = (((ca + la) + ((((da * k1) * k1) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k1) * k1) * k1), 0.0));\n\t\t\tvar P2: vec3f = (((cb + lb) + ((((db * k2) * k2) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k2) * k2) * k2), 0.0));\n\t\t\t(*base) = mix(P1, P2, smoothstep(0.42, 0.58, e));\n\t\t}\n\t\tif ((sty == 14)) {\n\t\t\tvar ab: vec3f = (aTarget - aOrigin);\n\t\t\tvar L14: f32 = length(ab);\n\t\t\tvar ax: vec3f = select(vec3f(0.0, 1.0, 0.0), (ab / L14), (L14 > 1e-4));\n\t\t\tvar n1: vec3f = normalize(cross(ax, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(ax.y) < 0.9))));\n\t\t\tvar n2: vec3f = cross(ax, n1);\n\t\t\tvar bund: f32 = ((floor((hA * 10.0)) / 10.0) * 6.2831853);\n\t\t\tvar nb: vec3f = ((n1 * cos(bund)) + (n2 * sin(bund)));\n\t\t\t(*base) = (mix(aOrigin, aTarget, e) + ((((nb * sin((e * 3.1415926535))) * ((0.25 + (0.55 * L14)))) * sc) * ((0.85 + (0.3 * hB)))));\n\t\t}\n\t\tif ((sty == 15)) {\n\t\t\t(*base) = mix(aOrigin, aTarget, e);\n\t\t\t(*base) += ((vec3f(0.13, 0.16, 0.7) * sin((lt * 3.1415926535))) * sc);\n\t\t}\n\t\tif ((abs(fr.uMorphD.z) > 0.001)) {\n\t\t\tvar sm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t\t\tvar ra: f32 = ((fr.uMorphD.z * 6.2831853) * sm);\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\t(*base) = (fr.uCen + vec3f(((q.x * cos(ra)) - (q.z * sin(ra))), q.y, ((q.x * sin(ra)) + (q.z * cos(ra)))));\n\t\t}\n\t}\n\tif ((fr.uDepth.x > 0.001)) {\n\t\t(*base) = depthShape((*base));\n\t}\n\tvar rad: vec3f = normalize(((*base) + vec3f(1e-4)));\n\trad = normalize(mix(rad, vec3f(0.0, 0.0, 1.0), (0.8 * fr.uFlat)));\n\tif (((fr.uAnimN > 0.5) && (dot(gNormal, gNormal) > 0.01))) {\n\t\trad = normalize(gNormal);\n\t}\n\tvar pos: vec3f = (*base);\n\tif ((fr.uCh.x > 0.001)) {\n\t\tvar chh: f32 = (max((fr.uYR.y - fr.uYR.x), 0.5) * 0.5);\n\t\tvar chk: f32 = ((1.5708 * fr.uCh.z) / chh);\n\t\tvar chq: vec3f = (((pos - fr.uCen)) * chk);\n\t\tvar chn: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));\n\t\tfor (var ci: i32 = 0; (ci < 4); ci++) {\n\t\t\tvar cf: f32 = chField(chq);\n\t\t\tvar cg: vec3f = (vec3f((chField((chq + vec3f(0.02, 0.0, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.02, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.0, 0.02))) - cf)) / 0.02);\n\t\t\tcg -= (chn * dot(cg, chn));\n\t\t\tvar cst: vec3f = ((-cf * cg) / max(dot(cg, cg), 0.01));\n\t\t\tvar csl: f32 = length(cst);\n\t\t\tif ((csl > 0.7)) {\n\t\t\t\tcst *= vec3f((0.7 / csl));\n\t\t\t}\n\t\t\tchq += cst;\n\t\t}\n\t\tvar cfe: f32 = abs(chField(chq));\n\t\tgChN = exp((-cfe * 5.0));\n\t\tvar ctk: f32 = floor((t * 30.0));\n\t\tvar cbz: vec3f = (((((vec3f(hash11(((aIdx * 3.1) + ctk)), hash11(((aIdx * 5.7) + ctk)), hash11(((aIdx * 1.3) + ctk))) - 0.5)) * ((1.0 - gChN))) * fr.uCh.w) * ((0.03 + (fr.uBeat * 0.05))));\n\t\tpos = mix(pos, ((fr.uCen + (chq / chk)) + cbz), min(fr.uCh.x, 1.0));\n\t}\n\tif ((fr.uTwist.x > 0.001)) {\n\t\tvar y01t: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar tw: f32 = (fr.uTwist.x * ((1.0 + (select(0.0, (0.35 * sin(((t * fr.uTwist.z) * 2.0))), (fr.uTwist.z > 0.01))))));\n\t\tif ((fr.uTwist.y < 0.5)) {\n\t\t\tvar a: f32 = ((pos.y * tw) * 1.6);\n\t\t\tvar c: f32 = cos(a);\n\t\t\tvar s: f32 = sin(a);\n\t\t\t{ let _sw12 = (mat2x2f(c, -s, s, c) * pos.xz); pos = vec3f(_sw12.x, pos.y, _sw12.y); }\n\t\t} else if ((fr.uTwist.y < 1.5)) {\n\t\t\tpos.x += (((y01t * y01t) * tw) * 0.9);\n\t\t\tpos.y -= ((((y01t * y01t) * y01t) * tw) * 0.16);\n\t\t} else if ((fr.uTwist.y < 2.5)) {\n\t\t\t{ let _sw13 = (pos.xz * vec2f((1.0 + (((tw * 0.6) * ((0.5 - y01t))) * 2.0)))); pos = vec3f(_sw13.x, pos.y, _sw13.y); }\n\t\t} else if ((fr.uTwist.y < 3.5)) {\n\t\t\tvar sw: f32 = sin(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z)))));\n\t\t\tpos.x += ((sw * tw) * 0.2);\n\t\t\tpos.z += ((cos(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z))))) * tw) * 0.12);\n\t\t} else {\n\t\t\t{ let _sw14 = (pos.xz * vec2f((1.0 + ((tw * 0.3) * sin(((y01t * 6.2831) - (t * ((1.2 + fr.uTwist.z))))))))); pos = vec3f(_sw14.x, pos.y, _sw14.y); }\n\t\t}\n\t}\n\tif ((fr.uWave.x > 0.001)) {\n\t\tvar wv: f32 = 0.0;\n\t\tif ((fr.uWaveP.y < 0.5)) {\n\t\t\twv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 1.5)) {\n\t\t\tvar age: f32 = (fr.uTime - fr.uWaveP.w);\n\t\t\tif ((age > 0.0)) {\n\t\t\t\tvar d: f32 = distance((*base), fr.uWaveSrc.xyz);\n\t\t\t\tvar ring: f32 = ((age * fr.uWaveP.x) * 1.3);\n\t\t\t\twv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));\n\t\t\t}\n\t\t} else if ((fr.uWaveP.y < 2.5)) {\n\t\t\tvar wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));\n\t\t\twv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 3.5)) {\n\t\t\tvar yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\twv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else {\n\t\t\twv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t}\n\t\tpos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));\n\t}\n\tif ((fr.uSpec.x > 0.001)) {\n\t\tvar y01s: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tif ((fr.uSpec.y < 0.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f((abs(atan2((*base).z, (*base).x)) / 3.1415926535), 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 1.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(y01s, 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 2.5)) {\n\t\t\tvar ub: f32 = (floor(((abs(atan2((*base).z, (*base).x)) / 3.1415926535) * fr.uSpecP.y)) / fr.uSpecP.y);\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(ub, 0.5), 0.0).r) * fr.uSpec.x) * 0.8);\n\t\t} else {\n\t\t\tvar xs: f32 = clamp((abs((*base).x) / 1.2), 0.0, 1.0);\n\t\t\tpos.y += (((textureSampleLevel(specTex, linSamp, vec2f(xs, 0.5), 0.0).r * fr.uSpec.x) * 0.8) * ((0.35 + (0.65 * y01s))));\n\t\t}\n\t}\n\tvar pe: f32 = fr.uPulse.x;\n\tif ((fr.uPulseP.x > 0.5)) {\n\t\tvar age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));\n\t\tvar env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));\n\t\tvar age2: f32 = (age - 0.2);\n\t\tenv += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));\n\t\tpe = ((fr.uPulse.x * env) * 1.6);\n\t\tif ((fr.uPulseP.x > 1.5)) {\n\t\t\tpos.y *= (1.0 + (pe * 0.2));\n\t\t\t{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }\n\t\t\tpe = 0.0;\n\t\t}\n\t}\n\tpos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));\n\tpos *= vec3f((1.0 + (pe * 0.1)));\n\tif ((fr.uBlast.x > 0.001)) {\n\t\tvar age: f32 = (fr.uTime - fr.uBlast.w);\n\t\tif ((age > 0.0)) {\n\t\t\tvar env: f32 = (exp((-age * fr.uBlast.y)) * cos(((age * fr.uBlast.y) * 3.0)));\n\t\t\tvar rnd: f32 = (0.45 + (0.55 * mix(1.0, hash11((aIdx * 7.1)), fr.uBlast.z)));\n\t\t\tvar dir: vec3f = normalize((rad + ((((vec3f(hash11(aIdx), hash11((aIdx + 1.0)), hash11((aIdx + 2.0))) - 0.5)) * 0.7) * fr.uBlast.z)));\n\t\t\tpos += ((((dir * env) * rnd) * fr.uBlast.x) * 0.75);\n\t\t}\n\t}\n\tif ((fr.uFlow.x > 0.001)) {\n\t\tvar fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));\n\t\tvar tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));\n\t\ttg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));\n\t\tvar ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));\n\t\tpos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);\n\t}\n\tif (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {\n\t\tvar mkd: f32 = markK((*base));\n\t\tif ((fr.uMark.x < 4.5)) {\n\t\t\tpos += ((rad * mkd) * 0.22);\n\t\t} else {\n\t\t\tpos = mix(pos, (((floor((pos / 0.06)) + 0.5)) * 0.06), smoothstep(0.0, 0.4, mkd));\n\t\t}\n\t}\n\tif (((fr.uSliceM.x > 0.5) && (fr.uSliceM.x < 1.5))) {\n\t\tpos += ((rad * sliceK((*base))) * fr.uSliceM.y);\n\t}\n\tvar dk: f32 = disK((*base), aIdx);\n\tgDisK = dk;\n\tif ((dk > 0.0)) {\n\t\tvar sc: f32 = fr.uDisQ.y;\n\t\tvar ds: f32 = fr.uDisP.x;\n\t\tvar y01d: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar cl: f32 = floor((aIdx * 1800.0));\n\t\tvar ch: f32 = hash11((cl * 0.731));\n\t\tvar ch2: f32 = hash11(((cl * 1.913) + 3.1));\n\t\tvar cd: vec3f = ((*base) - fr.uCen);\n\t\tvar outd: vec3f = (cd / ((length(cd) + 1e-3)));\n\t\tvar dsp: vec3f = select(((*base) * 1.8), (vec3f(hash11((aIdx * 1.7)), hash11((aIdx * 2.3)), hash11((aIdx * 3.1))) * 8.0), (fr.uAnimN > 0.5));\n\t\tpos += ((((curlNoise((dsp + vec3f(0.0, (-t * 0.6), (t * 0.3)))) * dk) * fr.uDisT) * 0.22) * sc);\n\t\tif ((ds < 0.5)) {\n\t\t\tvar wv: vec3f = vec3f(((fr.uDis.w * 1.4) + 0.2), (-fr.uDis.z * 0.5), 0.3);\n\t\t\tvar sp: f32 = (0.65 + (0.35 * sin(((y01d * 7.0) + (t * 0.8)))));\n\t\t\tpos += (((((wv * dk) * dk) * 1.5) * sp) * sc);\n\t\t} else if ((ds < 1.5)) {\n\t\t\tpos.y += (((dk * dk) * ((0.7 + (0.5 * ch)))) * sc);\n\t\t\t{ let _sw16 = (pos.xz + ((((vec2f(sin(((t * 1.5) + (ch * 6.0))), cos(((t * 1.3) + (ch * 5.0)))) * dk) * 0.1) * sc) + ((vec2f((fr.uDis.w * 0.5), 0.0) * dk) * sc))); pos = vec3f(_sw16.x, pos.y, _sw16.y); }\n\t\t} else if ((ds < 2.5)) {\n\t\t\tpos += ((((outd * dk) * 0.12) * sc) + vec3f(0.0, ((dk * 0.05) * sc), 0.0));\n\t\t} else if ((ds < 3.5)) {\n\t\t\tvar band: f32 = floor(((y01d * 12.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tpos.x += (((((sg * dk) * dk) * 1.7) * sc) + ((fr.uDis.w * dk) * 0.3));\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.25) * sc);\n\t\t} else if ((ds < 4.5)) {\n\t\t\tvar mv: vec3f = vec3f(((((ch - 0.5)) * 0.9) + (fr.uDis.w * 0.3)), 0.0, (((ch2 - 0.5)) * 0.9));\n\t\t\tpos += ((mv * dk) * sc);\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 1.8) * sc)), (fr.uYR.x + (ch * 0.05)));\n\t\t} else if ((ds < 5.5)) {\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 2.2) * sc)), (fr.uYR.x + (hash11((aIdx * 5.1)) * 0.05)));\n\t\t\tpos.x += (((fr.uDis.w * dk) * 0.25) * sc);\n\t\t} else if ((ds < 6.5)) {\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\tvar ang: f32 = (((dk * dk) * ((3.2 + (fr.uDis.w * 1.2)))) * sc);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw17 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw17.x, q.y, _sw17.y); }\n\t\t\tq *= vec3f((1.0 - ((0.9 * dk) * dk)));\n\t\t\tpos = ((fr.uCen + q) + vec3f(0.0, (((dk * dk) * 0.45) * sc), 0.0));\n\t\t} else {\n\t\t\tpos += (((outd * pow(dk, 0.7)) * ((1.1 + (0.3 * ch)))) * sc);\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.8) * sc);\n\t\t}\n\t}\n\tif ((fr.uExp.x > 0.001)) {\n\t\tvar eg: f32 = max(1.0, floor((pow(fr.uExp.y, (1.0 / 3.0)) + 0.5)));\n\t\tvar ecs: f32 = ((max((fr.uYR.y - fr.uYR.x), 0.5) * 1.15) / eg);\n\t\tvar eq: vec3f = ((((*base) - fr.uCen)) / ecs);\n\t\teq += (vec3f(sin(((eq.y * 2.1) + 1.3)), sin(((eq.z * 1.7) + 0.4)), sin(((eq.x * 2.3) + 2.1))) * 0.22);\n\t\tvar ecell: vec3f = floor(eq);\n\t\tvar pid: f32 = glsl_mod_f(abs(dot(ecell, vec3f(17.0, 59.0, 131.0))), 4093.0);\n\t\tvar pc: vec3f = (fr.uCen + (((ecell + 0.5)) * ecs));\n\t\tvar h1: f32 = hash11((pid * 1.7));\n\t\tvar h2: f32 = hash11((pid * 2.9));\n\t\tvar h3: f32 = hash11((pid * 4.1));\n\t\tvar od: vec3f = (pc - fr.uCen);\n\t\tvar dr: vec3f = normalize(((od + ((((vec3f(h1, h2, h3) - 0.5)) * 0.35) * ((length(od) + 0.3)))) + vec3f(1e-4)));\n\t\tvar ke: f32 = clamp((((fr.uExp.x - (h2 * fr.uExp.z))) / max((1.0 - fr.uExp.z), 0.2)), 0.0, 1.0);\n\t\tke = ((ke * ke) * ((3.0 - (2.0 * ke))));\n\t\tvar ax: vec3f = normalize((vec3f((h1 - 0.5), (h3 - 0.5), (h2 - 0.5)) + vec3f(1e-3)));\n\t\tvar ang: f32 = (((ke * ((h3 - 0.5))) * 3.0) * fr.uExp.w);\n\t\tvar qe: vec3f = (pos - pc);\n\t\tqe = (((qe * cos(ang)) + (cross(ax, qe) * sin(ang))) + ((ax * dot(ax, qe)) * ((1.0 - cos(ang)))));\n\t\tpos = ((pc + qe) + (((dr * ke) * fr.uExpP.x) * ((0.5 + (0.5 * h1)))));\n\t}\n\tif ((fr.uGrowP.z > 0.5)) {\n\t\tgGrow = growK((*base), aIdx);\n\t\tgGrowE = ((gGrow * ((1.0 - gGrow))) * 4.0);\n\t\tpos += (((rad * gGrowE) * fr.uGrowP.x) * 0.12);\n\t\tvar yG: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t{ let _sw18 = (pos.xz + ((((vec2f(sin(((t * 1.2) + (yG * 5.0))), cos(((t * 0.9) + (yG * 4.0)))) * 0.018) * fr.uGrowP.y) * gGrow) * ((0.3 + yG)))); pos = vec3f(_sw18.x, pos.y, _sw18.y); }\n\t}\n\t{\n\t\tfor (var ji: i32 = 0; (ji < 3); ji++) {\n\t\t\tvar jage: f32 = (fr.uTime - fr.uJel[ji].w);\n\t\t\tif (((jage < 0.0) || (jage > 7.0))) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar jd: f32 = distance((*base), fr.uJelO[ji].xyz);\n\t\t\tvar ja: f32 = (jage - (jd * 0.45));\n\t\t\tif ((ja < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar env: f32 = (exp((-ja * fr.uJelP.y)) * sin((ja * fr.uJelP.x)));\n\t\t\tpos += (((fr.uJel[ji].xyz * env) * fr.uJelP.z) * 0.35);\n\t\t\tpos += ((((((((*base) - fr.uJelO[ji].xyz)) * env) * fr.uJelP.w) * fr.uJelP.z) * 0.16) * length(fr.uJel[ji].xyz));\n\t\t}\n\t}\n\tif ((fr.uGrav.x > 0.001)) {\n\t\tvar gq: vec3f = (pos - fr.uGravP.xyz);\n\t\tvar gr: f32 = (length(gq) + 1e-3);\n\t\tvar gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));\n\t\tvar ga: f32 = smoothstep(0.0, 1.0, clamp((fr.uGrav.x * gin), 0.0, 1.0));\n\t\tvar up: vec3f = normalize(vec3f((sin(fr.uGravT.x) * cos(fr.uGravT.y)), cos(fr.uGravT.x), (sin(fr.uGravT.x) * sin(fr.uGravT.y))));\n\t\tvar ref_: vec3f = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(up.y) < 0.99));\n\t\tvar e1: vec3f = normalize(cross(ref_, up));\n\t\tvar e2: vec3f = cross(up, e1);\n\t\tvar lx: f32 = dot(gq, e1);\n\t\tvar lh: f32 = dot(gq, up);\n\t\tvar lz: f32 = dot(gq, e2);\n\t\tif ((fr.uGrav.y < 0.5)) {\n\t\t\tvar ph0: f32 = ((t * fr.uGrav.z) * 0.45);\n\t\t\tvar ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar az: f32 = atan2(nz, nx);\n\t\t\tlh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));\n\t\t\tvar arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));\n\t\t\tvar ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));\n\t\t\tlx = (nx * ar);\n\t\t\tlz = (nz * ar);\n\t\t} else if ((fr.uGrav.y < 1.5)) {\n\t\t\tvar h1: f32 = hash11((aIdx * 91.7));\n\t\t\tvar ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (h1 > 0.5));\n\t\t\tvar r0: f32 = max(gr, 0.08);\n\t\t\tif (((ph < 0.8) || (fr.uGravT.w < 0.01))) {\n\t\t\t\tvar s: f32 = clamp((ph / 0.8), 0.0, 1.0);\n\t\t\t\tvar rr: f32 = ((r0 * pow((1.0 - s), 1.6)) + 0.03);\n\t\t\t\tvar ang: f32 = (((s * s) * 11.0) * ga);\n\t\t\t\tvar az0: f32 = atan2(lz, lx);\n\t\t\t\tvar flt: f32 = (1.0 - ((fr.uGrav.w * s) * ga));\n\t\t\t\tvar ha: f32 = (lh * flt);\n\t\t\t\tvar k: f32 = mix(1.0, (rr / r0), ga);\n\t\t\t\tvar rl: f32 = (length(vec2f(lx, lz)) * k);\n\t\t\t\tlx = (cos((az0 + ang)) * rl);\n\t\t\t\tlz = (sin((az0 + ang)) * rl);\n\t\t\t\tlh = (ha * mix(1.0, (rr / r0), ga));\n\t\t\t} else {\n\t\t\t\tvar u: f32 = (((ph - 0.8)) / 0.2);\n\t\t\t\tvar len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);\n\t\t\t\tvar az0: f32 = (atan2(lz, lx) + (t * 2.0));\n\t\t\t\tlx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlh = (sg * ((0.08 + len)));\n\t\t\t}\n\t\t} else if ((fr.uGrav.y > 3.5)) {\n\t\t\tvar rr0: f32 = length(vec2f(lx, lz));\n\t\t\tvar ringN: f32 = floor((rr0 * 5.0));\n\t\t\tvar rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));\n\t\t\tvar dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));\n\t\t\tvar az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));\n\t\t\tlx = (cos(az1) * rr1);\n\t\t\tlz = (sin(az1) * rr1);\n\t\t\tlh = (lh * ((1.0 - (fr.uGrav.w * ga))));\n\t\t} else if ((fr.uGrav.y > 2.5)) {\n\t\t\tvar q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));\n\t\t\tvar ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));\n\t\t\tvar ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));\n\t\t\tq = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));\n\t\t\tq *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));\n\t\t\tlx = dot(q, e1);\n\t\t\tlh = dot(q, up);\n\t\t\tlz = dot(q, e2);\n\t\t} else {\n\t\t\tvar sd: f32 = (aIdx * 61.0);\n\t\t\tvar ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar amp: f32 = (0.4 + (fr.uGravT.z * 1.2));\n\t\t\tlx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));\n\t\t\tlz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));\n\t\t\tlh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));\n\t\t\tvar br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));\n\t\t\tlx *= br;\n\t\t\tlz *= br;\n\t\t\tlh *= br;\n\t\t}\n\t\tpos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));\n\t}\n\tif ((fr.uCurl.x > 0.001)) {\n\t\tvar ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);\n\t\tvar thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);\n\t\tvar det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));\n\t\tvar cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);\n\t\tif ((fr.uCurlP.z > 1.5)) {\n\t\t\tvar yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\tvar band: f32 = floor(((yc * 8.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tvar ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);\n\t\t\tvar q: vec3f = (pos - fr.uCen);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw19 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw19.x, q.y, _sw19.y); }\n\t\t\tpos = (fr.uCen + q);\n\t\t\tcn = vec3f(0.0);\n\t\t} else if ((fr.uCurlP.z > 0.5)) {\n\t\t\tvar fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));\n\t\t\tvar ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));\n\t\t\tcn += ((((fd * ph) * det) * ca) * 0.9);\n\t\t}\n\t\tpos += cn;\n\t}\n\tif ((fr.uGlitch.x > 0.001)) {\n\t\tvar yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar spd: f32 = fr.uGlitchP.y;\n\t\tvar cyc: f32 = ((t * spd) * 1.1);\n\t\tvar bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));\n\t\tgBurst = bst;\n\t\tvar I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));\n\t\tvar gm: f32 = fr.uGlitchP.z;\n\t\tvar tick: f32 = floor(((t * 10.0) * spd));\n\t\tvar hit: bool = false;\n\t\tif ((gm < 0.5)) {\n\t\t\tvar band: f32 = floor((yg * fr.uGlitch.y));\n\t\t\tvar r: f32 = hash11(((band * 13.7) + tick));\n\t\t\tif ((r > 0.55)) {\n\t\t\t\tvar shf: f32 = (((((r - 0.5)) * 2.4) * ((hash11((band + 7.0)) - 0.5))) * I);\n\t\t\t\tpos.x += (shf * ((1.0 + fr.uFlat)));\n\t\t\t\tpos.z += (((shf * 1.6) * ((hash11((band + 3.0)) - 0.5))) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else if ((gm < 1.5)) {\n\t\t\tvar cell: vec3f = floor(((*base) * vec3f(4.0, (fr.uGlitch.y * 0.35), 4.0)));\n\t\t\tvar r: f32 = hash11((dot(cell, vec3f(12.9, 78.2, 37.7)) + (tick * 1.7)));\n\t\t\tif ((r > 0.62)) {\n\t\t\t\tvar hv: vec3f = (vec3f(hash11((r * 91.0)), hash11((r * 57.0)), hash11((r * 33.0))) - 0.5);\n\t\t\t\tpos += ((((hv * ((r - 0.55))) * 1.6) * I) * vec3f(1.0, 0.35, 1.0));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else {\n\t\t\tvar row: f32 = floor(((yg * fr.uGlitch.y) * 3.0));\n\t\t\tvar r: f32 = hash11(((row * 5.3) + (tick * 2.3)));\n\t\t\tif ((r > 0.8)) {\n\t\t\t\tpos.x += (((((hash11(((row * 9.1) + tick)) - 0.5)) * 2.4) * I) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t\tpos.x += ((((hash11((row + tick)) - 0.5)) * 0.02) * I);\n\t\t}\n\t\tif (hit) {\n\t\t\tgGl = I;\n\t\t\tif ((fr.uGlitchP.x > 0.5)) {\n\t\t\t\tvar chn: f32 = floor((hash11(((aIdx * 17.3) + tick)) * 3.0));\n\t\t\t\tpos.x += ((((chn - 1.0)) * 0.09) * I);\n\t\t\t\tgCh = chn;\n\t\t\t}\n\t\t}\n\t\tgDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));\n\t}\n\tif ((fr.uVoxel.x > 0.01)) {\n\t\tvar vm: f32 = fr.uVoxelP.x;\n\t\tvar amp: f32 = fr.uVoxelP.w;\n\t\tvar g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);\n\t\tif (((vm > 1.5) && (vm < 2.5))) {\n\t\t\tg *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));\n\t\t}\n\t\tvar cell: vec3f = floor((pos / g));\n\t\tvar q: vec3f = (((cell + 0.5)) * g);\n\t\tif (((vm > 0.5) && (vm < 1.5))) {\n\t\t\tvar h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));\n\t\t\tq.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));\n\t\t} else if (((vm > 2.5) && (vm < 3.5))) {\n\t\t\tq.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);\n\t\t} else if (((vm > 3.5) && (vm < 4.5))) {\n\t\t\tvar stp: f32 = ((g * 2.0) * max(amp, 0.3));\n\t\t\tq.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);\n\t\t} else if ((vm > 4.5)) {\n\t\t\tvar hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);\n\t\t\tq += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));\n\t\t}\n\t\tq.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);\n\t\tpos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));\n\t}\n\tif ((fr.uJitter.x > 0.001)) {\n\t\tpos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);\n\t}\n\tif ((fr.uHyp.x > 0.001)) {\n\t\tvar hw: f32;\n\t\tvar hp: vec3f = hyperWarp(pos, fr.uCen, (1.25 / max(fr.uHyp.w, 0.05)), fr.uHyp.z, (fr.uHyp.y - (fr.uTOff * fr.uHypP.w)), &hw);\n\t\tvar hk: f32 = min(fr.uHyp.x, 1.0);\n\t\tpos = mix(pos, hp, hk);\n\t\tgHypW = hw;\n\t\tgHypF = (smoothstep(mix(0.99, 0.6, fr.uHypP.z), 0.997, hw) * hk);\n\t}\n\t(*maskV) = 1.0;\n\tif ((fr.uMask.x > 0.5)) {\n\t\tvar y01: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar soft: f32 = max(fr.uMask.z, 0.02);\n\t\tif ((fr.uMask.x < 1.5)) {\n\t\t\t(*maskV) = smoothstep((fr.uMaskA.x - (soft * 0.5)), (fr.uMaskA.x + (soft * 0.5)), y01);\n\t\t} else if ((fr.uMask.x < 2.5)) {\n\t\t\tvar r: f32 = ((fr.uMask.y * 1.6) + 0.01);\n\t\t\t(*maskV) = (1.0 - smoothstep((r * ((1.0 - soft))), r, distance((*base), fr.uMaskA.xyz)));\n\t\t} else if ((fr.uMask.x < 3.5)) {\n\t\t\tvar n: f32 = ((snoise((((*base) * 1.6) + vec3f(0.0, fr.uMaskA.w, (fr.uMaskA.w * 0.6)))) * 0.5) + 0.5);\n\t\t\t(*maskV) = smoothstep(((1.0 - fr.uMask.y) - (soft * 0.3)), ((1.0 - fr.uMask.y) + (soft * 0.3)), n);\n\t\t} else {\n\t\t\tvar w: f32 = ((fr.uMask.y * 0.35) + 0.004);\n\t\t\t(*maskV) = (1.0 - smoothstep(w, ((w + (soft * 0.3)) + 0.02), abs((y01 - fr.uMaskA.x))));\n\t\t}\n\t\tif ((fr.uMask.w > 0.5)) {\n\t\t\t(*maskV) = (1.0 - (*maskV));\n\t\t}\n\t}\n\tpos = mix((*base), pos, (*maskV));\n\tif ((fr.uContact.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uTrk[i].xyz, fr.uTrk[i].w, (*base), rad, &pos);\n\t\t}\n\t\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uImp[i].xyz, fr.uImp[i].w, (*base), rad, &pos);\n\t\t}\n\t}\n\tif ((fr.uShockP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 4); i++) {\n\t\t\tvar age: f32 = fr.uShock[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uShock[i].xyz);\n\t\t\tvar x: f32 = (((dist - (age * fr.uShockP.y))) / 0.22);\n\t\t\tpos += ((((rad * exp((-x * x))) * exp((-age * 0.9))) * fr.uShockP.x) * 0.45);\n\t\t}\n\t}\n\tif ((fr.uBrushParam.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 20); i++) {\n\t\t\tvar age: f32 = fr.uBrushHits[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uBrushHits[i].xyz);\n\t\t\tvar r: f32 = fr.uBrushParam.y;\n\t\t\tif ((dist < r)) {\n\t\t\t\tvar life: f32 = (1.0 - (age / fr.uBrushParam.z));\n\t\t\t\tvar infl: f32 = ((((1.0 - (dist / r))) * life) * fr.uBrushParam.x);\n\t\t\t\tpos += ((rad * infl) * 0.35);\n\t\t\t}\n\t\t}\n\t}\n\tif ((fr.uPhysics.x > 0.001)) {\n\t\tvar crumble: bool = (fr.uCrumble.x > 0.5);\n\t\tvar chunkSize: f32 = fr.uCrumble.z;\n\t\tvar cb: vec3f = (*base);\n\t\tvar seed: f32 = hash11(((aIdx * 1234.56) + 17.1));\n\t\tvar seed2: f32 = hash11(((aIdx * 2345.67) + 39.3));\n\t\tvar seed3: f32 = hash11(((aIdx * 3456.78) + 81.7));\n\t\tvar flatSource: bool = (fr.uCrumble.x > 1.5);\n\t\tif ((crumble && flatSource)) {\n\t\t\tcb = vec3f((*base).xy, 0.0);\n\t\t}\n\t\tif ((crumble && (chunkSize > 0.004))) {\n\t\t\tvar cell: vec3f = select(floor(((*base) / chunkSize)), vec3f(floor(((*base).xy / chunkSize)), 0.0), flatSource);\n\t\t\tcb = select((((cell + 0.5)) * chunkSize), vec3f((((cell.xy + 0.5)) * chunkSize), 0.0), flatSource);\n\t\t\tvar cid: f32 = dot(cell, vec3f(1.0, 57.0, 113.0));\n\t\t\tseed = hash11(((cid * 1.37) + 17.1));\n\t\t\tseed2 = hash11(((cid * 2.11) + 39.3));\n\t\t\tseed3 = hash11(((cid * 3.07) + 81.7));\n\t\t}\n\t\tvar yP: f32 = clamp((((cb.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar live: f32 = 1.0;\n\t\tvar pt: f32;\n\t\tif (crumble) {\n\t\t\tvar thr: f32 = clamp(mix(seed, (1.0 - yP), (fr.uPhysP.y * 0.8)), 0.0, 0.999);\n\t\t\tvar bin: i32 = i32((thr * 255.0));\n\t\t\tvar crumbleRow: vec4f = fr.uCrumbleT[(bin / 4)];\n\t\t\tvar lane: i32 = (bin - (((bin / 4)) * 4));\n\t\t\tvar brokeAt: f32 = select((select((select(crumbleRow.w, crumbleRow.z, (lane == 2))), crumbleRow.y, (lane == 1))), crumbleRow.x, (lane == 0));\n\t\t\tlive = select(0.0, 1.0, (brokeAt > -0.5));\n\t\t\tpt = max(0.0, (fr.uCrumble.y - brokeAt));\n\t\t} else {\n\t\t\tvar onset: f32 = (((((1.0 - yP)) * fr.uPhysP.y) * 1.3) + (seed * 0.3));\n\t\t\tpt = max(0.0, (fr.uCollapseTime - onset));\n\t\t}\n\t\tvar radd: vec3f = normalize((cb + vec3f(1e-3)));\n\t\tvar tang: vec3f = normalize((vec3f(-cb.z, 0.0, cb.x) + vec3f(1e-3, 0.0, 0.0)));\n\t\tvar speedScale: f32 = select(1.0, 0.7, crumble);\n\t\tvar scatterAngle: f32 = (seed3 * 6.2831853);\n\t\tvar scatterDir: vec3f = vec3f(cos(scatterAngle), 0.0, sin(scatterAngle));\n\t\tvar throwDir: vec3f = select((radd * ((0.5 + (seed * 1.1)))), ((scatterDir * ((0.4 + (1.5 * seed)))) + (radd * 0.2)), crumble);\n\t\tvar v0: vec3f = ((((throwDir + ((tang * fr.uPhysP.z) * ((0.3 + (seed3 * 0.9)))))) * fr.uPhysP.x) * speedScale);\n\t\tvar vy0: f32 = ((((0.5 + (seed2 * 1.0))) * fr.uPhysP.x) * speedScale);\n\t\tvar g: f32 = (fr.uPhysics.y * 3.8);\n\t\tvar floorY: f32 = (fr.uYR.x - 0.04);\n\t\tvar drag: f32 = (1.0 - exp((-pt * 1.5)));\n\t\tvar pPhys: vec3f = cb;\n\t\tpPhys.x += (((v0.x * drag) / 1.5) + ((fr.uPhysics.w * 0.5) * drag));\n\t\tpPhys.z += ((v0.z * drag) / 1.5);\n\t\tvar h0: f32 = max((cb.y - floorY), 0.0);\n\t\tvar vimp: f32 = sqrt(((vy0 * vy0) + ((2.0 * g) * h0)));\n\t\tvar t1: f32 = (((vy0 + vimp)) / g);\n\t\tvar yy: f32;\n\t\tif ((pt < t1)) {\n\t\t\tyy = ((cb.y + (vy0 * pt)) - (((0.5 * g) * pt) * pt));\n\t\t} else {\n\t\t\tvar tt: f32 = (pt - t1);\n\t\t\tvar vy: f32 = (vimp * fr.uPhysics.z);\n\t\t\tvar hh: f32 = 0.0;\n\t\t\tfor (var b: i32 = 0; (b < 4); b++) {\n\t\t\t\tvar T: f32 = ((2.0 * vy) / g);\n\t\t\t\tif ((tt < T)) {\n\t\t\t\t\thh = ((vy * tt) - (((0.5 * g) * tt) * tt));\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t\ttt -= T;\n\t\t\t\tvy *= fr.uPhysics.z;\n\t\t\t}\n\t\t\tyy = (floorY + max(hh, 0.0));\n\t\t}\n\t\tpPhys.y = max(yy, floorY);\n\t\tif (crumble) {\n\t\t\tvar tumble: f32 = (((((1.0 - exp((-pt * 2.2)))) * ((seed2 - 0.5))) * 9.0) * ((0.4 + fr.uPhysP.z)));\n\t\t\tvar ct: f32 = cos(tumble);\n\t\t\tvar st: f32 = sin(tumble);\n\t\t\tvar offset: vec3f = ((*base) - cb);\n\t\t\tif (flatSource) {\n\t\t\t\toffset.z = mix((*base).z, 0.0, smoothstep(0.0, 0.4, pt));\n\t\t\t}\n\t\t\t{ let _sw20 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw20.x, offset.y, _sw20.y); }\n\t\t\t{ let _sw21 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw21.x, _sw21.y, offset.z); }\n\t\t\tpPhys += offset;\n\t\t\tpPhys.y = max(pPhys.y, floorY);\n\t\t} else {\n\t\t\tvar spinA: f32 = (((((1.0 - exp((-pt * 1.2)))) * fr.uPhysP.z) * ((seed2 - 0.5))) * 2.0);\n\t\t\tvar sq: vec2f = pPhys.xz;\n\t\t\tvar cs: f32 = cos(spinA);\n\t\t\tvar sn: f32 = sin(spinA);\n\t\t\t{ let _sw22 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw22.x, pPhys.y, _sw22.y); }\n\t\t}\n\t\tvar strength: f32 = (min(1.0, fr.uPhysics.x) * live);\n\t\tvar target_: vec3f = mix(pos, pPhys, strength);\n\t\tif ((fr.uAsm > 0.0)) {\n\t\t\tvar s0: f32 = ((yP * 0.42) + (seed * 0.2));\n\t\t\tvar sA: f32 = clamp(((((fr.uAsm * 1.4) - s0)) / 0.55), 0.0, 1.0);\n\t\t\tvar eA: f32 = ((sA * sA) * ((3.0 - (2.0 * sA))));\n\t\t\tvar side: vec3f = normalize((cross((pPhys - pos), vec3f(0.0, 1.0, 0.0)) + vec3f(1e-3)));\n\t\t\ttarget_ = mix(target_, pos, eA);\n\t\t\ttarget_ += (((side * sin((eA * 3.14159))) * 0.45) * ((seed3 - 0.3)));\n\t\t\ttarget_.y += ((sin((eA * 3.14159)) * 0.5) * ((0.4 + seed)));\n\t\t}\n\t\tif (crumble) {\n\t\t\tgCrumbleLive = live;\n\t\t\tgCrumblePos = target_;\n\t\t\tgCrumbleFade = (((live * smoothstep(1.6, 5.5, pt)) * fr.uCrumble.w) * ((1.0 - clamp((fr.uAsm * 1.6), 0.0, 1.0))));\n\t\t}\n\t\tpos = target_;\n\t}\n\tif ((fr.uHandP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 12); i++) {\n\t\t\tif ((f32(i) >= fr.uHandP.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tvar hd: vec3f = (pos - fr.uHand[i].xyz);\n\t\t\tvar r: f32 = fr.uHandP.y;\n\t\t\tvar d2: f32 = dot(hd, hd);\n\t\t\tif ((d2 < (r * r))) {\n\t\t\t\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\t\t\t\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\t\t\t\tvar hs: f32 = fr.uHand[i].w;\n\t\t\t\tif ((hs > 1.5)) {\n\t\t\t\t\ths -= 2.0;\n\t\t\t\t\tvar a: f32 = (((f * hs) * fr.uHandP.x) * 2.6);\n\t\t\t\t\tvar ca: f32 = cos(a);\n\t\t\t\t\tvar sa: f32 = sin(a);\n\t\t\t\t\tvar q: vec2f = (pos.xz - fr.uHand[i].xz);\n\t\t\t\t\t{ let _sw23 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw23.x, pos.y, _sw23.y); }\n\t\t\t\t\tpos.y += (((f * hs) * fr.uHandP.x) * 0.12);\n\t\t\t\t} else {\n\t\t\t\t\tpos += ((((normalize((hd + vec3f(1e-3))) * f) * hs) * fr.uHandP.x) * 0.75);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tif (((fr.uMouseOn > 0.5) && (fr.uCursor.x > 0.001))) {\n\t\tvar tm: vec3f = (pos - fr.uMouse);\n\t\tvar r2: f32 = (fr.uCursor.y * fr.uCursor.y);\n\t\tvar d2: f32 = dot(tm, tm);\n\t\tif ((d2 < r2)) {\n\t\t\tvar f: f32 = (1.0 - (d2 / r2));\n\t\t\tif ((fr.uCursor.z > 1.5)) {\n\t\t\t\tvar vax: vec3f = normalize((vec3f(fr.modelViewMatrix[0][2], fr.modelViewMatrix[1][2], fr.modelViewMatrix[2][2]) + vec3f(1e-5)));\n\t\t\t\tvar ca: f32 = (((f * f) * fr.uCursor.x) * 2.2);\n\t\t\t\tvar cc: f32 = cos(ca);\n\t\t\t\tvar cs: f32 = sin(ca);\n\t\t\t\tpos = (((fr.uMouse + (tm * cc)) + (cross(vax, tm) * cs)) + ((vax * dot(vax, tm)) * ((1.0 - cc))));\n\t\t\t} else {\n\t\t\t\tpos += (((((normalize((tm + vec3f(1e-3))) * f) * f) * fr.uCursor.x) * 0.6) * fr.uCursor.z);\n\t\t\t}\n\t\t}\n\t}\n\treturn pos;\n}\n\nfn main_() {\n\tvar bA: vec3f;\n\tvar bB: vec3f;\n\tvar mA: f32;\n\tvar mB: f32;\n\tgDepth = aDepth;\n\tgNormal = vec3f(0.0);\n\tvar pA: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &bA, &mA);\n\tgDepth = aDepthB;\n\tvar pB: vec3f = fxDisplace(aOriginB, aTargetB, aIdxB, &bB, &mB);\n\tvar rv: bool = (fr.uScope.y > 1.5);\n\tvar cm: f32 = select(fr.uScope.y, (fr.uScope.y - 2.0), rv);\n\tvar sp: f32 = select(aSeg, (1.0 - aSeg), rv);\n\tif ((fr.uScopeP.w > 1.5)) {\n\t\tsp = fract((sp * fr.uScopeP.w));\n\t}\n\tvar age: f32 = (fr.uScope.z - sp);\n\tvar lit: f32 = select(((select(exp(((-age * 4.0) / max(fr.uScope.w, 0.02))), 1.0, (cm < 0.5))) * fr.uScopeP.y), 0.0, ((age < 0.0) || (aSeg < 0.0)));\n\tvA = ((((lit * step(fr.uScopeP.z, sp)) * fr.uScope.x) * min(1.0, (fr.uScope.x * 2.0))) * fr.uScopeLB);\n\tvC = (fr.uScopeC * ((1.0 + ((exp((-max(age, 0.0) * 45.0)) * fr.uScopeQ.z) * 2.0))));\n\tvSide = aSide;\n\tvar mvp: mat4x4f = (fr.projectionMatrix * fr.modelViewMatrix);\n\tvar cA: vec4f = (mvp * vec4f(pA, 1.0));\n\tvar cB: vec4f = (mvp * vec4f(pB, 1.0));\n\tvar sA: vec2f = (cA.xy / cA.w);\n\tvar sB: vec2f = (cB.xy / cB.w);\n\tvar dir: vec2f = (((sB - sA)) * vec2f((fr.uRes.x / fr.uRes.y), 1.0));\n\tvar dl: f32 = length(dir);\n\tdir = select(vec2f(1.0, 0.0), (dir / dl), (dl > 1e-5));\n\tvar nrm: vec2f = (vec2f(-dir.y, dir.x) * vec2f((fr.uRes.y / fr.uRes.x), 1.0));\n\tvar c: vec4f = mix(cA, cB, aEnd);\n\t{ let _sw24 = (c.xy + ((((nrm * aSide) * ((fr.uScopeW + 1.0))) / fr.uRes.y) * c.w)); c = vec4f(_sw24.x, _sw24.y, c.z, c.w); }\n\tgl_Position = c;\n}\n\n\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3u) {\n\tlet i = gid.x;\n\tlet count = arrayLength(&inS0);\n\tif (i >= count) { return; }\n\tlet s0 = inS0[i];\n\tlet s1 = inS1[i];\n\tlet s2 = inS2[i];\n\tlet s3 = inS3[i];\n\tlet s4 = inS4[i];\n\taOrigin = s0.xyz;\n\taTarget = s1.xyz;\n\taIdx = s0.w;\n\taOriginB = s2.xyz;\n\taTargetB = s3.xyz;\n\taIdxB = s1.w;\n\taDepth = s2.w;\n\taDepthB = s3.w;\n\taEnd = s4.x;\n\taSide = s4.y;\n\taSeg = s4.z;\n\tmain_();\n\toutClip[i] = gl_Position;\n\toutV0[i] = vec4f(vC, vA);\n\toutV1[i] = vec4f(vSide, 0.0, 0.0, 0.0);\n}\n",
-"render": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> outClip: array<vec4f>;\n@group(0) @binding(2) var<storage, read> outV0: array<vec4f>;\n@group(0) @binding(3) var<storage, read> outV1: array<vec4f>;\n@group(0) @binding(4) var atlasTex: texture_2d<f32>;\n@group(0) @binding(5) var linSamp: sampler;\n\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vSide: f32;\nvar<private> gl_FragColor: vec4f;\n\nfn frag_main_() {\n\tvar edge: f32 = (1.0 - smoothstep(0.35, 1.0, abs(vSide)));\n\tgl_FragColor = vec4f((vC * ((vA * edge))), (vA * edge));\n}\n\n\n\nfn toneNeutral(c0: vec3f, exposure: f32) -> vec3f {\n\tlet startCompression = 0.8 - 0.04;\n\tlet desaturation = 0.15;\n\tvar color = c0 * exposure;\n\tlet x = min(color.r, min(color.g, color.b));\n\tlet offset = select(0.04, x - 6.25 * x * x, x < 0.08);\n\tcolor = color - offset;\n\tlet peak = max(color.r, max(color.g, color.b));\n\tif (peak < startCompression) { return color; }\n\tlet d = 1.0 - startCompression;\n\tlet newPeak = 1.0 - d * d / (peak + d - startCompression);\n\tcolor = color * (newPeak / peak);\n\tlet g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);\n\treturn mix(color, vec3f(newPeak), g);\n}\nfn rrtAndOdtFit(v: vec3f) -> vec3f {\n\tlet a = v * (v + 0.0245786) - 0.000090537;\n\tlet b = v * (0.983729 * v + 0.4329510) + 0.238081;\n\treturn a / b;\n}\nfn toneAces(c0: vec3f, exposure: f32) -> vec3f {\n\tlet inM = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));\n\tlet outM = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));\n\tvar color = c0 * (exposure / 0.6);\n\tcolor = inM * color;\n\tcolor = rrtAndOdtFit(color);\n\tcolor = outM * color;\n\treturn saturate(color);\n}\nfn agxContrast(x: vec3f) -> vec3f {\n\tlet x2 = x * x;\n\tlet x4 = x2 * x2;\n\treturn 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n}\nfn toneAgx(c0: vec3f, exposure: f32) -> vec3f {\n\tlet rec2020ToSrgb = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));\n\tlet srgbToRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));\n\tlet inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));\n\tlet outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));\n\tlet minEv = -12.47393;\n\tlet maxEv = 4.026069;\n\tvar color = c0 * exposure;\n\tcolor = srgbToRec2020 * color;\n\tcolor = inset * color;\n\tcolor = max(color, vec3f(1e-10));\n\tcolor = log2(color);\n\tcolor = (color - minEv) / (maxEv - minEv);\n\tcolor = clamp(color, vec3f(0.0), vec3f(1.0));\n\tcolor = agxContrast(color);\n\tcolor = outset * color;\n\tcolor = pow(max(vec3f(0.0), color), vec3f(2.2));\n\tcolor = rec2020ToSrgb * color;\n\treturn clamp(color, vec3f(0.0), vec3f(1.0));\n}\nfn toneMap(c: vec3f, exposure: f32, mode: f32) -> vec3f {\n\tif (mode < 0.5) { return c; }\n\tif (mode < 1.5) { return toneNeutral(c, exposure); }\n\tif (mode < 2.5) { return toneAces(c, exposure); }\n\treturn toneAgx(c, exposure);\n}\nfn linearToSrgb(v: vec3f) -> vec3f {\n\treturn select(pow(v, vec3f(0.41666)) * 1.055 - vec3f(0.055), v * 12.92, v <= vec3f(0.0031308));\n}\n\nstruct VOut {\n\t@builtin(position) clip: vec4f,\n\t@location(0) v0: vec4f,\n\t@location(1) v1: vec4f,\n}\n\n@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> VOut {\n\tvar clip = outClip[vi];\n\tclip.z = (clip.z + clip.w) * 0.5;\n\tvar o: VOut;\n\to.clip = clip;\n\to.v0 = outV0[vi];\n\to.v1 = outV1[vi];\n\treturn o;\n}\n\nfn setup_in(in: VOut) {\n\tvC = in.v0.xyz;\n\tvA = in.v0.w;\n\tvSide = in.v1.x;\n}\n\n@fragment\nfn fs(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn vec4f(linearToSrgb(toneMap(gl_FragColor.rgb, fr.uExposure, fr.uTone)), gl_FragColor.a);\n}\n\n@fragment\nfn fs_raw(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn gl_FragColor;\n}\n",
+"compute": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\tuSplat: vec4f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> inS0: array<vec4f>;\n@group(0) @binding(2) var<storage, read> inS1: array<vec4f>;\n@group(0) @binding(3) var<storage, read> inS2: array<vec4f>;\n@group(0) @binding(4) var<storage, read> inS3: array<vec4f>;\n@group(0) @binding(5) var<storage, read> inS4: array<vec4f>;\n@group(0) @binding(9) var<storage, read_write> outClip: array<vec4f>;\n@group(0) @binding(10) var<storage, read_write> outV0: array<vec4f>;\n@group(0) @binding(11) var<storage, read_write> outV1: array<vec4f>;\n@group(0) @binding(12) var specTex: texture_2d<f32>;\n@group(0) @binding(13) var linSamp: sampler;\n@group(0) @binding(14) var pieceTex: texture_2d<f32>;\n@group(0) @binding(15) var frTex: texture_2d_array<f32>;\n@group(0) @binding(16) var heroTex: texture_2d<f32>;\n@group(0) @binding(17) var scrTex: texture_2d<f32>;\n@group(0) @binding(18) var scrDep: texture_2d<f32>;\n@group(0) @binding(19) var scrMTex: texture_2d<f32>;\n@group(0) @binding(20) var slitTex: texture_2d_array<f32>;\n@group(0) @binding(21) var sortTex: texture_2d<f32>;\n@group(0) @binding(22) var experimentField: texture_2d<f32>;\n@group(0) @binding(23) var experimentShapes: texture_2d<f32>;\n@group(0) @binding(24) var splatTex: texture_2d<f32>;\n\nvar<private> aOrigin: vec3f;\nvar<private> aTarget: vec3f;\nvar<private> aIdx: f32;\nvar<private> aOriginB: vec3f;\nvar<private> aTargetB: vec3f;\nvar<private> aIdxB: f32;\nvar<private> aDepth: f32;\nvar<private> aDepthB: f32;\nvar<private> aEnd: f32;\nvar<private> aSide: f32;\nvar<private> aSeg: f32;\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vSide: f32;\nvar<private> gl_Position: vec4f;\n\nfn glsl_mod_f(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }\n\nvar<private> gGl: f32 = 0.0;\nvar<private> gCh: f32 = -1.0;\nvar<private> gDrop: f32 = 0.0;\nvar<private> gGrow: f32 = 1.0;\nvar<private> gGrowE: f32 = 0.0;\nvar<private> gBurst: f32 = 0.0;\nvar<private> gScopeG: f32 = 0.0;\nvar<private> gScopeT: f32 = 0.0;\nvar<private> gScopeD: f32 = 0.0;\nvar<private> gDepth: f32 = 0.5;\nvar<private> gMorphLT: f32 = 1.0;\nvar<private> gCrumbleLive: f32 = 0.0;\nvar<private> gCrumbleFade: f32 = 0.0;\nvar<private> gCrumblePos: vec3f = vec3f(0.0);\nvar<private> gDisK: f32 = 0.0;\nvar<private> gDepthG: f32 = 0.0;\nvar<private> gNormal: vec3f = vec3f(0.0);\nvar<private> gLum: f32 = 0.5;\nvar<private> gHypW: f32 = 0.0;\nvar<private> gHypF: f32 = 0.0;\nvar<private> gChN: f32 = 0.0;\n\nfn mod289_vec3(x_in: vec3f) -> vec3f {\n\tvar x: vec3f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn mod289_vec4(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn (x - (floor((x * ((1.0 / 289.0)))) * 289.0));\n}\n\nfn permute(x_in: vec4f) -> vec4f {\n\tvar x: vec4f = x_in;\n\treturn mod289_vec4((((((x * 34.0)) + 1.0)) * x));\n}\n\nfn taylorInvSqrt(r_in: vec4f) -> vec4f {\n\tvar r: vec4f = r_in;\n\treturn (1.79284291400159 - (0.85373472095314 * r));\n}\n\nfn snoise(v_in: vec3f) -> f32 {\n\tvar v: vec3f = v_in;\n\tconst C: vec2f = vec2f((1.0 / 6.0), (1.0 / 3.0));\n\tconst D: vec4f = vec4f(0.0, 0.5, 1.0, 2.0);\n\tvar i: vec3f = floor((v + dot(v, C.yyy)));\n\tvar x0: vec3f = ((v - i) + dot(i, C.xxx));\n\tvar g: vec3f = step(x0.yzx, x0.xyz);\n\tvar l: vec3f = (1.0 - g);\n\tvar i1: vec3f = min(g.xyz, l.zxy);\n\tvar i2: vec3f = max(g.xyz, l.zxy);\n\tvar x1: vec3f = ((x0 - i1) + C.xxx);\n\tvar x2: vec3f = ((x0 - i2) + C.yyy);\n\tvar x3: vec3f = (x0 - D.yyy);\n\ti = mod289_vec3(i);\n\tvar p: vec4f = permute(((permute(((permute((i.z + vec4f(0.0, i1.z, i2.z, 1.0))) + i.y) + vec4f(0.0, i1.y, i2.y, 1.0))) + i.x) + vec4f(0.0, i1.x, i2.x, 1.0)));\n\tvar n_: f32 = 0.142857142857;\n\tvar ns: vec3f = ((n_ * D.wyz) - D.xzx);\n\tvar j: vec4f = (p - (49.0 * floor(((p * ns.z) * ns.z))));\n\tvar x_: vec4f = floor((j * ns.z));\n\tvar y_: vec4f = floor((j - (7.0 * x_)));\n\tvar x: vec4f = ((x_ * ns.x) + ns.yyyy);\n\tvar y: vec4f = ((y_ * ns.x) + ns.yyyy);\n\tvar h: vec4f = ((1.0 - abs(x)) - abs(y));\n\tvar b0: vec4f = vec4f(x.xy, y.xy);\n\tvar b1: vec4f = vec4f(x.zw, y.zw);\n\tvar s0: vec4f = ((floor(b0) * 2.0) + 1.0);\n\tvar s1: vec4f = ((floor(b1) * 2.0) + 1.0);\n\tvar sh: vec4f = -step(h, vec4f(0.0));\n\tvar a0: vec4f = (b0.xzyw + (s0.xzyw * sh.xxyy));\n\tvar a1: vec4f = (b1.xzyw + (s1.xzyw * sh.zzww));\n\tvar p0: vec3f = vec3f(a0.xy, h.x);\n\tvar p1: vec3f = vec3f(a0.zw, h.y);\n\tvar p2: vec3f = vec3f(a1.xy, h.z);\n\tvar p3: vec3f = vec3f(a1.zw, h.w);\n\tvar norm: vec4f = taylorInvSqrt(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));\n\tp0 *= vec3f(norm.x);\n\tp1 *= vec3f(norm.y);\n\tp2 *= vec3f(norm.z);\n\tp3 *= vec3f(norm.w);\n\tvar m: vec4f = max((0.6 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3))), vec4f(0.0));\n\tm = (m * m);\n\treturn (42.0 * dot((m * m), vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3))));\n}\n\nfn curlNoise(p_in: vec3f) -> vec3f {\n\tvar p: vec3f = p_in;\n\tconst e: f32 = 0.08;\n\tvar n1: f32 = snoise((p + vec3f(e, 0.0, 0.0)));\n\tvar n2: f32 = snoise((p - vec3f(e, 0.0, 0.0)));\n\tvar n3: f32 = snoise((p + vec3f(0.0, e, 0.0)));\n\tvar n4: f32 = snoise((p - vec3f(0.0, e, 0.0)));\n\tvar n5: f32 = snoise((p + vec3f(0.0, 0.0, e)));\n\tvar n6: f32 = snoise((p - vec3f(0.0, 0.0, e)));\n\treturn normalize((vec3f((((n4 - n3)) - ((n6 - n5))), (((n6 - n5)) - ((n2 - n1))), (((n2 - n1)) - ((n4 - n3)))) + 1e-5));\n}\n\nfn hash11(p_in: f32) -> f32 {\n\tvar p: f32 = p_in;\n\treturn fract((sin((p * 127.1)) * 43758.5453));\n}\n\nfn hit2(b_in: bool) -> f32 {\n\tvar b: bool = b_in;\n\treturn select(0.0, 1.0, b);\n}\n\nfn contactAt(c_in: vec3f, st_in: f32, base_in: vec3f, rad_in: vec3f, pos: ptr<function, vec3f>) {\n\tvar c: vec3f = c_in;\n\tvar st: f32 = st_in;\n\tvar base: vec3f = base_in;\n\tvar rad: vec3f = rad_in;\n\tvar dd: vec3f = (base - c);\n\tvar r: f32 = fr.uContact.y;\n\tvar d2: f32 = dot(dd, dd);\n\tif (((d2 >= (r * r)) || (st < 0.001))) {\n\t\treturn;\n\t}\n\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\tvar k: f32 = ((f * st) * fr.uContact.x);\n\tif ((fr.uContact.z < 0.5)) {\n\t\t(*pos) += ((rad * k) * 0.4);\n\t} else if ((fr.uContact.z < 1.5)) {\n\t\tvar ax: vec3f = normalize((c + vec3f(1e-4)));\n\t\tvar a: f32 = (k * 2.4);\n\t\tvar q: vec3f = ((*pos) - c);\n\t\t(*pos) = (((c + (q * cos(a))) + (cross(ax, q) * sin(a))) + ((ax * dot(ax, q)) * ((1.0 - cos(a)))));\n\t} else if ((fr.uContact.z < 2.5)) {\n\t\t(*pos) -= ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 3.5)) {\n\t\t(*pos) += ((normalize((dd + vec3f(1e-4))) * k) * 0.3);\n\t} else if ((fr.uContact.z < 4.5)) {\n\t\t(*pos) += (((rad * sin(((length(dd) * 20.0) - (fr.uTime * 6.0)))) * k) * 0.14);\n\t} else if ((fr.uContact.z < 5.5)) {\n\t\tvar hh: f32 = fract((sin(dot(base.xz, vec2f(12.9898, 78.233))) * 43758.5453));\n\t\t(*pos).y -= (((k * k) * 0.55) * ((0.6 + (0.8 * hh))));\n\t\t{ let _sw0 = ((*pos).xz + vec2f(((((hh - 0.5)) * k) * 0.06))); (*pos) = vec3f(_sw0.x, (*pos).y, _sw0.y); }\n\t} else if ((fr.uContact.z < 6.5)) {\n\t\t(*pos) += ((curlNoise(((base * 3.0) + (fr.uTime * 0.8))) * k) * 0.45);\n\t}\n}\n\nfn contactK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar m: f32 = 0.0;\n\tvar r: f32 = (fr.uContact.y * ((1.0 + (0.12 * sin((fr.uTime * 4.0))))));\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uTrk[i].w));\n\t\t}\n\t}\n\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uImp[i].xyz);\n\t\tif ((d < r)) {\n\t\t\tm = max(m, (((1.0 - (d / r))) * fr.uImp[i].w));\n\t\t}\n\t}\n\treturn clamp((m * fr.uContact.x), 0.0, 1.0);\n}\n\nfn markK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif (((fr.uMark.x < 0.5) || (fr.uContact.w < 0.5))) {\n\t\treturn 0.0;\n\t}\n\tvar m: f32 = 0.0;\n\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\tbreak;\n\t\t}\n\t\tvar d: f32 = distance(b, fr.uTrk[i].xyz);\n\t\tif ((d < fr.uMark.y)) {\n\t\t\tm = max(m, (1.0 - (d / fr.uMark.y)));\n\t\t}\n\t}\n\treturn (((m * m) * ((3.0 - (2.0 * m)))) * fr.uMark.z);\n}\n\nfn hueRot(c_in: vec3f, a_in: f32) -> vec3f {\n\tvar c: vec3f = c_in;\n\tvar a: f32 = a_in;\n\tvar k: vec3f = vec3f(0.57735);\n\treturn (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));\n}\n\nfn sliceK(b_in: vec3f) -> f32 {\n\tvar b: vec3f = b_in;\n\tif ((fr.uSlice.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);\n\tvar nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));\n\tvar c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));\n\tvar v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);\n\tvar coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);\n\treturn (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);\n}\n\nfn disK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tif ((fr.uDis.x < 0.001)) {\n\t\treturn 0.0;\n\t}\n\tvar st: f32 = fr.uDisP.x;\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif (((st > 2.5) && (st < 3.5))) {\n\t\ty01 = (floor(((y01 * 12.0) + 0.001)) / 12.0);\n\t}\n\tvar h: f32 = select(hash11((idx * 37.3)), hash11((floor((idx * 1800.0)) * 0.731)), (((st > 3.5) && (st < 4.5))));\n\tvar jit: f32 = select(select(select(select(select(select(select(0.1, 0.12, (st < 6.5)), 0.18, (st < 5.5)), 0.3, (st < 4.5)), 0.0, (st < 3.5)), 0.03, (st < 2.5)), 0.28, (st < 1.5)), 0.16, (st < 0.5));\n\tvar m: f32 = fr.uDis.y;\n\tvar still: bool = (fr.uAnimN < 0.5);\n\tvar ord: f32;\n\tif ((m < 0.5)) {\n\t\tord = (1.0 - y01);\n\t} else if ((m < 1.5)) {\n\t\tord = select(hash11((idx * 13.7)), ((snoise((b * 1.7)) * 0.5) + 0.5), still);\n\t} else if ((m < 2.5)) {\n\t\tord = y01;\n\t} else if ((m < 3.5)) {\n\t\tord = select(y01, clamp(((((b.x - fr.uCen.x)) * 0.3) + 0.5), 0.0, 1.0), still);\n\t} else {\n\t\tvar r01: f32 = clamp((length((b - fr.uCen)) / max((((fr.uYR.y - fr.uYR.x)) * 0.6), 0.3)), 0.0, 1.0);\n\t\tord = select((1.0 - r01), r01, (m < 4.5));\n\t}\n\tord = ((ord * ((1.0 - jit))) + (h * jit));\n\tvar w: f32 = max(fr.uDisQ.x, 0.06);\n\tif (((st > 1.5) && (st < 2.5))) {\n\t\tw *= 0.45;\n\t}\n\treturn clamp(((((fr.uDis.x * ((1.0 + w))) - ord)) / w), 0.0, 1.0);\n}\n\nfn growK(b_in: vec3f, idx_in: f32) -> f32 {\n\tvar b: vec3f = b_in;\n\tvar idx: f32 = idx_in;\n\tvar S: f32 = max((fr.uYR.y - fr.uYR.x), 0.5);\n\tvar y01: f32 = clamp((((b.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tvar d: f32;\n\tif ((fr.uGrow.y < 0.5)) {\n\t\td = ((y01 * 0.8) + (clamp((length((b.xz - fr.uCen.xz)) / S), 0.0, 1.0) * 0.2));\n\t} else if ((fr.uGrow.y < 1.5)) {\n\t\td = clamp((distance(b, fr.uGrowSeed) / ((S * 1.5))), 0.0, 1.0);\n\t} else {\n\t\td = clamp((length((b - fr.uCen)) / ((S * 0.7))), 0.0, 1.0);\n\t}\n\tvar nz: f32 = select(hash11((floor((idx * 700.0)) * 0.37)), ((snoise(((b * 3.0) + 7.0)) * 0.5) + 0.5), (fr.uAnimN < 0.5));\n\td = clamp(((d + ((((nz - 0.5)) * 0.45) * fr.uGrow.z)) + (((hash11((idx * 9.1)) - 0.5)) * 0.03)), 0.0, 1.0);\n\tvar w: f32 = max(fr.uGrow.w, 0.04);\n\treturn clamp(((((fr.uGrow.x * ((1.0 + w))) - d)) / w), 0.0, 1.0);\n}\n\nfn morphLocal(A_in: vec3f, B_in: vec3f, idx_in: f32) -> f32 {\n\tvar A: vec3f = A_in;\n\tvar B: vec3f = B_in;\n\tvar idx: f32 = idx_in;\n\tvar h: f32 = hash11((idx * 3.17));\n\tvar msty: i32 = i32((fr.uMorphS.x + 0.5));\n\tif ((msty == 15)) {\n\t\tvar p: vec3f = ((((A + B)) * 0.5) - fr.uCen);\n\t\tvar freq: f32 = (4.0 + (fr.uMorphS.z * 4.0));\n\t\tvar band: f32 = ((sin(((((p.x + (p.z * 0.47))) * freq) + sin((p.y * 4.0)))) * 0.56) + (sin((((p.y - (p.z * 0.38))) * ((freq * 0.78)))) * 0.44));\n\t\tvar edge: f32 = (0.5 + (band * 0.40));\n\t\treturn smoothstep((edge - 0.034), (edge + 0.034), fr.uMorph);\n\t}\n\tif ((msty == 8)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t}\n\tif ((msty == 13)) {\n\t\th = hash11(dot(floor((((A - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t}\n\tvar ord: f32 = h;\n\tvar so: i32 = i32((fr.uMorphO.x + 0.5));\n\tvar yN: f32 = clamp((((A.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\tif ((so == 1)) {\n\t\tord = ((yN * 0.85) + (h * 0.15));\n\t} else if ((so == 2)) {\n\t\tord = ((((1.0 - yN)) * 0.85) + (h * 0.15));\n\t} else if ((so == 3)) {\n\t\tord = ((clamp((length(A) / 1.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 4)) {\n\t\tord = ((clamp((((A.x + 1.2)) / 2.4), 0.0, 1.0) * 0.85) + (h * 0.15));\n\t} else if ((so == 5)) {\n\t\tord = ((((1.0 - gDepth)) * 0.85) + (h * 0.15));\n\t} else if ((so == 6)) {\n\t\tord = ((gDepth * 0.85) + (h * 0.15));\n\t}\n\tif ((msty == 10)) {\n\t\tord = ((((1.0 - gDepth)) * 0.8) + (h * 0.2));\n\t}\n\tif ((msty == 11)) {\n\t\tord = ((clamp((((B.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0) * 0.92) + (h * 0.08));\n\t}\n\tvar sg: f32 = fr.uMorphS.z;\n\treturn clamp(((fr.uMorph * ((1.0 + sg))) - (ord * sg)), 0.0, 1.0);\n}\n\nfn morphEase(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar e: i32 = i32((fr.uMorphO.y + 0.5));\n\tif ((e == 1)) {\n\t\treturn (((x * x) * x) * (((x * (((x * 6.0) - 15.0))) + 10.0)));\n\t}\n\tif ((e == 2)) {\n\t\tvar c1: f32 = 1.70158;\n\t\tvar y: f32 = (x - 1.0);\n\t\treturn ((1.0 + (((((c1 + 1.0)) * y) * y) * y)) + ((c1 * y) * y));\n\t}\n\treturn ((x * x) * ((3.0 - (2.0 * x))));\n}\n\nfn frDec(a_in: f32) -> f32 {\n\tvar a: f32 = a_in;\n\tif ((fr.uFr8.x < 0.5)) {\n\t\treturn a;\n\t}\n\treturn (glsl_mod_f(floor(((a * 255.0) + 0.5)), 128.0) / 127.0);\n}\n\nfn frPlace(lay_in: f32, k_in: f32, n_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar lay: f32 = lay_in;\n\tvar k: f32 = k_in;\n\tvar n: f32 = n_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar t: f32 = select(0.5, (k / ((n - 1.0))), (n > 1.0));\n\tvar W: f32 = fr.uFr2.z;\n\tvar H: f32 = fr.uFr2.w;\n\tvar depth: f32 = fr.uFr3.x;\n\t(*nrm) = vec3f(0.0, 0.0, 1.0);\n\tif (((lay > 0.5) && (lay < 1.5))) {\n\t\tvar gx: f32 = ceil(sqrt((n * ((W / H)))));\n\t\tvar gy: f32 = ceil((n / gx));\n\t\tvar s: f32 = min((2.4 / ((gx * W))), (2.4 / ((gy * H))));\n\t\tvar cx: f32 = glsl_mod_f(k, gx);\n\t\tvar cy: f32 = floor((k / gx));\n\t\treturn vec3f(((((((cx - (((gx - 1.0)) * 0.5))) * W) * s) * 1.04) + ((u * W) * s)), (((((((((gy - 1.0)) * 0.5) - cy)) * H) * s) * 1.04) + ((v * H) * s)), 0.0);\n\t}\n\tvar ad: f32 = (k - fr.uFr4.x);\n\tif ((lay > 4.5)) {\n\t\tvar R: f32 = 2.4;\n\t\tvar sc: f32 = mix(1.0, 0.7, min(abs(ad), 1.0));\n\t\tvar da: f32 = min(((W * 0.6) / R), (2.2 / max(1.0, (((n - 1.0)) * 0.5))));\n\t\tvar a: f32 = (sign(ad) * (((min(abs(ad), 1.0) * (((W * 0.86) / R))) + (max((abs(ad) - 1.0), 0.0) * da))));\n\t\t(*nrm) = vec3f(sin(a), 0.0, cos(a));\n\t\treturn ((vec3f((R * sin(a)), 0.0, ((R * cos(a)) - R)) + (((vec3f(cos(a), 0.0, -sin(a)) * u) * W) * sc)) + vec3f(0.0, ((v * H) * sc), 0.0));\n\t}\n\tif ((lay > 3.5)) {\n\t\tvar age: f32 = max(0.0, -ad);\n\t\treturn vec3f(((u * W) + (fr.uFr8.y * age)), ((v * H) + (fr.uFr8.z * age)), (-fr.uFr9.z * age));\n\t}\n\tif (((lay > 1.5) && (lay < 2.5))) {\n\t\tvar sc: f32 = 0.5;\n\t\tvar aa: f32 = abs(ad);\n\t\tvar c1: f32 = ((W * 0.54) + ((W * sc) * 0.53));\n\t\tvar c: f32 = select((c1 + (((((aa - 1.0)) * W) * sc) * 1.06)), (aa * c1), (aa < 1.0));\n\t\tvar s: f32 = mix(1.0, sc, min(aa, 1.0));\n\t\treturn vec3f(((sign(ad) * c) + ((u * W) * s)), ((v * H) * s), 0.0);\n\t}\n\tvar dz: f32 = select(1.0, -1.0, (((fr.uFr4.y > 0.5) && (fr.uFr4.y < 1.5))));\n\tvar kz: f32 = k;\n\tvar cen: f32 = select(fr.uFr4.x, (((n - 1.0)) * 0.5), (fr.uFr6.y > 0.5));\n\tvar ts: f32 = select(1.0, (1.0 - (0.72 * clamp((max(-ad, 0.0) / max((n - 1.0), 1.0)), 0.0, 1.0))), (lay > 2.5));\n\treturn vec3f(((u * W) * ts), ((v * H) * ts), (((((kz - cen)) * depth) / max((n - 1.0), 1.0)) * dz));\n}\n\nfn frMix(k_in: f32, u_in: f32, v_in: f32, nrm: ptr<function, vec3f>) -> vec3f {\n\tvar k: f32 = k_in;\n\tvar u: f32 = u_in;\n\tvar v: f32 = v_in;\n\tvar nA: vec3f;\n\tvar nB: vec3f;\n\tvar pA: vec3f = frPlace(fr.uFr3.y, k, fr.uFr.y, u, v, &nA);\n\tif ((fr.uFr3.w > 0.0001)) {\n\t\tvar pB: vec3f = frPlace(fr.uFr3.z, k, fr.uFr.y, u, v, &nB);\n\t\tvar m: f32 = ((fr.uFr3.w * fr.uFr3.w) * ((3.0 - (2.0 * fr.uFr3.w))));\n\t\t(*nrm) = normalize(mix(nA, nB, m));\n\t\treturn mix(pA, pB, m);\n\t}\n\t(*nrm) = nA;\n\treturn pA;\n}\n\nfn frBlockPos(aIdx_in: f32, nrm: ptr<function, vec3f>, kk: ptr<function, f32>, cell: ptr<function, vec2f>) -> vec3f {\n\tvar aIdx: f32 = aIdx_in;\n\tvar ip: f32 = floor(((aIdx * fr.uFr.w) + 0.5));\n\tvar k: f32 = floor((ip / fr.uFr.z));\n\tvar loc: f32 = (ip - (k * fr.uFr.z));\n\tvar ci: f32 = glsl_mod_f(loc, fr.uFr2.x);\n\tvar cj: f32 = floor((loc / fr.uFr2.x));\n\t(*kk) = k;\n\t(*cell) = vec2f(ci, cj);\n\tvar jt: vec2f = (vec2f(fract((sin((k * 12.9898)) * 43758.5453)), fract((sin(((k * 78.233) + 1.7)) * 24634.6345))) - 0.5);\n\treturn frMix(k, (((((ci + 0.5) + (jt.x * 0.9))) / fr.uFr2.x) - 0.5), (0.5 - ((((cj + 0.5) + (jt.y * 0.9))) / fr.uFr2.y)), nrm);\n}\n\nfn frShow(k_in: f32, tcol: ptr<function, vec3f>) -> vec4f {\n\tvar k: f32 = k_in;\n\tvar n: f32 = fr.uFr.y;\n\tvar idx: f32 = fr.uFr4.x;\n\tvar mode: i32 = i32((fr.uFr4.y + 0.5));\n\tvar d: f32 = (k - idx);\n\tvar fw: f32 = max(2.0, (n * 0.04));\n\tvar w: f32 = 1.0;\n\tvar lift: f32 = 0.0;\n\tvar tint: f32 = 0.0;\n\t(*tcol) = fr.uP2;\n\tif ((mode == 0)) {\n\t\tvar hl: f32 = fr.uFr4.w;\n\t\tif ((hl > 0.001)) {\n\t\t\tw = ((1.0 - (0.5 * hl)) + ((((0.5 + (1.4 * hl))) * max(0.0, (1.0 - (abs(d) / 2.5)))) * hl));\n\t\t}\n\t\tif ((d < -0.5)) {\n\t\t\tw *= (0.45 + (0.55 / ((1.0 + (0.2 * (-d))))));\n\t\t}\n\t\tif (((((d > 0.5) && (fr.uFr6.y < 0.5)) && (abs((fr.uFr3.y - 2.0)) > 0.5)) && (abs((fr.uFr3.y - 5.0)) > 0.5))) {\n\t\t\tw *= select(select(1.0, 0.4, (fr.uFr5.z > 0.5)), 0.0, (fr.uFr5.z > 1.5));\n\t\t}\n\t} else if ((mode == 1)) {\n\t\tif ((d < 0.0)) {\n\t\t\tw = max(0.0, (1.0 + (d / fw)));\n\t\t}\n\t\tlift = (1.0 - w);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 2)) {\n\t\tif ((d > 0.0)) {\n\t\t\tw = (max(0.0, (1.0 - (d / fw))) * (select(0.0, 0.5, (d <= fw))));\n\t\t\tlift = (-((1.0 - w)) * 0.6);\n\t\t}\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - abs(d)))));\n\t} else if ((mode == 3)) {\n\t\tvar half_: f32 = max(3.0, (n * 0.08));\n\t\tvar ad: f32 = abs(d);\n\t\tw = select(max(0.0, (1.0 - (((ad - half_)) / fw))), 1.0, (ad <= half_));\n\t\tlift = ((((1.0 - w)) * sign((d + 0.0001))) * 0.8);\n\t\tw *= (1.0 + (0.25 * max(0.0, (1.0 - ad))));\n\t} else if ((mode == 6)) {\n\t\tvar age: f32 = max(0.0, -d);\n\t\tvar a: f32 = clamp((age / max(1.0, fr.uFr9.w)), 0.0, 1.0);\n\t\tw = (pow((1.0 - a), (0.5 + (fr.uFr9.y * 3.0))) * smoothstep(0.15, 1.0, age));\n\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((a - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (a * 2.0)), (a < 0.5));\n\t\ttint = (fr.uFr9.x * a);\n\t} else {\n\t\tvar span: f32 = max(1.5, (n * max(0.02, fr.uFr4.z)));\n\t\tif ((mode == 4)) {\n\t\t\tvar beam: f32 = exp(((-((d / span)) * ((d / span))) * 2.0));\n\t\t\tvar after: f32 = select(0.0, (exp((d / ((span * 2.4)))) * 0.4), (d < 0.0));\n\t\t\tw = ((0.18 + (beam * 1.5)) + after);\n\t\t\ttint = min(0.85, (beam * 0.8));\n\t\t\tlift = select(0.0, -min(0.35, ((-d / n) * 1.2)), (d < 0.0));\n\t\t} else {\n\t\t\tvar age: f32 = (-d / span);\n\t\t\tif ((d > 0.0)) {\n\t\t\t\tw = 0.0;\n\t\t\t} else {\n\t\t\t\tw = (max(0.0, (exp((-age * 1.1)) * 0.9)) + (1.35 * max(0.0, (1.0 - abs(d)))));\n\t\t\t\tvar t: f32 = min(1.0, age);\n\t\t\t\t(*tcol) = select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));\n\t\t\t\ttint = (min(0.9, (0.3 + (age * 0.7))) * ((1.0 - max(0.0, (1.0 - abs(d))))));\n\t\t\t\tlift = -min(0.6, (age * 0.25));\n\t\t\t}\n\t\t}\n\t}\n\treturn vec4f(w, lift, tint, 0.0);\n}\n\nfn dzone(x_in: f32) -> f32 {\n\tvar x: f32 = x_in;\n\tvar a: f32 = abs(x);\n\treturn ((sign(x) * max((a - fr.uDepthQ.x), 0.0)) / max((1.0 - fr.uDepthQ.x), 0.25));\n}\n\nfn depthShape(b_in: vec3f) -> vec3f {\n\tvar b: vec3f = b_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar A: f32 = fr.uDepth.x;\n\tvar sp: f32 = fr.uDepth.z;\n\tvar dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));\n\tvar fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));\n\tvar dd: f32 = dzone((dn - fo));\n\tvar md: i32 = i32((fr.uDepth.y + 0.5));\n\tif ((md == 0)) {\n\t\tb.z += ((dd * A) * 1.2);\n\t} else if ((md == 1)) {\n\t\tvar N: f32 = max(2.0, floor((fr.uDepthP.x + 0.5)));\n\t\tvar x: f32 = (dn * N);\n\t\tvar dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);\n\t\tb.z += ((dzone((dq - fo)) * A) * 1.5);\n\t} else {\n\t\tvar p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));\n\t\tb.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));\n\t}\n\tvar a: f32 = ((t * sp) * 0.8);\n\t{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }\n\treturn b;\n}\n\nfn hyperWarp(p_in: vec3f, c_in: vec3f, R_in: f32, md_in: f32, a_in: f32, w4: ptr<function, f32>) -> vec3f {\n\tvar p: vec3f = p_in;\n\tvar c: vec3f = c_in;\n\tvar R: f32 = R_in;\n\tvar md: f32 = md_in;\n\tvar a: f32 = a_in;\n\tvar q: vec3f = (((p - c)) / R);\n\tvar r2: f32 = dot(q, q);\n\tvar h: vec4f = (vec4f((2.0 * q), (r2 - 1.0)) / ((r2 + 1.0)));\n\tvar ca: f32 = cos(a);\n\tvar sa: f32 = sin(a);\n\tif ((md < 0.5)) {\n\t\t{ let _sw2 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw2.x, _sw2.y); }\n\t} else if ((md < 1.5)) {\n\t\t{ let _sw3 = vec2f(((h.x * ca) - (h.y * sa)), ((h.x * sa) + (h.y * ca))); h = vec4f(_sw3.x, _sw3.y, h.z, h.w); }\n\t\t{ let _sw4 = vec2f(((h.z * ca) - (h.w * sa)), ((h.z * sa) + (h.w * ca))); h = vec4f(h.x, h.y, _sw4.x, _sw4.y); }\n\t} else if ((md < 2.5)) {\n\t\t{ let _sw5 = vec2f(((h.x * ca) - (h.w * sa)), ((h.x * sa) + (h.w * ca))); h = vec4f(_sw5.x, h.y, h.z, _sw5.y); }\n\t\tvar cb: f32 = cos((a * 0.618));\n\t\tvar sb: f32 = sin((a * 0.618));\n\t\t{ let _sw6 = vec2f(((h.y * cb) - (h.z * sb)), ((h.y * sb) + (h.z * cb))); h = vec4f(h.x, _sw6.x, _sw6.y, h.w); }\n\t} else {\n\t\tvar b: f32 = (2.4 * sin(a));\n\t\tvar cb: f32 = cos(b);\n\t\tvar sb: f32 = sin(b);\n\t\t{ let _sw7 = vec2f(((h.z * cb) - (h.w * sb)), ((h.z * sb) + (h.w * cb))); h = vec4f(h.x, h.y, _sw7.x, _sw7.y); }\n\t}\n\t(*w4) = h.w;\n\tvar o: vec3f = ((h.xyz / max((1.0 - h.w), 0.03)) * R);\n\tvar ol: f32 = length(o);\n\tvar oc: f32 = select((1.8 + ((1.0 - exp(-((ol - 1.8)))))), ol, (ol < 1.8));\n\treturn (c + (o * ((oc / max(ol, 1e-4)))));\n}\n\nfn chF(q_in: vec3f, n_in: f32, m_in: f32) -> f32 {\n\tvar q: vec3f = q_in;\n\tvar n: f32 = n_in;\n\tvar m: f32 = m_in;\n\tvar f: f32 = ((cos((n * q.x)) * cos((m * q.y))) - (cos((m * q.x)) * cos((n * q.y))));\n\tif ((fr.uFlat > 0.5)) {\n\t\treturn f;\n\t}\n\treturn ((((f + (cos((n * q.y)) * cos((m * q.z)))) - (cos((m * q.y)) * cos((n * q.z)))) + (cos((n * q.z)) * cos((m * q.x)))) - (cos((m * q.z)) * cos((n * q.x))));\n}\n\nfn chField(q_in: vec3f) -> f32 {\n\tvar q: vec3f = q_in;\n\tif ((fr.uCh.y < 0.001)) {\n\t\treturn chF(q, fr.uChA.x, fr.uChA.y);\n\t}\n\tif ((fr.uCh.y > 0.999)) {\n\t\treturn chF(q, fr.uChA.z, fr.uChA.w);\n\t}\n\treturn mix(chF(q, fr.uChA.x, fr.uChA.y), chF(q, fr.uChA.z, fr.uChA.w), fr.uCh.y);\n}\n\nfn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<function, vec3f>, maskV: ptr<function, f32>) -> vec3f {\n\tvar aOrigin: vec3f = aOrigin_in;\n\tvar aTarget: vec3f = aTarget_in;\n\tvar aIdx: f32 = aIdx_in;\n\tvar t: f32 = (fr.uTime - fr.uTOff);\n\tvar m: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t(*base) = aTarget;\n\tgMorphLT = select(1.0, morphLocal(aOrigin, aTarget, aIdx), (fr.uMorph < 0.9999));\n\tif (((fr.uFr.x > 0.5) && (fr.uMorph > 0.9999))) {\n\t\tvar fnrm: vec3f;\n\t\tvar fk: f32;\n\t\tvar fcell: vec2f;\n\t\t(*base) = frBlockPos(aIdx, &fnrm, &fk, &fcell);\n\t}\n\tif (((fr.uMorphO.w > 0.5) && (fr.uMorph < 0.9999))) {\n\t\tvar lt: f32 = gMorphLT;\n\t\tvar e: f32 = morphEase(lt);\n\t\tvar sc: f32 = fr.uMorphS.y;\n\t\tvar sty: i32 = i32((fr.uMorphS.x + 0.5));\n\t\tvar mid: vec3f = (((aOrigin + aTarget)) * 0.5);\n\t\tvar cn: vec3f = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));\n\t\tvar hA: f32 = hash11((aIdx * 5.31));\n\t\tvar hB: f32 = hash11((aIdx * 7.77));\n\t\tvar hC: f32 = hash11((aIdx * 2.13));\n\t\tvar flightK: f32 = sin((e * 3.1415926535));\n\t\tvar ctrl: vec3f = (mid + ((cn * sc) * 0.9));\n\t\tif ((sty == 3)) {\n\t\t\tctrl = (mid + ((cn * sc) * 0.3));\n\t\t}\n\t\tvar om: f32 = (1.0 - e);\n\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));\n\t\tif ((sty == 0)) {\n\t\t\tvar fq: f32 = pow(flightK, 1.2);\n\t\t\tvar tb1: vec3f = curlNoise((((*base) * 1.35) + vec3f(0.0, 0.0, (t * 0.35))));\n\t\t\tvar tb2: vec3f = curlNoise((((*base) * 3.2) - vec3f((t * 0.55), 0.0, 0.0)));\n\t\t\t(*base) += (((((tb1 * 0.5) + (tb2 * 0.18))) * sc) * fq);\n\t\t}\n\t\tif ((sty == 1)) {\n\t\t\tvar vxz: vec2f = ((*base).xz - fr.uCen.xz);\n\t\t\tvar vr: f32 = length(vxz);\n\t\t\tvar vang: f32 = ((((sin((e * 3.1415926535)) * fr.uMorphS.w) * 6.2831853) * ((0.7 + (0.3 * hash11((aIdx * 1.3)))))) * pow((1.0 / ((0.32 + vr))), 0.5));\n\t\t\tvar vcs: f32 = cos(vang);\n\t\t\tvar vsn: f32 = sin(vang);\n\t\t\tvxz = vec2f(((vxz.x * vcs) - (vxz.y * vsn)), ((vxz.x * vsn) + (vxz.y * vcs)));\n\t\t\tvxz *= vec2f((1.0 - ((0.38 * flightK) * smoothstep(0.0, 1.1, vr))));\n\t\t\t{ let _sw8 = (fr.uCen.xz + vxz); (*base) = vec3f(_sw8.x, (*base).y, _sw8.y); }\n\t\t\t(*base).y += ((((((hB - 0.3)) * 0.35) * sc) * flightK) * flightK);\n\t\t}\n\t\tif ((sty == 3)) {\n\t\t\tvar band: f32 = (smoothstep(0.0, 0.3, lt) * ((1.0 - smoothstep(0.6, 1.0, lt))));\n\t\t\tvar sq: vec3f = ((((floor(((((*base) - fr.uCen)) * 20.0)) + 0.5)) / 20.0) + fr.uCen);\n\t\t\t(*base) = mix((*base), sq, (band * 0.8));\n\t\t\t(*base) += ((((vec3f(hA, hB, hC) - 0.5)) * 0.045) * band);\n\t\t}\n\t\tif ((sty == 4)) {\n\t\t\tvar H: f32 = (((0.45 + (0.85 * hA))) * sc);\n\t\t\tvar cloud: vec3f = ((aOrigin + vec3f(0.0, H, 0.0)) + (((((cn * ((0.5 + (0.7 * hB)))) + (((vec3f(hA, hC, hB) - 0.5)) * 0.45))) * sc) * 0.8));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar u1: f32 = (1.0 - pow((1.0 - k1), 2.4));\n\t\t\tvar u2: f32 = (1.0 - pow((1.0 - k2), 2.0));\n\t\t\tvar p1: vec3f = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar p2: vec3f = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 5)) {\n\t\t\tvar fl5: f32 = (fr.uYR.x - 0.02);\n\t\t\tvar R5: f32 = (0.55 + (0.35 * sc));\n\t\t\tvar an5: f32 = (hA * 6.2831853);\n\t\t\tvar rr5: f32 = (sqrt(hB) * R5);\n\t\t\tvar hh5: f32 = ((pow(max(0.0, (1.0 - (rr5 / R5))), 0.85) * 0.85) * ((0.7 + (0.3 * hC))));\n\t\t\tvar heap: vec3f = vec3f((fr.uCen.x + (cos(an5) * rr5)), (fl5 + hh5), (fr.uCen.z + (sin(an5) * rr5)));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar fall: f32 = (k1 * k1);\n\t\t\tvar slide: f32 = (1.0 - pow((1.0 - k1), 2.0));\n\t\t\tvar p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));\n\t\t\t{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }\n\t\t\tvar gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tvar p2: vec3f = mix(heap, aTarget, gr);\n\t\t\tp2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));\n\t\t\tp2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 2)) {\n\t\t\tvar fl: f32 = (fr.uYR.x - 0.04);\n\t\t\tvar h1: f32 = hA;\n\t\t\tvar h2: f32 = hB;\n\t\t\tvar h3: f32 = hC;\n\t\t\tvar dx: vec3f = normalize(((vec3f(aOrigin.x, 0.0, aOrigin.z) + (vec3f((h1 - 0.5), 0.0, (h2 - 0.5)) * 0.9)) + vec3f(1e-3, 0.0, 0.0)));\n\t\t\tvar spd: f32 = (((0.35 + (h3 * 1.1))) * sc);\n\t\t\tvar vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);\n\t\t\tvar te: f32 = clamp((lt / 0.45), 0.0, 1.0);\n\t\t\tvar tau: f32 = (te * 1.6);\n\t\t\tvar gy: f32 = (fl + (h1 * 0.03));\n\t\t\tvar pl: vec3f = aOrigin;\n\t\t\t{ let _sw10 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw10.x, pl.y, _sw10.y); }\n\t\t\tpl.y = gy;\n\t\t\tvar pf: vec3f = aOrigin;\n\t\t\t{ let _sw11 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw11.x, pf.y, _sw11.y); }\n\t\t\tvar g2: f32 = 2.1;\n\t\t\tvar disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));\n\t\t\tvar tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));\n\t\t\tvar yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));\n\t\t\tif ((tau > tL)) {\n\t\t\t\tvar vI: f32 = (vy0 - ((2.0 * g2) * tL));\n\t\t\t\tvar v1: f32 = (-0.3 * vI);\n\t\t\t\tvar tb: f32 = (tau - tL);\n\t\t\t\tyb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));\n\t\t\t}\n\t\t\tpf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));\n\t\t\tvar tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);\n\t\t\tvar eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));\n\t\t\tvar c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));\n\t\t\tvar og: f32 = (1.0 - eg);\n\t\t\tvar pg: vec3f = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));\n\t\t\t(*base) = select((select(pg, pl, (lt < 0.58))), pf, (lt < 0.45));\n\t\t}\n\t\tif ((sty == 6)) {\n\t\t\tvar hw4: f32;\n\t\t\tvar q4: vec3f = mix(aOrigin, aTarget, smoothstep(0.38, 0.62, e));\n\t\t\t(*base) = hyperWarp(q4, fr.uCen, (1.3 * max(sc, 0.15)), select(0.0, 1.0, (fr.uMorphS.w > 1.05)), ((2.4 * sin((e * 3.1415926535))) * ((0.85 + (0.15 * hash11((aIdx * 2.7)))))), &hw4);\n\t\t\tgHypW = hw4;\n\t\t\tgHypF = max(gHypF, smoothstep(0.55, 0.97, hw4));\n\t\t}\n\t\tif ((sty == 7)) {\n\t\t\tvar co7: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar ct7: vec3f = (aTarget - fr.uCen);\n\t\t\tvar d17: vec3f = normalize((co7 + vec3f(1e-3)));\n\t\t\tvar d27: vec3f = normalize((ct7 + vec3f(1e-3)));\n\t\t\tvar R7: f32 = (0.7 + (0.5 * sc));\n\t\t\tvar k1: f32 = clamp((e / 0.35), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.35)) / 0.3), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.65)) / 0.35), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tif ((e < 0.35)) {\n\t\t\t\t(*base) = mix(aOrigin, (fr.uCen + (d17 * R7)), k1);\n\t\t\t} else if ((e < 0.65)) {\n\t\t\t\t(*base) = (fr.uCen + (normalize((mix(d17, d27, k2) + vec3f(1e-3))) * R7));\n\t\t\t} else {\n\t\t\t\t(*base) = mix((fr.uCen + (d27 * R7)), aTarget, k3);\n\t\t\t}\n\t\t\t(*base) += (((normalize((((*base) - fr.uCen) + vec3f(1e-3))) * 0.05) * sin(((dot(d17, vec3f(5.0, 7.0, 3.0)) * 2.0) + (t * 3.0)))) * sin((clamp(e, 0.0, 1.0) * 3.1415926535)));\n\t\t}\n\t\tif ((sty == 8)) {\n\t\t\tvar ch8: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 5.0)), vec3f(17.13, 31.71, 57.29)));\n\t\t\tvar c8: vec3f = (mid + vec3f(0.0, (((0.35 + (0.8 * ch8))) * sc), 0.0));\n\t\t\t(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * c8)) + ((e * e) * aTarget));\n\t\t}\n\t\tif ((sty == 9)) {\n\t\t\tvar q9a: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar q9b: vec3f = (aTarget - fr.uCen);\n\t\t\tvar k1: f32 = clamp((e / 0.4), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.4)) / 0.2), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.6)) / 0.4), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar fa: vec3f = vec3f(0.0, q9a.y, q9a.z);\n\t\t\tvar fb: vec3f = vec3f(0.0, q9b.y, q9b.z);\n\t\t\tif ((e < 0.4)) {\n\t\t\t\t(*base) = (fr.uCen + mix(q9a, fa, k1));\n\t\t\t} else if ((e < 0.6)) {\n\t\t\t\t(*base) = (fr.uCen + mix(fa, fb, k2));\n\t\t\t} else {\n\t\t\t\t(*base) = (fr.uCen + mix(fb, q9b, k3));\n\t\t\t}\n\t\t}\n\t\tif ((sty == 10)) {\n\t\t\tvar dz: f32 = (1.6 * max(sc, 0.3));\n\t\t\tvar RA: vec3f = (aOrigin + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.x)));\n\t\t\tvar RB: vec3f = (aTarget + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.y)));\n\t\t\tvar k1: f32 = clamp((e / 0.3), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);\n\t\t\tvar k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);\n\t\t\tk1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));\n\t\t\tk2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));\n\t\t\tk3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));\n\t\t\tvar c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));\n\t\t\tvar o10: f32 = (1.0 - k2);\n\t\t\tvar mid10: vec3f = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));\n\t\t\tif ((e < 0.3)) {\n\t\t\t\t(*base) = mix(aOrigin, RA, k1);\n\t\t\t} else if ((e < 0.7)) {\n\t\t\t\t(*base) = mid10;\n\t\t\t} else {\n\t\t\t\t(*base) = mix(RB, aTarget, k3);\n\t\t\t}\n\t\t}\n\t\tif ((sty == 11)) {\n\t\t\tvar head: vec3f = vec3f(fr.uCen.x, (fr.uYR.y + 0.45), fr.uCen.z);\n\t\t\tvar nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));\n\t\t\tvar k1: f32 = clamp((e / 0.55), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);\n\t\t\tvar g11: vec3f = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));\n\t\t\tvar o11: f32 = (1.0 - k2);\n\t\t\tvar p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));\n\t\t\tp11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));\n\t\t\t(*base) = select(p11, g11, (e < 0.55));\n\t\t}\n\t\tif ((sty == 12)) {\n\t\t\tvar a12: f32 = ((hA * 6.2831853) + (t * 2.4));\n\t\t\tvar ring: vec3f = (fr.uCen + ((vec3f(cos(a12), sin(a12), 0.0) * ((0.32 + (0.06 * hB)))) * ((0.6 + (0.4 * sc)))));\n\t\t\tvar k1: f32 = clamp((e / 0.5), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);\n\t\t\tvar qa: vec3f = (aOrigin - fr.uCen);\n\t\t\tvar qb: vec3f = (aTarget - fr.uCen);\n\t\t\tvar sw1: f32 = ((k1 * k1) * 5.0);\n\t\t\tvar sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);\n\t\t\tvar ra: vec3f = (fr.uCen + vec3f(((qa.x * cos(sw1)) - (qa.y * sin(sw1))), ((qa.x * sin(sw1)) + (qa.y * cos(sw1))), qa.z));\n\t\t\tvar rb: vec3f = (fr.uCen + vec3f(((qb.x * cos(sw2)) - (qb.y * sin(sw2))), ((qb.x * sin(sw2)) + (qb.y * cos(sw2))), qb.z));\n\t\t\tvar p1: vec3f = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));\n\t\t\tvar p2: vec3f = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));\n\t\t\t(*base) = select(p2, p1, (e < 0.5));\n\t\t}\n\t\tif ((sty == 13)) {\n\t\t\tvar ca: vec3f = ((((floor((((aOrigin - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar cb: vec3f = ((((floor((((aTarget - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);\n\t\t\tvar sa: f32 = hash11(dot(floor((((aOrigin - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar sb: f32 = hash11(dot(floor((((aTarget - fr.uCen)) * 3.0)), vec3f(12.9, 78.2, 37.7)));\n\t\t\tvar k1: f32 = clamp((e / 0.6), 0.0, 1.0);\n\t\t\tvar k2: f32 = clamp((((1.0 - e)) / 0.6), 0.0, 1.0);\n\t\t\tvar da: vec3f = normalize((((ca - fr.uCen) + (vec3f((sa - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar db: vec3f = normalize((((cb - fr.uCen) + (vec3f((sb - 0.5), 0.3, 0.2) * 0.6)) + vec3f(1e-3)));\n\t\t\tvar ra: f32 = ((k1 * 3.1415926535) * ((0.8 + (1.6 * sa))));\n\t\t\tvar rb: f32 = ((k2 * 3.1415926535) * ((0.8 + (1.6 * sb))));\n\t\t\tvar la: vec3f = (aOrigin - ca);\n\t\t\tvar lb: vec3f = (aTarget - cb);\n\t\t\tla = vec3f(((la.x * cos(ra)) - (la.y * sin(ra))), ((la.x * sin(ra)) + (la.y * cos(ra))), la.z);\n\t\t\tlb = vec3f(((lb.x * cos(rb)) - (lb.y * sin(rb))), ((lb.x * sin(rb)) + (lb.y * cos(rb))), lb.z);\n\t\t\tvar P1: vec3f = (((ca + la) + ((((da * k1) * k1) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k1) * k1) * k1), 0.0));\n\t\t\tvar P2: vec3f = (((cb + lb) + ((((db * k2) * k2) * 1.3) * sc)) - vec3f(0.0, (((0.9 * k2) * k2) * k2), 0.0));\n\t\t\t(*base) = mix(P1, P2, smoothstep(0.42, 0.58, e));\n\t\t}\n\t\tif ((sty == 14)) {\n\t\t\tvar ab: vec3f = (aTarget - aOrigin);\n\t\t\tvar L14: f32 = length(ab);\n\t\t\tvar ax: vec3f = select(vec3f(0.0, 1.0, 0.0), (ab / L14), (L14 > 1e-4));\n\t\t\tvar n1: vec3f = normalize(cross(ax, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(ax.y) < 0.9))));\n\t\t\tvar n2: vec3f = cross(ax, n1);\n\t\t\tvar bund: f32 = ((floor((hA * 10.0)) / 10.0) * 6.2831853);\n\t\t\tvar nb: vec3f = ((n1 * cos(bund)) + (n2 * sin(bund)));\n\t\t\t(*base) = (mix(aOrigin, aTarget, e) + ((((nb * sin((e * 3.1415926535))) * ((0.25 + (0.55 * L14)))) * sc) * ((0.85 + (0.3 * hB)))));\n\t\t}\n\t\tif ((sty == 15)) {\n\t\t\t(*base) = mix(aOrigin, aTarget, e);\n\t\t\t(*base) += ((vec3f(0.13, 0.16, 0.7) * sin((lt * 3.1415926535))) * sc);\n\t\t}\n\t\tif ((abs(fr.uMorphD.z) > 0.001)) {\n\t\t\tvar sm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));\n\t\t\tvar ra: f32 = ((fr.uMorphD.z * 6.2831853) * sm);\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\t(*base) = (fr.uCen + vec3f(((q.x * cos(ra)) - (q.z * sin(ra))), q.y, ((q.x * sin(ra)) + (q.z * cos(ra)))));\n\t\t}\n\t}\n\tif ((fr.uDepth.x > 0.001)) {\n\t\t(*base) = depthShape((*base));\n\t}\n\tvar rad: vec3f = normalize(((*base) + vec3f(1e-4)));\n\trad = normalize(mix(rad, vec3f(0.0, 0.0, 1.0), (0.8 * fr.uFlat)));\n\tif (((fr.uAnimN > 0.5) && (dot(gNormal, gNormal) > 0.01))) {\n\t\trad = normalize(gNormal);\n\t}\n\tvar pos: vec3f = (*base);\n\tif ((fr.uCh.x > 0.001)) {\n\t\tvar chh: f32 = (max((fr.uYR.y - fr.uYR.x), 0.5) * 0.5);\n\t\tvar chk: f32 = ((1.5708 * fr.uCh.z) / chh);\n\t\tvar chq: vec3f = (((pos - fr.uCen)) * chk);\n\t\tvar chn: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));\n\t\tfor (var ci: i32 = 0; (ci < 4); ci++) {\n\t\t\tvar cf: f32 = chField(chq);\n\t\t\tvar cg: vec3f = (vec3f((chField((chq + vec3f(0.02, 0.0, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.02, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.0, 0.02))) - cf)) / 0.02);\n\t\t\tcg -= (chn * dot(cg, chn));\n\t\t\tvar cst: vec3f = ((-cf * cg) / max(dot(cg, cg), 0.01));\n\t\t\tvar csl: f32 = length(cst);\n\t\t\tif ((csl > 0.7)) {\n\t\t\t\tcst *= vec3f((0.7 / csl));\n\t\t\t}\n\t\t\tchq += cst;\n\t\t}\n\t\tvar cfe: f32 = abs(chField(chq));\n\t\tgChN = exp((-cfe * 5.0));\n\t\tvar ctk: f32 = floor((t * 30.0));\n\t\tvar cbz: vec3f = (((((vec3f(hash11(((aIdx * 3.1) + ctk)), hash11(((aIdx * 5.7) + ctk)), hash11(((aIdx * 1.3) + ctk))) - 0.5)) * ((1.0 - gChN))) * fr.uCh.w) * ((0.03 + (fr.uBeat * 0.05))));\n\t\tpos = mix(pos, ((fr.uCen + (chq / chk)) + cbz), min(fr.uCh.x, 1.0));\n\t}\n\tif ((fr.uTwist.x > 0.001)) {\n\t\tvar y01t: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar tw: f32 = (fr.uTwist.x * ((1.0 + (select(0.0, (0.35 * sin(((t * fr.uTwist.z) * 2.0))), (fr.uTwist.z > 0.01))))));\n\t\tif ((fr.uTwist.y < 0.5)) {\n\t\t\tvar a: f32 = ((pos.y * tw) * 1.6);\n\t\t\tvar c: f32 = cos(a);\n\t\t\tvar s: f32 = sin(a);\n\t\t\t{ let _sw12 = (mat2x2f(c, -s, s, c) * pos.xz); pos = vec3f(_sw12.x, pos.y, _sw12.y); }\n\t\t} else if ((fr.uTwist.y < 1.5)) {\n\t\t\tpos.x += (((y01t * y01t) * tw) * 0.9);\n\t\t\tpos.y -= ((((y01t * y01t) * y01t) * tw) * 0.16);\n\t\t} else if ((fr.uTwist.y < 2.5)) {\n\t\t\t{ let _sw13 = (pos.xz * vec2f((1.0 + (((tw * 0.6) * ((0.5 - y01t))) * 2.0)))); pos = vec3f(_sw13.x, pos.y, _sw13.y); }\n\t\t} else if ((fr.uTwist.y < 3.5)) {\n\t\t\tvar sw: f32 = sin(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z)))));\n\t\t\tpos.x += ((sw * tw) * 0.2);\n\t\t\tpos.z += ((cos(((pos.y * 3.2) - (t * ((0.9 + fr.uTwist.z))))) * tw) * 0.12);\n\t\t} else {\n\t\t\t{ let _sw14 = (pos.xz * vec2f((1.0 + ((tw * 0.3) * sin(((y01t * 6.2831) - (t * ((1.2 + fr.uTwist.z))))))))); pos = vec3f(_sw14.x, pos.y, _sw14.y); }\n\t\t}\n\t}\n\tif ((fr.uWave.x > 0.001)) {\n\t\tvar wv: f32 = 0.0;\n\t\tif ((fr.uWaveP.y < 0.5)) {\n\t\t\twv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 1.5)) {\n\t\t\tvar age: f32 = (fr.uTime - fr.uWaveP.w);\n\t\t\tif ((age > 0.0)) {\n\t\t\t\tvar d: f32 = distance((*base), fr.uWaveSrc.xyz);\n\t\t\t\tvar ring: f32 = ((age * fr.uWaveP.x) * 1.3);\n\t\t\t\twv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));\n\t\t\t}\n\t\t} else if ((fr.uWaveP.y < 2.5)) {\n\t\t\tvar wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));\n\t\t\twv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else if ((fr.uWaveP.y < 3.5)) {\n\t\t\tvar yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\twv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t} else {\n\t\t\twv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));\n\t\t}\n\t\tpos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));\n\t}\n\tif ((fr.uSpec.x > 0.001)) {\n\t\tvar y01s: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tif ((fr.uSpec.y < 0.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f((abs(atan2((*base).z, (*base).x)) / 3.1415926535), 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 1.5)) {\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(y01s, 0.5), 0.0).r) * fr.uSpec.x) * 0.7);\n\t\t} else if ((fr.uSpec.y < 2.5)) {\n\t\t\tvar ub: f32 = (floor(((abs(atan2((*base).z, (*base).x)) / 3.1415926535) * fr.uSpecP.y)) / fr.uSpecP.y);\n\t\t\tpos += (((rad * textureSampleLevel(specTex, linSamp, vec2f(ub, 0.5), 0.0).r) * fr.uSpec.x) * 0.8);\n\t\t} else {\n\t\t\tvar xs: f32 = clamp((abs((*base).x) / 1.2), 0.0, 1.0);\n\t\t\tpos.y += (((textureSampleLevel(specTex, linSamp, vec2f(xs, 0.5), 0.0).r * fr.uSpec.x) * 0.8) * ((0.35 + (0.65 * y01s))));\n\t\t}\n\t}\n\tvar pe: f32 = fr.uPulse.x;\n\tif ((fr.uPulseP.x > 0.5)) {\n\t\tvar age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));\n\t\tvar env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));\n\t\tvar age2: f32 = (age - 0.2);\n\t\tenv += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));\n\t\tpe = ((fr.uPulse.x * env) * 1.6);\n\t\tif ((fr.uPulseP.x > 1.5)) {\n\t\t\tpos.y *= (1.0 + (pe * 0.2));\n\t\t\t{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }\n\t\t\tpe = 0.0;\n\t\t}\n\t}\n\tpos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));\n\tpos *= vec3f((1.0 + (pe * 0.1)));\n\tif ((fr.uBlast.x > 0.001)) {\n\t\tvar age: f32 = (fr.uTime - fr.uBlast.w);\n\t\tif ((age > 0.0)) {\n\t\t\tvar env: f32 = (exp((-age * fr.uBlast.y)) * cos(((age * fr.uBlast.y) * 3.0)));\n\t\t\tvar rnd: f32 = (0.45 + (0.55 * mix(1.0, hash11((aIdx * 7.1)), fr.uBlast.z)));\n\t\t\tvar dir: vec3f = normalize((rad + ((((vec3f(hash11(aIdx), hash11((aIdx + 1.0)), hash11((aIdx + 2.0))) - 0.5)) * 0.7) * fr.uBlast.z)));\n\t\t\tpos += ((((dir * env) * rnd) * fr.uBlast.x) * 0.75);\n\t\t}\n\t}\n\tif ((fr.uFlow.x > 0.001)) {\n\t\tvar fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));\n\t\tvar tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));\n\t\ttg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));\n\t\tvar ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));\n\t\tpos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);\n\t}\n\tif (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {\n\t\tvar mkd: f32 = markK((*base));\n\t\tif ((fr.uMark.x < 4.5)) {\n\t\t\tpos += ((rad * mkd) * 0.22);\n\t\t} else {\n\t\t\tpos = mix(pos, (((floor((pos / 0.06)) + 0.5)) * 0.06), smoothstep(0.0, 0.4, mkd));\n\t\t}\n\t}\n\tif (((fr.uSliceM.x > 0.5) && (fr.uSliceM.x < 1.5))) {\n\t\tpos += ((rad * sliceK((*base))) * fr.uSliceM.y);\n\t}\n\tvar dk: f32 = disK((*base), aIdx);\n\tgDisK = dk;\n\tif ((dk > 0.0)) {\n\t\tvar sc: f32 = fr.uDisQ.y;\n\t\tvar ds: f32 = fr.uDisP.x;\n\t\tvar y01d: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar cl: f32 = floor((aIdx * 1800.0));\n\t\tvar ch: f32 = hash11((cl * 0.731));\n\t\tvar ch2: f32 = hash11(((cl * 1.913) + 3.1));\n\t\tvar cd: vec3f = ((*base) - fr.uCen);\n\t\tvar outd: vec3f = (cd / ((length(cd) + 1e-3)));\n\t\tvar dsp: vec3f = select(((*base) * 1.8), (vec3f(hash11((aIdx * 1.7)), hash11((aIdx * 2.3)), hash11((aIdx * 3.1))) * 8.0), (fr.uAnimN > 0.5));\n\t\tpos += ((((curlNoise((dsp + vec3f(0.0, (-t * 0.6), (t * 0.3)))) * dk) * fr.uDisT) * 0.22) * sc);\n\t\tif ((ds < 0.5)) {\n\t\t\tvar wv: vec3f = vec3f(((fr.uDis.w * 1.4) + 0.2), (-fr.uDis.z * 0.5), 0.3);\n\t\t\tvar sp: f32 = (0.65 + (0.35 * sin(((y01d * 7.0) + (t * 0.8)))));\n\t\t\tpos += (((((wv * dk) * dk) * 1.5) * sp) * sc);\n\t\t} else if ((ds < 1.5)) {\n\t\t\tpos.y += (((dk * dk) * ((0.7 + (0.5 * ch)))) * sc);\n\t\t\t{ let _sw16 = (pos.xz + ((((vec2f(sin(((t * 1.5) + (ch * 6.0))), cos(((t * 1.3) + (ch * 5.0)))) * dk) * 0.1) * sc) + ((vec2f((fr.uDis.w * 0.5), 0.0) * dk) * sc))); pos = vec3f(_sw16.x, pos.y, _sw16.y); }\n\t\t} else if ((ds < 2.5)) {\n\t\t\tpos += ((((outd * dk) * 0.12) * sc) + vec3f(0.0, ((dk * 0.05) * sc), 0.0));\n\t\t} else if ((ds < 3.5)) {\n\t\t\tvar band: f32 = floor(((y01d * 12.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tpos.x += (((((sg * dk) * dk) * 1.7) * sc) + ((fr.uDis.w * dk) * 0.3));\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.25) * sc);\n\t\t} else if ((ds < 4.5)) {\n\t\t\tvar mv: vec3f = vec3f(((((ch - 0.5)) * 0.9) + (fr.uDis.w * 0.3)), 0.0, (((ch2 - 0.5)) * 0.9));\n\t\t\tpos += ((mv * dk) * sc);\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 1.8) * sc)), (fr.uYR.x + (ch * 0.05)));\n\t\t} else if ((ds < 5.5)) {\n\t\t\tpos.y = max((pos.y - ((((dk * dk) * ((0.5 + fr.uDis.z))) * 2.2) * sc)), (fr.uYR.x + (hash11((aIdx * 5.1)) * 0.05)));\n\t\t\tpos.x += (((fr.uDis.w * dk) * 0.25) * sc);\n\t\t} else if ((ds < 6.5)) {\n\t\t\tvar q: vec3f = ((*base) - fr.uCen);\n\t\t\tvar ang: f32 = (((dk * dk) * ((3.2 + (fr.uDis.w * 1.2)))) * sc);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw17 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw17.x, q.y, _sw17.y); }\n\t\t\tq *= vec3f((1.0 - ((0.9 * dk) * dk)));\n\t\t\tpos = ((fr.uCen + q) + vec3f(0.0, (((dk * dk) * 0.45) * sc), 0.0));\n\t\t} else {\n\t\t\tpos += (((outd * pow(dk, 0.7)) * ((1.1 + (0.3 * ch)))) * sc);\n\t\t\tpos.y -= ((((dk * dk) * fr.uDis.z) * 0.8) * sc);\n\t\t}\n\t}\n\tif ((fr.uExp.x > 0.001)) {\n\t\tvar eg: f32 = max(1.0, floor((pow(fr.uExp.y, (1.0 / 3.0)) + 0.5)));\n\t\tvar ecs: f32 = ((max((fr.uYR.y - fr.uYR.x), 0.5) * 1.15) / eg);\n\t\tvar eq: vec3f = ((((*base) - fr.uCen)) / ecs);\n\t\teq += (vec3f(sin(((eq.y * 2.1) + 1.3)), sin(((eq.z * 1.7) + 0.4)), sin(((eq.x * 2.3) + 2.1))) * 0.22);\n\t\tvar ecell: vec3f = floor(eq);\n\t\tvar pid: f32 = glsl_mod_f(abs(dot(ecell, vec3f(17.0, 59.0, 131.0))), 4093.0);\n\t\tvar pc: vec3f = (fr.uCen + (((ecell + 0.5)) * ecs));\n\t\tvar h1: f32 = hash11((pid * 1.7));\n\t\tvar h2: f32 = hash11((pid * 2.9));\n\t\tvar h3: f32 = hash11((pid * 4.1));\n\t\tvar od: vec3f = (pc - fr.uCen);\n\t\tvar dr: vec3f = normalize(((od + ((((vec3f(h1, h2, h3) - 0.5)) * 0.35) * ((length(od) + 0.3)))) + vec3f(1e-4)));\n\t\tvar ke: f32 = clamp((((fr.uExp.x - (h2 * fr.uExp.z))) / max((1.0 - fr.uExp.z), 0.2)), 0.0, 1.0);\n\t\tke = ((ke * ke) * ((3.0 - (2.0 * ke))));\n\t\tvar ax: vec3f = normalize((vec3f((h1 - 0.5), (h3 - 0.5), (h2 - 0.5)) + vec3f(1e-3)));\n\t\tvar ang: f32 = (((ke * ((h3 - 0.5))) * 3.0) * fr.uExp.w);\n\t\tvar qe: vec3f = (pos - pc);\n\t\tqe = (((qe * cos(ang)) + (cross(ax, qe) * sin(ang))) + ((ax * dot(ax, qe)) * ((1.0 - cos(ang)))));\n\t\tpos = ((pc + qe) + (((dr * ke) * fr.uExpP.x) * ((0.5 + (0.5 * h1)))));\n\t}\n\tif ((fr.uGrowP.z > 0.5)) {\n\t\tgGrow = growK((*base), aIdx);\n\t\tgGrowE = ((gGrow * ((1.0 - gGrow))) * 4.0);\n\t\tpos += (((rad * gGrowE) * fr.uGrowP.x) * 0.12);\n\t\tvar yG: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t{ let _sw18 = (pos.xz + ((((vec2f(sin(((t * 1.2) + (yG * 5.0))), cos(((t * 0.9) + (yG * 4.0)))) * 0.018) * fr.uGrowP.y) * gGrow) * ((0.3 + yG)))); pos = vec3f(_sw18.x, pos.y, _sw18.y); }\n\t}\n\t{\n\t\tfor (var ji: i32 = 0; (ji < 3); ji++) {\n\t\t\tvar jage: f32 = (fr.uTime - fr.uJel[ji].w);\n\t\t\tif (((jage < 0.0) || (jage > 7.0))) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar jd: f32 = distance((*base), fr.uJelO[ji].xyz);\n\t\t\tvar ja: f32 = (jage - (jd * 0.45));\n\t\t\tif ((ja < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar env: f32 = (exp((-ja * fr.uJelP.y)) * sin((ja * fr.uJelP.x)));\n\t\t\tpos += (((fr.uJel[ji].xyz * env) * fr.uJelP.z) * 0.35);\n\t\t\tpos += ((((((((*base) - fr.uJelO[ji].xyz)) * env) * fr.uJelP.w) * fr.uJelP.z) * 0.16) * length(fr.uJel[ji].xyz));\n\t\t}\n\t}\n\tif ((fr.uGrav.x > 0.001)) {\n\t\tvar gq: vec3f = (pos - fr.uGravP.xyz);\n\t\tvar gr: f32 = (length(gq) + 1e-3);\n\t\tvar gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));\n\t\tvar ga: f32 = smoothstep(0.0, 1.0, clamp((fr.uGrav.x * gin), 0.0, 1.0));\n\t\tvar up: vec3f = normalize(vec3f((sin(fr.uGravT.x) * cos(fr.uGravT.y)), cos(fr.uGravT.x), (sin(fr.uGravT.x) * sin(fr.uGravT.y))));\n\t\tvar ref_: vec3f = select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), (abs(up.y) < 0.99));\n\t\tvar e1: vec3f = normalize(cross(ref_, up));\n\t\tvar e2: vec3f = cross(up, e1);\n\t\tvar lx: f32 = dot(gq, e1);\n\t\tvar lh: f32 = dot(gq, up);\n\t\tvar lz: f32 = dot(gq, e2);\n\t\tif ((fr.uGrav.y < 0.5)) {\n\t\t\tvar ph0: f32 = ((t * fr.uGrav.z) * 0.45);\n\t\t\tvar ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar az: f32 = atan2(nz, nx);\n\t\t\tlh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));\n\t\t\tvar arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));\n\t\t\tvar ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));\n\t\t\tlx = (nx * ar);\n\t\t\tlz = (nz * ar);\n\t\t} else if ((fr.uGrav.y < 1.5)) {\n\t\t\tvar h1: f32 = hash11((aIdx * 91.7));\n\t\t\tvar ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (h1 > 0.5));\n\t\t\tvar r0: f32 = max(gr, 0.08);\n\t\t\tif (((ph < 0.8) || (fr.uGravT.w < 0.01))) {\n\t\t\t\tvar s: f32 = clamp((ph / 0.8), 0.0, 1.0);\n\t\t\t\tvar rr: f32 = ((r0 * pow((1.0 - s), 1.6)) + 0.03);\n\t\t\t\tvar ang: f32 = (((s * s) * 11.0) * ga);\n\t\t\t\tvar az0: f32 = atan2(lz, lx);\n\t\t\t\tvar flt: f32 = (1.0 - ((fr.uGrav.w * s) * ga));\n\t\t\t\tvar ha: f32 = (lh * flt);\n\t\t\t\tvar k: f32 = mix(1.0, (rr / r0), ga);\n\t\t\t\tvar rl: f32 = (length(vec2f(lx, lz)) * k);\n\t\t\t\tlx = (cos((az0 + ang)) * rl);\n\t\t\t\tlz = (sin((az0 + ang)) * rl);\n\t\t\t\tlh = (ha * mix(1.0, (rr / r0), ga));\n\t\t\t} else {\n\t\t\t\tvar u: f32 = (((ph - 0.8)) / 0.2);\n\t\t\t\tvar len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);\n\t\t\t\tvar az0: f32 = (atan2(lz, lx) + (t * 2.0));\n\t\t\t\tlx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));\n\t\t\t\tlh = (sg * ((0.08 + len)));\n\t\t\t}\n\t\t} else if ((fr.uGrav.y > 3.5)) {\n\t\t\tvar rr0: f32 = length(vec2f(lx, lz));\n\t\t\tvar ringN: f32 = floor((rr0 * 5.0));\n\t\t\tvar rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));\n\t\t\tvar dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));\n\t\t\tvar az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));\n\t\t\tlx = (cos(az1) * rr1);\n\t\t\tlz = (sin(az1) * rr1);\n\t\t\tlh = (lh * ((1.0 - (fr.uGrav.w * ga))));\n\t\t} else if ((fr.uGrav.y > 2.5)) {\n\t\t\tvar q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));\n\t\t\tvar ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));\n\t\t\tvar ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));\n\t\t\tq = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));\n\t\t\tq *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));\n\t\t\tlx = dot(q, e1);\n\t\t\tlh = dot(q, up);\n\t\t\tlz = dot(q, e2);\n\t\t} else {\n\t\t\tvar sd: f32 = (aIdx * 61.0);\n\t\t\tvar ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);\n\t\t\tvar ca: f32 = cos(ang);\n\t\t\tvar sa: f32 = sin(ang);\n\t\t\tvar nx: f32 = ((lx * ca) - (lz * sa));\n\t\t\tvar nz: f32 = ((lx * sa) + (lz * ca));\n\t\t\tvar amp: f32 = (0.4 + (fr.uGravT.z * 1.2));\n\t\t\tlx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));\n\t\t\tlz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));\n\t\t\tlh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));\n\t\t\tvar br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));\n\t\t\tlx *= br;\n\t\t\tlz *= br;\n\t\t\tlh *= br;\n\t\t}\n\t\tpos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));\n\t}\n\tif ((fr.uCurl.x > 0.001)) {\n\t\tvar ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);\n\t\tvar thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);\n\t\tvar det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));\n\t\tvar cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);\n\t\tif ((fr.uCurlP.z > 1.5)) {\n\t\t\tvar yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\t\tvar band: f32 = floor(((yc * 8.0) + 0.001));\n\t\t\tvar sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));\n\t\t\tvar ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);\n\t\t\tvar q: vec3f = (pos - fr.uCen);\n\t\t\tvar cs: f32 = cos(ang);\n\t\t\tvar sn: f32 = sin(ang);\n\t\t\t{ let _sw19 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw19.x, q.y, _sw19.y); }\n\t\t\tpos = (fr.uCen + q);\n\t\t\tcn = vec3f(0.0);\n\t\t} else if ((fr.uCurlP.z > 0.5)) {\n\t\t\tvar fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));\n\t\t\tvar ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));\n\t\t\tcn += ((((fd * ph) * det) * ca) * 0.9);\n\t\t}\n\t\tpos += cn;\n\t}\n\tif ((fr.uGlitch.x > 0.001)) {\n\t\tvar yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar spd: f32 = fr.uGlitchP.y;\n\t\tvar cyc: f32 = ((t * spd) * 1.1);\n\t\tvar bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));\n\t\tgBurst = bst;\n\t\tvar I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));\n\t\tvar gm: f32 = fr.uGlitchP.z;\n\t\tvar tick: f32 = floor(((t * 10.0) * spd));\n\t\tvar hit: bool = false;\n\t\tif ((gm < 0.5)) {\n\t\t\tvar band: f32 = floor((yg * fr.uGlitch.y));\n\t\t\tvar r: f32 = hash11(((band * 13.7) + tick));\n\t\t\tif ((r > 0.55)) {\n\t\t\t\tvar shf: f32 = (((((r - 0.5)) * 2.4) * ((hash11((band + 7.0)) - 0.5))) * I);\n\t\t\t\tpos.x += (shf * ((1.0 + fr.uFlat)));\n\t\t\t\tpos.z += (((shf * 1.6) * ((hash11((band + 3.0)) - 0.5))) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else if ((gm < 1.5)) {\n\t\t\tvar cell: vec3f = floor(((*base) * vec3f(4.0, (fr.uGlitch.y * 0.35), 4.0)));\n\t\t\tvar r: f32 = hash11((dot(cell, vec3f(12.9, 78.2, 37.7)) + (tick * 1.7)));\n\t\t\tif ((r > 0.62)) {\n\t\t\t\tvar hv: vec3f = (vec3f(hash11((r * 91.0)), hash11((r * 57.0)), hash11((r * 33.0))) - 0.5);\n\t\t\t\tpos += ((((hv * ((r - 0.55))) * 1.6) * I) * vec3f(1.0, 0.35, 1.0));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t} else {\n\t\t\tvar row: f32 = floor(((yg * fr.uGlitch.y) * 3.0));\n\t\t\tvar r: f32 = hash11(((row * 5.3) + (tick * 2.3)));\n\t\t\tif ((r > 0.8)) {\n\t\t\t\tpos.x += (((((hash11(((row * 9.1) + tick)) - 0.5)) * 2.4) * I) * ((1.0 + fr.uFlat)));\n\t\t\t\thit = true;\n\t\t\t}\n\t\t\tpos.x += ((((hash11((row + tick)) - 0.5)) * 0.02) * I);\n\t\t}\n\t\tif (hit) {\n\t\t\tgGl = I;\n\t\t\tif ((fr.uGlitchP.x > 0.5)) {\n\t\t\t\tvar chn: f32 = floor((hash11(((aIdx * 17.3) + tick)) * 3.0));\n\t\t\t\tpos.x += ((((chn - 1.0)) * 0.09) * I);\n\t\t\t\tgCh = chn;\n\t\t\t}\n\t\t}\n\t\tgDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));\n\t}\n\tif ((fr.uVoxel.x > 0.01)) {\n\t\tvar vm: f32 = fr.uVoxelP.x;\n\t\tvar amp: f32 = fr.uVoxelP.w;\n\t\tvar g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);\n\t\tif (((vm > 1.5) && (vm < 2.5))) {\n\t\t\tg *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));\n\t\t}\n\t\tvar cell: vec3f = floor((pos / g));\n\t\tvar q: vec3f = (((cell + 0.5)) * g);\n\t\tif (((vm > 0.5) && (vm < 1.5))) {\n\t\t\tvar h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));\n\t\t\tq.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));\n\t\t} else if (((vm > 2.5) && (vm < 3.5))) {\n\t\t\tq.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);\n\t\t} else if (((vm > 3.5) && (vm < 4.5))) {\n\t\t\tvar stp: f32 = ((g * 2.0) * max(amp, 0.3));\n\t\t\tq.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);\n\t\t} else if ((vm > 4.5)) {\n\t\t\tvar hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);\n\t\t\tq += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));\n\t\t}\n\t\tq.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);\n\t\tpos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));\n\t}\n\tif ((fr.uJitter.x > 0.001)) {\n\t\tpos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);\n\t}\n\tif ((fr.uHyp.x > 0.001)) {\n\t\tvar hw: f32;\n\t\tvar hp: vec3f = hyperWarp(pos, fr.uCen, (1.25 / max(fr.uHyp.w, 0.05)), fr.uHyp.z, (fr.uHyp.y - (fr.uTOff * fr.uHypP.w)), &hw);\n\t\tvar hk: f32 = min(fr.uHyp.x, 1.0);\n\t\tpos = mix(pos, hp, hk);\n\t\tgHypW = hw;\n\t\tgHypF = (smoothstep(mix(0.99, 0.6, fr.uHypP.z), 0.997, hw) * hk);\n\t}\n\t(*maskV) = 1.0;\n\tif ((fr.uMask.x > 0.5)) {\n\t\tvar y01: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar soft: f32 = max(fr.uMask.z, 0.02);\n\t\tif ((fr.uMask.x < 1.5)) {\n\t\t\t(*maskV) = smoothstep((fr.uMaskA.x - (soft * 0.5)), (fr.uMaskA.x + (soft * 0.5)), y01);\n\t\t} else if ((fr.uMask.x < 2.5)) {\n\t\t\tvar r: f32 = ((fr.uMask.y * 1.6) + 0.01);\n\t\t\t(*maskV) = (1.0 - smoothstep((r * ((1.0 - soft))), r, distance((*base), fr.uMaskA.xyz)));\n\t\t} else if ((fr.uMask.x < 3.5)) {\n\t\t\tvar n: f32 = ((snoise((((*base) * 1.6) + vec3f(0.0, fr.uMaskA.w, (fr.uMaskA.w * 0.6)))) * 0.5) + 0.5);\n\t\t\t(*maskV) = smoothstep(((1.0 - fr.uMask.y) - (soft * 0.3)), ((1.0 - fr.uMask.y) + (soft * 0.3)), n);\n\t\t} else {\n\t\t\tvar w: f32 = ((fr.uMask.y * 0.35) + 0.004);\n\t\t\t(*maskV) = (1.0 - smoothstep(w, ((w + (soft * 0.3)) + 0.02), abs((y01 - fr.uMaskA.x))));\n\t\t}\n\t\tif ((fr.uMask.w > 0.5)) {\n\t\t\t(*maskV) = (1.0 - (*maskV));\n\t\t}\n\t}\n\tpos = mix((*base), pos, (*maskV));\n\tif ((fr.uContact.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 16); i++) {\n\t\t\tif ((f32(i) >= fr.uContact.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uTrk[i].xyz, fr.uTrk[i].w, (*base), rad, &pos);\n\t\t}\n\t\tfor (var i: i32 = 0; (i < 32); i++) {\n\t\t\tif ((f32(i) >= fr.uShockP.z)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tcontactAt(fr.uImp[i].xyz, fr.uImp[i].w, (*base), rad, &pos);\n\t\t}\n\t}\n\tif ((fr.uShockP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 4); i++) {\n\t\t\tvar age: f32 = fr.uShock[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uShock[i].xyz);\n\t\t\tvar x: f32 = (((dist - (age * fr.uShockP.y))) / 0.22);\n\t\t\tpos += ((((rad * exp((-x * x))) * exp((-age * 0.9))) * fr.uShockP.x) * 0.45);\n\t\t}\n\t}\n\tif ((fr.uBrushParam.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 20); i++) {\n\t\t\tvar age: f32 = fr.uBrushHits[i].w;\n\t\t\tif ((age < 0.0)) {\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tvar dist: f32 = distance((*base), fr.uBrushHits[i].xyz);\n\t\t\tvar r: f32 = fr.uBrushParam.y;\n\t\t\tif ((dist < r)) {\n\t\t\t\tvar life: f32 = (1.0 - (age / fr.uBrushParam.z));\n\t\t\t\tvar infl: f32 = ((((1.0 - (dist / r))) * life) * fr.uBrushParam.x);\n\t\t\t\tpos += ((rad * infl) * 0.35);\n\t\t\t}\n\t\t}\n\t}\n\tif ((fr.uPhysics.x > 0.001)) {\n\t\tvar crumble: bool = (fr.uCrumble.x > 0.5);\n\t\tvar chunkSize: f32 = fr.uCrumble.z;\n\t\tvar cb: vec3f = (*base);\n\t\tvar seed: f32 = hash11(((aIdx * 1234.56) + 17.1));\n\t\tvar seed2: f32 = hash11(((aIdx * 2345.67) + 39.3));\n\t\tvar seed3: f32 = hash11(((aIdx * 3456.78) + 81.7));\n\t\tvar flatSource: bool = (fr.uCrumble.x > 1.5);\n\t\tif ((crumble && flatSource)) {\n\t\t\tcb = vec3f((*base).xy, 0.0);\n\t\t}\n\t\tif ((crumble && (chunkSize > 0.004))) {\n\t\t\tvar cell: vec3f = select(floor(((*base) / chunkSize)), vec3f(floor(((*base).xy / chunkSize)), 0.0), flatSource);\n\t\t\tcb = select((((cell + 0.5)) * chunkSize), vec3f((((cell.xy + 0.5)) * chunkSize), 0.0), flatSource);\n\t\t\tvar cid: f32 = dot(cell, vec3f(1.0, 57.0, 113.0));\n\t\t\tseed = hash11(((cid * 1.37) + 17.1));\n\t\t\tseed2 = hash11(((cid * 2.11) + 39.3));\n\t\t\tseed3 = hash11(((cid * 3.07) + 81.7));\n\t\t}\n\t\tvar yP: f32 = clamp((((cb.y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);\n\t\tvar live: f32 = 1.0;\n\t\tvar pt: f32;\n\t\tif (crumble) {\n\t\t\tvar thr: f32 = clamp(mix(seed, (1.0 - yP), (fr.uPhysP.y * 0.8)), 0.0, 0.999);\n\t\t\tvar bin: i32 = i32((thr * 255.0));\n\t\t\tvar crumbleRow: vec4f = fr.uCrumbleT[(bin / 4)];\n\t\t\tvar lane: i32 = (bin - (((bin / 4)) * 4));\n\t\t\tvar brokeAt: f32 = select((select((select(crumbleRow.w, crumbleRow.z, (lane == 2))), crumbleRow.y, (lane == 1))), crumbleRow.x, (lane == 0));\n\t\t\tlive = select(0.0, 1.0, (brokeAt > -0.5));\n\t\t\tpt = max(0.0, (fr.uCrumble.y - brokeAt));\n\t\t} else {\n\t\t\tvar onset: f32 = (((((1.0 - yP)) * fr.uPhysP.y) * 1.3) + (seed * 0.3));\n\t\t\tpt = max(0.0, (fr.uCollapseTime - onset));\n\t\t}\n\t\tvar radd: vec3f = normalize((cb + vec3f(1e-3)));\n\t\tvar tang: vec3f = normalize((vec3f(-cb.z, 0.0, cb.x) + vec3f(1e-3, 0.0, 0.0)));\n\t\tvar speedScale: f32 = select(1.0, 0.7, crumble);\n\t\tvar scatterAngle: f32 = (seed3 * 6.2831853);\n\t\tvar scatterDir: vec3f = vec3f(cos(scatterAngle), 0.0, sin(scatterAngle));\n\t\tvar throwDir: vec3f = select((radd * ((0.5 + (seed * 1.1)))), ((scatterDir * ((0.4 + (1.5 * seed)))) + (radd * 0.2)), crumble);\n\t\tvar v0: vec3f = ((((throwDir + ((tang * fr.uPhysP.z) * ((0.3 + (seed3 * 0.9)))))) * fr.uPhysP.x) * speedScale);\n\t\tvar vy0: f32 = ((((0.5 + (seed2 * 1.0))) * fr.uPhysP.x) * speedScale);\n\t\tvar g: f32 = (fr.uPhysics.y * 3.8);\n\t\tvar floorY: f32 = (fr.uYR.x - 0.04);\n\t\tvar drag: f32 = (1.0 - exp((-pt * 1.5)));\n\t\tvar pPhys: vec3f = cb;\n\t\tpPhys.x += (((v0.x * drag) / 1.5) + ((fr.uPhysics.w * 0.5) * drag));\n\t\tpPhys.z += ((v0.z * drag) / 1.5);\n\t\tvar h0: f32 = max((cb.y - floorY), 0.0);\n\t\tvar vimp: f32 = sqrt(((vy0 * vy0) + ((2.0 * g) * h0)));\n\t\tvar t1: f32 = (((vy0 + vimp)) / g);\n\t\tvar yy: f32;\n\t\tif ((pt < t1)) {\n\t\t\tyy = ((cb.y + (vy0 * pt)) - (((0.5 * g) * pt) * pt));\n\t\t} else {\n\t\t\tvar tt: f32 = (pt - t1);\n\t\t\tvar vy: f32 = (vimp * fr.uPhysics.z);\n\t\t\tvar hh: f32 = 0.0;\n\t\t\tfor (var b: i32 = 0; (b < 4); b++) {\n\t\t\t\tvar T: f32 = ((2.0 * vy) / g);\n\t\t\t\tif ((tt < T)) {\n\t\t\t\t\thh = ((vy * tt) - (((0.5 * g) * tt) * tt));\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t\ttt -= T;\n\t\t\t\tvy *= fr.uPhysics.z;\n\t\t\t}\n\t\t\tyy = (floorY + max(hh, 0.0));\n\t\t}\n\t\tpPhys.y = max(yy, floorY);\n\t\tif (crumble) {\n\t\t\tvar tumble: f32 = (((((1.0 - exp((-pt * 2.2)))) * ((seed2 - 0.5))) * 9.0) * ((0.4 + fr.uPhysP.z)));\n\t\t\tvar ct: f32 = cos(tumble);\n\t\t\tvar st: f32 = sin(tumble);\n\t\t\tvar offset: vec3f = ((*base) - cb);\n\t\t\tif (flatSource) {\n\t\t\t\toffset.z = mix((*base).z, 0.0, smoothstep(0.0, 0.4, pt));\n\t\t\t}\n\t\t\t{ let _sw20 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw20.x, offset.y, _sw20.y); }\n\t\t\t{ let _sw21 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw21.x, _sw21.y, offset.z); }\n\t\t\tpPhys += offset;\n\t\t\tpPhys.y = max(pPhys.y, floorY);\n\t\t} else {\n\t\t\tvar spinA: f32 = (((((1.0 - exp((-pt * 1.2)))) * fr.uPhysP.z) * ((seed2 - 0.5))) * 2.0);\n\t\t\tvar sq: vec2f = pPhys.xz;\n\t\t\tvar cs: f32 = cos(spinA);\n\t\t\tvar sn: f32 = sin(spinA);\n\t\t\t{ let _sw22 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw22.x, pPhys.y, _sw22.y); }\n\t\t}\n\t\tvar strength: f32 = (min(1.0, fr.uPhysics.x) * live);\n\t\tvar target_: vec3f = mix(pos, pPhys, strength);\n\t\tif ((fr.uAsm > 0.0)) {\n\t\t\tvar s0: f32 = ((yP * 0.42) + (seed * 0.2));\n\t\t\tvar sA: f32 = clamp(((((fr.uAsm * 1.4) - s0)) / 0.55), 0.0, 1.0);\n\t\t\tvar eA: f32 = ((sA * sA) * ((3.0 - (2.0 * sA))));\n\t\t\tvar side: vec3f = normalize((cross((pPhys - pos), vec3f(0.0, 1.0, 0.0)) + vec3f(1e-3)));\n\t\t\ttarget_ = mix(target_, pos, eA);\n\t\t\ttarget_ += (((side * sin((eA * 3.14159))) * 0.45) * ((seed3 - 0.3)));\n\t\t\ttarget_.y += ((sin((eA * 3.14159)) * 0.5) * ((0.4 + seed)));\n\t\t}\n\t\tif (crumble) {\n\t\t\tgCrumbleLive = live;\n\t\t\tgCrumblePos = target_;\n\t\t\tgCrumbleFade = (((live * smoothstep(1.6, 5.5, pt)) * fr.uCrumble.w) * ((1.0 - clamp((fr.uAsm * 1.6), 0.0, 1.0))));\n\t\t}\n\t\tpos = target_;\n\t}\n\tif ((fr.uHandP.x > 0.001)) {\n\t\tfor (var i: i32 = 0; (i < 12); i++) {\n\t\t\tif ((f32(i) >= fr.uHandP.w)) {\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tvar hd: vec3f = (pos - fr.uHand[i].xyz);\n\t\t\tvar r: f32 = fr.uHandP.y;\n\t\t\tvar d2: f32 = dot(hd, hd);\n\t\t\tif ((d2 < (r * r))) {\n\t\t\t\tvar f: f32 = (1.0 - (sqrt(d2) / r));\n\t\t\t\tf = ((f * f) * ((3.0 - (2.0 * f))));\n\t\t\t\tvar hs: f32 = fr.uHand[i].w;\n\t\t\t\tif ((hs > 1.5)) {\n\t\t\t\t\ths -= 2.0;\n\t\t\t\t\tvar a: f32 = (((f * hs) * fr.uHandP.x) * 2.6);\n\t\t\t\t\tvar ca: f32 = cos(a);\n\t\t\t\t\tvar sa: f32 = sin(a);\n\t\t\t\t\tvar q: vec2f = (pos.xz - fr.uHand[i].xz);\n\t\t\t\t\t{ let _sw23 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw23.x, pos.y, _sw23.y); }\n\t\t\t\t\tpos.y += (((f * hs) * fr.uHandP.x) * 0.12);\n\t\t\t\t} else {\n\t\t\t\t\tpos += ((((normalize((hd + vec3f(1e-3))) * f) * hs) * fr.uHandP.x) * 0.75);\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\tif (((fr.uMouseOn > 0.5) && (fr.uCursor.x > 0.001))) {\n\t\tvar tm: vec3f = (pos - fr.uMouse);\n\t\tvar r2: f32 = (fr.uCursor.y * fr.uCursor.y);\n\t\tvar d2: f32 = dot(tm, tm);\n\t\tif ((d2 < r2)) {\n\t\t\tvar f: f32 = (1.0 - (d2 / r2));\n\t\t\tif ((fr.uCursor.z > 1.5)) {\n\t\t\t\tvar vax: vec3f = normalize((vec3f(fr.modelViewMatrix[0][2], fr.modelViewMatrix[1][2], fr.modelViewMatrix[2][2]) + vec3f(1e-5)));\n\t\t\t\tvar ca: f32 = (((f * f) * fr.uCursor.x) * 2.2);\n\t\t\t\tvar cc: f32 = cos(ca);\n\t\t\t\tvar cs: f32 = sin(ca);\n\t\t\t\tpos = (((fr.uMouse + (tm * cc)) + (cross(vax, tm) * cs)) + ((vax * dot(vax, tm)) * ((1.0 - cc))));\n\t\t\t} else {\n\t\t\t\tpos += (((((normalize((tm + vec3f(1e-3))) * f) * f) * fr.uCursor.x) * 0.6) * fr.uCursor.z);\n\t\t\t}\n\t\t}\n\t}\n\treturn pos;\n}\n\nfn main_() {\n\tvar bA: vec3f;\n\tvar bB: vec3f;\n\tvar mA: f32;\n\tvar mB: f32;\n\tgDepth = aDepth;\n\tgNormal = vec3f(0.0);\n\tvar pA: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &bA, &mA);\n\tgDepth = aDepthB;\n\tvar pB: vec3f = fxDisplace(aOriginB, aTargetB, aIdxB, &bB, &mB);\n\tvar rv: bool = (fr.uScope.y > 1.5);\n\tvar cm: f32 = select(fr.uScope.y, (fr.uScope.y - 2.0), rv);\n\tvar sp: f32 = select(aSeg, (1.0 - aSeg), rv);\n\tif ((fr.uScopeP.w > 1.5)) {\n\t\tsp = fract((sp * fr.uScopeP.w));\n\t}\n\tvar age: f32 = (fr.uScope.z - sp);\n\tvar lit: f32 = select(((select(exp(((-age * 4.0) / max(fr.uScope.w, 0.02))), 1.0, (cm < 0.5))) * fr.uScopeP.y), 0.0, ((age < 0.0) || (aSeg < 0.0)));\n\tvA = ((((lit * step(fr.uScopeP.z, sp)) * fr.uScope.x) * min(1.0, (fr.uScope.x * 2.0))) * fr.uScopeLB);\n\tvC = (fr.uScopeC * ((1.0 + ((exp((-max(age, 0.0) * 45.0)) * fr.uScopeQ.z) * 2.0))));\n\tvSide = aSide;\n\tvar mvp: mat4x4f = (fr.projectionMatrix * fr.modelViewMatrix);\n\tvar cA: vec4f = (mvp * vec4f(pA, 1.0));\n\tvar cB: vec4f = (mvp * vec4f(pB, 1.0));\n\tvar sA: vec2f = (cA.xy / cA.w);\n\tvar sB: vec2f = (cB.xy / cB.w);\n\tvar dir: vec2f = (((sB - sA)) * vec2f((fr.uRes.x / fr.uRes.y), 1.0));\n\tvar dl: f32 = length(dir);\n\tdir = select(vec2f(1.0, 0.0), (dir / dl), (dl > 1e-5));\n\tvar nrm: vec2f = (vec2f(-dir.y, dir.x) * vec2f((fr.uRes.y / fr.uRes.x), 1.0));\n\tvar c: vec4f = mix(cA, cB, aEnd);\n\t{ let _sw24 = (c.xy + ((((nrm * aSide) * ((fr.uScopeW + 1.0))) / fr.uRes.y) * c.w)); c = vec4f(_sw24.x, _sw24.y, c.z, c.w); }\n\tgl_Position = c;\n}\n\n\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid: vec3u) {\n\tlet i = gid.x;\n\tlet count = arrayLength(&inS0);\n\tif (i >= count) { return; }\n\tlet s0 = inS0[i];\n\tlet s1 = inS1[i];\n\tlet s2 = inS2[i];\n\tlet s3 = inS3[i];\n\tlet s4 = inS4[i];\n\taOrigin = s0.xyz;\n\taTarget = s1.xyz;\n\taIdx = s0.w;\n\taOriginB = s2.xyz;\n\taTargetB = s3.xyz;\n\taIdxB = s1.w;\n\taDepth = s2.w;\n\taDepthB = s3.w;\n\taEnd = s4.x;\n\taSide = s4.y;\n\taSeg = s4.z;\n\tmain_();\n\toutClip[i] = gl_Position;\n\toutV0[i] = vec4f(vC, vA);\n\toutV1[i] = vec4f(vSide, 0.0, 0.0, 0.0);\n}\n",
+"render": "struct Frame {\n\t@size(16) uAdd: f32,\n\tuExperimentShapeInfo: vec4f,\n\tuExperimentSim: vec4f,\n\tuChemistry: vec4f,\n\tuHist: vec4f,\n\tuTsplit: vec4f,\n\tuTsplit2: vec4f,\n\tuMrel: vec4f,\n\tuMrel2: vec4f,\n\tuMrel3: vec4f,\n\tuLive: vec4f,\n\tuChemistryB: vec4f,\n\tuExperimentTint: vec4f,\n\tuImpossibleStyle: vec4f,\n\tuImpossibleMix: vec4f,\n\tuExperimentView: vec4f,\n\tuImpossible: vec4f,\n\tuRecursion: vec4f,\n\tuRecursionStyle: vec4f,\n\tuRecursionLook: vec4f,\n\t@size(16) uSolid: vec3f,\n\t@size(16) uAtt: f32,\n\t@size(16) uSize: f32,\n\t@size(16) uPR: f32,\n\t@size(16) uGlyph: vec3f,\n\t@size(16) uColorBy: f32,\n\t@size(16) uBright: f32,\n\t@size(16) uMaskShow: f32,\n\t@size(16) uP0: vec3f,\n\t@size(16) uP1: vec3f,\n\t@size(16) uP2: vec3f,\n\t@size(16) uSliceC: vec3f,\n\t@size(16) uMarkC: vec3f,\n\tuSplat: vec4f,\n\t@size(16) uPx: vec2f,\n\t@size(16) uTime: f32,\n\t@size(16) uTOff: f32,\n\t@size(16) uMorph: f32,\n\tuMorphS: vec4f,\n\tuMorphO: vec4f,\n\tuMorphD: vec4f,\n\t@size(16) uSettle: f32,\n\t@size(16) uBeat: f32,\n\t@size(16) uYR: vec2f,\n\t@size(16) uMouse: vec3f,\n\t@size(16) uMouseOn: f32,\n\t@size(16) uShade: f32,\n\tuCurlP: vec4f,\n\tuSpecP: vec4f,\n\tuWaveP: vec4f,\n\tuWaveSrc: vec4f,\n\tuPulseP: vec4f,\n\tuVoxelP: vec4f,\n\tuGlitchP: vec4f,\n\tuBlast: vec4f,\n\tuFlow: vec4f,\n\tuDisP: vec4f,\n\tuScope: vec4f,\n\tuScopeP: vec4f,\n\tuScopeQ: vec4f,\n\t@size(16) uScopeC: vec3f,\n\tuDepth: vec4f,\n\tuDepthP: vec4f,\n\tuDepthQ: vec4f,\n\t@size(16) uFlat: f32,\n\tuCurl: vec4f,\n\tuSpec: vec4f,\n\tuWave: vec4f,\n\tuTwist: vec4f,\n\tuPulse: vec4f,\n\tuVoxel: vec4f,\n\tuJitter: vec4f,\n\tuCursor: vec4f,\n\tuMask: vec4f,\n\tuMaskA: vec4f,\n\tuGlitch: vec4f,\n\tuContact: vec4f,\n\tuShockP: vec4f,\n\tuTrk: array<vec4f, 16>,\n\tuHand: array<vec4f, 12>,\n\tuGrav: vec4f,\n\tuSlice: vec4f,\n\tuSliceM: vec4f,\n\tuMark: vec4f,\n\tuGravT: vec4f,\n\tuPhysP: vec4f,\n\t@size(16) uAsm: f32,\n\tuDis: vec4f,\n\t@size(16) uDisT: f32,\n\t@size(16) uAnimN: f32,\n\t@size(16) uCen: vec3f,\n\tuDisQ: vec4f,\n\tuGravP: vec4f,\n\tuHandP: vec4f,\n\tuImp: array<vec4f, 32>,\n\tuShock: array<vec4f, 4>,\n\tuExp: vec4f,\n\tuExpP: vec4f,\n\tuGrow: vec4f,\n\tuGrowP: vec4f,\n\t@size(16) uGrowSeed: vec3f,\n\tuJel: array<vec4f, 3>,\n\tuJelO: array<vec4f, 3>,\n\tuJelP: vec4f,\n\tuPhysics: vec4f,\n\t@size(16) uCollapseTime: f32,\n\tuCrumble: vec4f,\n\tuCrumbleT: array<vec4f, 64>,\n\tuBrushHits: array<vec4f, 20>,\n\tuPaintP: vec4f,\n\tuBrushParam: vec4f,\n\tuLookP2: vec4f,\n\tuLookP3: vec4f,\n\tuLookP4: vec4f,\n\tuLookP5: vec4f,\n\t@size(16) uGlow: f32,\n\tuDof: vec4f,\n\tuHyp: vec4f,\n\tuHypP: vec4f,\n\tuCh: vec4f,\n\tuChA: vec4f,\n\tuFr: vec4f,\n\tuFr2: vec4f,\n\tuFr3: vec4f,\n\tuFr4: vec4f,\n\tuFr5: vec4f,\n\tuHero: vec4f,\n\tuFr6: vec4f,\n\tuFr7: vec4f,\n\tuFr8: vec4f,\n\tuFr9: vec4f,\n\tuFrE: vec4f,\n\tuShoot: vec4f,\n\tuShootP: vec4f,\n\tuShootD: vec4f,\n\tuShootE: vec4f,\n\tuShootC: vec4f,\n\tuShootS: array<vec4f, 24>,\n\tuShootN: array<vec4f, 24>,\n\tuShootB: array<vec4f, 6>,\n\tuScr: vec4f,\n\tuScrP: vec4f,\n\tuScrD: vec4f,\n\tuScrQ: vec4f,\n\t@size(16) uScrMN: f32,\n\tuSlit: vec4f,\n\tuSlitP: vec4f,\n\tuSlitG: vec4f,\n\tuSort: vec4f,\n\tuSortP: vec4f,\n\tmodelMatrix: mat4x4f,\n\tmodelViewMatrix: mat4x4f,\n\tprojectionMatrix: mat4x4f,\n\tviewMatrix: mat4x4f,\n\tnormalMatrix: mat3x3f,\n\t@size(16) uRes: vec2f,\n\t@size(16) uExposure: f32,\n\t@size(16) uTone: f32,\n\t@size(16) uDens: f32,\n\t@size(16) uGhost: f32,\n\t@size(16) uShape: f32,\n\tuShd: vec4f,\n\tuShdL: vec4f,\n\tuShdP: vec4f,\n\t@size(16) uShdC: vec3f,\n\tuLink: vec4f,\n\tuLinkP: vec4f,\n\t@size(16) uLinkW: f32,\n\t@size(16) uScopeW: f32,\n\t@size(16) uScopeLB: f32,\n}\n@group(0) @binding(0) var<uniform> fr: Frame;\n@group(0) @binding(1) var<storage, read> outClip: array<vec4f>;\n@group(0) @binding(2) var<storage, read> outV0: array<vec4f>;\n@group(0) @binding(3) var<storage, read> outV1: array<vec4f>;\n@group(0) @binding(4) var atlasTex: texture_2d<f32>;\n@group(0) @binding(5) var linSamp: sampler;\n\nvar<private> vC: vec3f;\nvar<private> vA: f32;\nvar<private> vSide: f32;\nvar<private> gl_FragColor: vec4f;\n\nfn frag_main_() {\n\tvar edge: f32 = (1.0 - smoothstep(0.35, 1.0, abs(vSide)));\n\tgl_FragColor = vec4f((vC * ((vA * edge))), (vA * edge));\n}\n\n\n\nfn toneNeutral(c0: vec3f, exposure: f32) -> vec3f {\n\tlet startCompression = 0.8 - 0.04;\n\tlet desaturation = 0.15;\n\tvar color = c0 * exposure;\n\tlet x = min(color.r, min(color.g, color.b));\n\tlet offset = select(0.04, x - 6.25 * x * x, x < 0.08);\n\tcolor = color - offset;\n\tlet peak = max(color.r, max(color.g, color.b));\n\tif (peak < startCompression) { return color; }\n\tlet d = 1.0 - startCompression;\n\tlet newPeak = 1.0 - d * d / (peak + d - startCompression);\n\tcolor = color * (newPeak / peak);\n\tlet g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);\n\treturn mix(color, vec3f(newPeak), g);\n}\nfn rrtAndOdtFit(v: vec3f) -> vec3f {\n\tlet a = v * (v + 0.0245786) - 0.000090537;\n\tlet b = v * (0.983729 * v + 0.4329510) + 0.238081;\n\treturn a / b;\n}\nfn toneAces(c0: vec3f, exposure: f32) -> vec3f {\n\tlet inM = mat3x3f(vec3f(0.59719, 0.07600, 0.02840), vec3f(0.35458, 0.90834, 0.13383), vec3f(0.04823, 0.01566, 0.83777));\n\tlet outM = mat3x3f(vec3f(1.60475, -0.10208, -0.00327), vec3f(-0.53108, 1.10813, -0.07276), vec3f(-0.07367, -0.00605, 1.07602));\n\tvar color = c0 * (exposure / 0.6);\n\tcolor = inM * color;\n\tcolor = rrtAndOdtFit(color);\n\tcolor = outM * color;\n\treturn saturate(color);\n}\nfn agxContrast(x: vec3f) -> vec3f {\n\tlet x2 = x * x;\n\tlet x4 = x2 * x2;\n\treturn 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;\n}\nfn toneAgx(c0: vec3f, exposure: f32) -> vec3f {\n\tlet rec2020ToSrgb = mat3x3f(vec3f(1.6605, -0.1246, -0.0182), vec3f(-0.5876, 1.1329, -0.1006), vec3f(-0.0728, -0.0083, 1.1187));\n\tlet srgbToRec2020 = mat3x3f(vec3f(0.6274, 0.0691, 0.0164), vec3f(0.3293, 0.9195, 0.0880), vec3f(0.0433, 0.0113, 0.8956));\n\tlet inset = mat3x3f(vec3f(0.856627153315983, 0.137318972929847, 0.11189821299995), vec3f(0.0951212405381588, 0.761241990602591, 0.0767994186031903), vec3f(0.0482516061458583, 0.101439036467562, 0.811302368396859));\n\tlet outset = mat3x3f(vec3f(1.1271005818144368, -0.1413297634984383, -0.14132976349843826), vec3f(-0.11060664309660323, 1.157823702216272, -0.11060664309660294), vec3f(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405));\n\tlet minEv = -12.47393;\n\tlet maxEv = 4.026069;\n\tvar color = c0 * exposure;\n\tcolor = srgbToRec2020 * color;\n\tcolor = inset * color;\n\tcolor = max(color, vec3f(1e-10));\n\tcolor = log2(color);\n\tcolor = (color - minEv) / (maxEv - minEv);\n\tcolor = clamp(color, vec3f(0.0), vec3f(1.0));\n\tcolor = agxContrast(color);\n\tcolor = outset * color;\n\tcolor = pow(max(vec3f(0.0), color), vec3f(2.2));\n\tcolor = rec2020ToSrgb * color;\n\treturn clamp(color, vec3f(0.0), vec3f(1.0));\n}\nfn toneMap(c: vec3f, exposure: f32, mode: f32) -> vec3f {\n\tif (mode < 0.5) { return c; }\n\tif (mode < 1.5) { return toneNeutral(c, exposure); }\n\tif (mode < 2.5) { return toneAces(c, exposure); }\n\treturn toneAgx(c, exposure);\n}\nfn linearToSrgb(v: vec3f) -> vec3f {\n\treturn select(pow(v, vec3f(0.41666)) * 1.055 - vec3f(0.055), v * 12.92, v <= vec3f(0.0031308));\n}\n\nstruct VOut {\n\t@builtin(position) clip: vec4f,\n\t@location(0) v0: vec4f,\n\t@location(1) v1: vec4f,\n}\n\n@vertex\nfn vs(@builtin(vertex_index) vi: u32) -> VOut {\n\tvar clip = outClip[vi];\n\tclip.z = (clip.z + clip.w) * 0.5;\n\tvar o: VOut;\n\to.clip = clip;\n\to.v0 = outV0[vi];\n\to.v1 = outV1[vi];\n\treturn o;\n}\n\nfn setup_in(in: VOut) {\n\tvC = in.v0.xyz;\n\tvA = in.v0.w;\n\tvSide = in.v1.x;\n}\n\n@fragment\nfn fs(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn vec4f(linearToSrgb(toneMap(gl_FragColor.rgb, fr.uExposure, fr.uTone)), gl_FragColor.a);\n}\n\n@fragment\nfn fs_raw(in: VOut) -> @location(0) vec4f {\n\tsetup_in(in);\n\tfrag_main_();\n\treturn gl_FragColor;\n}\n",
 "attrs": [
 [
 "aOrigin",
@@ -78306,8 +81969,11 @@ this.pts.setCloud(attrs, g.attributes.aOrigin.count, layer);
 S.geo = g;
 S.versions = {};
 for (const k of ATTRS) S.versions[k] = g.attributes[k].version;
+S.order = null;
+this._syncOrder(g, S, layer);
 return true;
 }
+this._syncOrder(g, S, layer);
 const changed = [];
 for (const k of ATTRS) {
 const v = g.attributes[k].version;
@@ -78318,6 +81984,14 @@ changed.push(k);
 }
 if (changed.length) this.pts.updateAttributes(changed, layer);
 return true;
+}
+_syncOrder(g, S, layer) {
+const ix = layer === 'main' ? g.index : null;
+const key = ix ? ix.array : null;
+if (S.order === key && (!ix || S.orderVer === ix.version)) return;
+S.order = key;
+S.orderVer = ix ? ix.version : -1;
+this.pts.setOrder(key, layer);
 }
 _syncTextures() {
 const e = this.engine;
@@ -78334,6 +82008,12 @@ const spec = e.specTex;
 if (spec && S.spec !== spec.version) {
 S.spec = spec.version;
 pts.setSpectrum(spec.image.data);
+}
+const sp = sh.uSplatTex?.value;
+if (sh.uSplat?.value.x > 0.5 && sp?.image?.data instanceof Float32Array && (S.splat !== sp || S.splatVer !== sp.version)) {
+S.splat = sp;
+S.splatVer = sp.version;
+pts.setSplatTex(sp.image.data, sp.image.width, sp.image.height);
 }
 const piece = e.pieceTex;
 if (piece && S.piece !== piece.version) {
@@ -85946,6 +89626,11 @@ __defs['src/i18n/more.js'] = function (__exports, __req) {
 __def(__exports, 'default', () => __default);
 const __default = {
 en: {
+'Показывать как': 'Show as',
+'Мягкие пятна, как в настоящем скане': 'Soft blobs, like in the real scan',
+'Так же и в режиме «Эффекты»': 'Same in Effects mode',
+'Обычное облако точек': 'Plain point cloud',
+'Файл сплатов пустой или повреждён': 'The splat file is empty or damaged',
 'Убрать ободок': "Remove outline",
 'Сила свечения': "Glow strength",
 'Настоящие цвета и текстура модели': "The model’s real colors and texture",
@@ -86180,6 +89865,7 @@ en: {
 'Удаление точек': 'Point deletion',
 'Перекраска точек': 'Point recoloring',
 'Удалено точек: {}': 'Points deleted: {}',
+'Загружено: {}. Точек: {}': 'Loaded: {}. Points: {}',
 'Закрашено точек: {}': 'Points painted: {}',
 'Цвет точек переключён на «Текстура»: иначе перекраска не видна': 'Point color switched to “Texture”, otherwise the recoloring is not visible',
 'Датамош': 'Datamosh',
@@ -87381,6 +91067,11 @@ en: {
 'Затухание упавших': 'Fade of fallen pieces',
 },
 uk: {
+'Показывать как': 'Показувати як',
+'Мягкие пятна, как в настоящем скане': 'М’які плями, як у справжньому скані',
+'Так же и в режиме «Эффекты»': 'Так само й у режимі «Ефекти»',
+'Обычное облако точек': 'Звичайна хмара точок',
+'Файл сплатов пустой или повреждён': 'Файл сплатів порожній або пошкоджений',
 'Убрать ободок': "Прибрати обідок",
 'Сила свечения': "Сила світіння",
 'Настоящие цвета и текстура модели': "Справжні кольори й текстура моделі",
@@ -87615,6 +91306,7 @@ uk: {
 'Удаление точек': 'Видалення точок',
 'Перекраска точек': 'Перефарбування точок',
 'Удалено точек: {}': 'Видалено точок: {}',
+'Загружено: {}. Точек: {}': 'Завантажено: {}. Точок: {}',
 'Закрашено точек: {}': 'Зафарбовано точок: {}',
 'Цвет точек переключён на «Текстура»: иначе перекраска не видна': 'Колір точок перемкнено на «Текстура»: інакше перефарбування не видно',
 'Датамош': 'Датамош',
@@ -88816,6 +92508,11 @@ uk: {
 'Затухание упавших': 'Згасання впалих',
 },
 es: {
+'Показывать как': 'Mostrar como',
+'Мягкие пятна, как в настоящем скане': 'Manchas suaves, como en el escaneo real',
+'Так же и в режиме «Эффекты»': 'Igual en el modo Efectos',
+'Обычное облако точек': 'Nube de puntos normal',
+'Файл сплатов пустой или повреждён': 'El archivo de splats está vacío o dañado',
 'Убрать ободок': "Quitar el borde",
 'Сила свечения': "Intensidad del resplandor",
 'Настоящие цвета и текстура модели': "Colores y textura reales del modelo",
@@ -89050,6 +92747,7 @@ es: {
 'Удаление точек': 'Eliminación de puntos',
 'Перекраска точек': 'Recoloración de puntos',
 'Удалено точек: {}': 'Puntos eliminados: {}',
+'Загружено: {}. Точек: {}': 'Cargado: {}. Puntos: {}',
 'Закрашено точек: {}': 'Puntos pintados: {}',
 'Цвет точек переключён на «Текстура»: иначе перекраска не видна': 'El color de los puntos cambió a «Textura»: si no, el recoloreado no se ve',
 'Датамош': 'Datamosh',
@@ -90251,6 +93949,11 @@ es: {
 'Затухание упавших': 'Atenuación de los caídos',
 },
 de: {
+'Показывать как': 'Anzeigen als',
+'Мягкие пятна, как в настоящем скане': 'Weiche Flecken wie im echten Scan',
+'Так же и в режиме «Эффекты»': 'Genauso im Modus „Effekte“',
+'Обычное облако точек': 'Normale Punktwolke',
+'Файл сплатов пустой или повреждён': 'Die Splat-Datei ist leer oder beschädigt',
 'Убрать ободок': "Rand entfernen",
 'Сила свечения': "Leuchtstärke",
 'Настоящие цвета и текстура модели': "Echte Farben und Textur des Modells",
@@ -90485,6 +94188,7 @@ de: {
 'Удаление точек': 'Punkte löschen',
 'Перекраска точек': 'Punkte umfärben',
 'Удалено точек: {}': 'Punkte gelöscht: {}',
+'Загружено: {}. Точек: {}': 'Geladen: {}. Punkte: {}',
 'Закрашено точек: {}': 'Punkte eingefärbt: {}',
 'Цвет точек переключён на «Текстура»: иначе перекраска не видна': 'Die Punktfarbe wurde auf „Textur“ umgestellt, sonst ist das Umfärben nicht sichtbar',
 'Датамош': 'Datamosh',
@@ -93427,7 +97131,7 @@ this._heroTex.generateMipmaps = false;
 u.uHeroTex.value = this._heroTex;
 u.uHero.value.set(cols, rows, count, 1);
 this.hero.visible = true;
-this.hero.material.blending = this.material.blending;
+this.hero.material.blending = this.material.blending === THREE.CustomBlending ? THREE.NormalBlending : this.material.blending;
 }
 _framesFollow(F, fr) {
 const pts = this.points;
@@ -93515,6 +97219,7 @@ return a;
 __defs['src/effects/shapes/cloud-utils.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'reorderAnim', () => reorderAnim);
+__def(__exports, 'reorderSplat', () => reorderSplat);
 __def(__exports, 'fitCount', () => fitCount);
 __def(__exports, 'normalizeCloud', () => normalizeCloud);
 __def(__exports, 'shuffleCloud', () => shuffleCloud);
@@ -93537,6 +97242,12 @@ out.bw[i * 4 + k] = a.bw[j * 4 + k];
 }
 return out;
 }
+function reorderSplat(s, src) {
+if (!s) return undefined;
+const out = new Float32Array(src.length * 8);
+for (let i = 0; i < src.length; i++) out.set(s.subarray(src[i] * 8, src[i] * 8 + 8), i * 8);
+return out;
+}
 function fitCount(c, n) {
 if (c.count === n) return c;
 const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Float32Array(n * 3);
@@ -93550,7 +97261,7 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, splat: reorderSplat(c.splat, src) };
 }
 function normalizeCloud(c) {
 const p = c.positions;
@@ -93572,7 +97283,13 @@ out[i] = (p[i] - cx) * k;
 out[i + 1] = (p[i + 1] - cy) * k;
 out[i + 2] = (p[i + 2] - cz) * k;
 }
-return { positions: out, normals: c.normals, colors: c.colors, count: c.count, anim: c.anim, norm: { cx, cy, cz, k, floorY: (miny - cy) * k } };
+let splat;
+if (c.splat) {
+splat = new Float32Array(c.splat);
+const k2 = k * k;
+for (let i = 0; i < splat.length; i += 8) for (let j = 0; j < 6; j++) splat[i + j] *= k2;
+}
+return { positions: out, normals: c.normals, colors: c.colors, count: c.count, anim: c.anim, norm: { cx, cy, cz, k, floorY: (miny - cy) * k }, splat };
 }
 function shuffleCloud(c) {
 const n = c.count;
@@ -93600,7 +97317,7 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, animBox: c.animBox };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, animBox: c.animBox, splat: reorderSplat(c.splat, src) };
 }
 function mortonSort(c) {
 const n = c.count;
@@ -93639,7 +97356,7 @@ nor[i * 3 + k] = c.normals[j * 3 + k];
 col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 }
 }
-return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm };
+return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, splat: reorderSplat(c.splat, src) };
 }
 };
 __defs['src/io/gif-encoder.js'] = function (__exports, __req) {
@@ -95981,6 +99698,7 @@ vis.array[offset + 1] = rnd < frac ? 1 : 0;
 vis.needsUpdate = true;
 }
 o.needsUpdate = t.needsUpdate = true;
+this._applySplat(target);
 this.cloudKey = key;
 this._materialNorm = target.norm;
 this._animOut = this._animIn || this._animCloud || null;
@@ -96116,6 +99834,7 @@ uShoot: U(new THREE.Vector4()), uShootP: U(new THREE.Vector4()), uShootD: U(new 
 uScr: U(new THREE.Vector4()), uScrP: U(new THREE.Vector4(0, 0.4, 1, 1.78)), uScrTex: U(scrDummy()), uScrD: U(new THREE.Vector4(0, 0.5, 1, 1)), uScrQ: U(new THREE.Vector4()), uScrDep: U(scrDummy()), uScrMTex: U(scrDummy()), uScrMN: U(1),
 uSlit: U(new THREE.Vector4()), uSlitP: U(new THREE.Vector4()), uSlitG: U(new THREE.Vector4(1, 1, 1, 1)), uSlitTex: U(frDummyTex()),
 uSort: U(new THREE.Vector4()), uSortP: U(new THREE.Vector4(1, 1, 1, 0)), uSortTex: U(frDummy2D()),
+uSplat: U(new THREE.Vector4()), uSplatTex: U(frDummy2D()), uPx: U(new THREE.Vector2(1, 1)),
 uScopeC: U(new THREE.Color(0.24, 1, 0.48)), uScopeW: U(2.4), uScopeLB: U(1), uDepth: U(new THREE.Vector4()), uDepthP: U(new THREE.Vector4()), uDepthQ: U(new THREE.Vector4()), uFlat: U(0), uScope: U(new THREE.Vector4()), uScopeP: U(new THREE.Vector4()), uScopeQ: U(new THREE.Vector4()), uShape: U(1), uCurlP: U(new THREE.Vector4()), uSpecP: U(new THREE.Vector4()), uWaveP: U(new THREE.Vector4()), uWaveSrc: U(new THREE.Vector4()), uPulseP: U(new THREE.Vector4()), uVoxelP: U(new THREE.Vector4()), uGlitchP: U(new THREE.Vector4()), uBlast: U(new THREE.Vector4()), uFlow: U(new THREE.Vector4()), uDisP: U(new THREE.Vector4()), uSolid: U(new THREE.Color()), uAtt: U(1), uHand: U(Array.from({ length: 12 }, () => new THREE.Vector4())), uHandP: U(new THREE.Vector4()), uGrav: U(new THREE.Vector4()), uGravT: U(new THREE.Vector4()), uPhysP: U(new THREE.Vector4()), uAsm: U(0), uDis: U(new THREE.Vector4()), uDisT: U(0.8), uAnimN: U(0), uCen: U(new THREE.Vector3()), uExp: U(new THREE.Vector4()), uExpP: U(new THREE.Vector4()), uPieceTex: U(pieceTex), uGrow: U(new THREE.Vector4()), uGrowP: U(new THREE.Vector4()), uGrowSeed: U(new THREE.Vector3()), uJel: U(Array.from({ length: 3 }, () => new THREE.Vector4(0, 0, 0, -99))), uJelO: U(Array.from({ length: 3 }, () => new THREE.Vector4())), uJelP: U(new THREE.Vector4()), uDisQ: U(new THREE.Vector4(0.32, 1, 0.35, 0.85)), uGravP: U(new THREE.Vector4()), uRes: U(new THREE.Vector2(1, 1)), uLinkW: U(1.8),
 };
 }
@@ -96140,51 +99859,61 @@ varying float vD;
 varying float vDk;
 varying float vCoc;
 varying float vGl;
+varying vec4 vSp;
 void main() {
 	vec2 c = gl_PointCoord - 0.5;
-
-	float dm = length(c);
-	float gA = 1.0;
-	if (uGlyph.x > 0.5) {
-		vec2 guv = vec2((floor(vGl * (uGlyph.z - 0.001)) + gl_PointCoord.x) / uGlyph.z, 1.0 - gl_PointCoord.y);
-		gA = texture2D(uAtlas, guv).a;
-		if (gA < 0.3) discard;
-		dm = 0.0;
-	}
-	if (uShape < 0.5) dm = max(abs(c.x), abs(c.y));
-	else if (uShape > 3.5 && uShape < 4.5) dm = abs(c.x) + abs(c.y);
-	if (dm > 0.5) discard;
-	if (uShape > 2.5 && uShape < 3.5 && dm < 0.29) discard;
-	if (uShape > 4.5 && min(abs(c.x), abs(c.y)) > 0.16) discard;
-	float r2 = dm * dm;
-	float core = uGlyph.x > 0.5 ? gA : 1.0 - smoothstep(0.0, 0.25, r2);
-	if (uShape > 2.5 && uShape < 3.5) core = 1.0 - smoothstep(0.0, 0.1, abs(dm - 0.4));
-	float sph = 1.0;
-	if (uShape > 1.5 && uShape < 2.5) {
-		vec3 n = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
-		sph = 0.4 + 0.75 * max(dot(n, normalize(vec3(-0.4, 0.6, 0.7))), 0.0);
-	}
-	vec3 specCol = vec3(0.0);
-	if (uLookP4.x > 0.001 && uGlyph.x < 0.5) {
-		vec3 ns = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
-		specCol = mix(vColor, vec3(1.0), 0.65) * pow(max(dot(ns, normalize(vec3(-0.35, 0.55, 0.75))), 0.0), 18.0) * uLookP4.x * 1.4;
-	}
-	if (vCoc > 0.01) {
-		float bokeh = 1.0 - smoothstep(0.16, 0.25, r2);
-		core = mix(core, bokeh, vCoc * 0.8);
-	}
-	float dofAlpha = 1.0 / (1.0 + vCoc * 1.8) * clamp((1.0 - smoothstep(0.5 - 0.4 * uLookP3.z, 0.5, dm)) * (1.0 + 0.9 * uLookP3.z), 0.0, 1.0);
-	if (uAdd > 0.5) {
-		float aura = pow(core, mix(1.8, 0.7, uGlow));
-		float sizeK = 0.5 + uGlow;
-		vec3 col = (vColor * (0.08 + aura * (0.2 + uGlow * 0.28)) + vColor * vD * 0.08) * uDens * uGhost * dofAlpha * sph * (1.0 - vDk) / (sizeK * sizeK);
-		float ga = core * uGhost * dofAlpha * (1.0 - vDk);
-
-		if (uFr.x > 0.5) ga *= clamp(dot(vColor, vec3(0.3, 0.59, 0.11)) * 5.0, 0.0, 1.0);
-		gl_FragColor = vec4(col + specCol * ga, ga);
+	if (vSp.w > 0.0) {
+		vec2 q = vec2(c.x, -c.y);
+		float pw = 0.5 * (vSp.x * q.x * q.x + 2.0 * vSp.y * q.x * q.y + vSp.z * q.y * q.y);
+		if (pw > 4.0) discard;
+		float sa = vSp.w * exp(-pw) * uGhost * (1.0 - vDk);
+		if (sa < 0.004) discard;
+		if (uAdd > 0.5) gl_FragColor = vec4(vColor * uDens * (0.2 + 0.25 * uGlow), sa);
+		else gl_FragColor = vec4(vColor, sa);
 	} else {
+		float dm = length(c);
+		float gA = 1.0;
+		if (uGlyph.x > 0.5) {
+			vec2 guv = vec2((floor(vGl * (uGlyph.z - 0.001)) + gl_PointCoord.x) / uGlyph.z, 1.0 - gl_PointCoord.y);
+			gA = texture2D(uAtlas, guv).a;
+			if (gA < 0.3) discard;
+			dm = 0.0;
+		}
+		if (uShape < 0.5) dm = max(abs(c.x), abs(c.y));
+		else if (uShape > 3.5 && uShape < 4.5) dm = abs(c.x) + abs(c.y);
+		if (dm > 0.5) discard;
+		if (uShape > 2.5 && uShape < 3.5 && dm < 0.29) discard;
+		if (uShape > 4.5 && min(abs(c.x), abs(c.y)) > 0.16) discard;
+		float r2 = dm * dm;
+		float core = uGlyph.x > 0.5 ? gA : 1.0 - smoothstep(0.0, 0.25, r2);
+		if (uShape > 2.5 && uShape < 3.5) core = 1.0 - smoothstep(0.0, 0.1, abs(dm - 0.4));
+		float sph = 1.0;
+		if (uShape > 1.5 && uShape < 2.5) {
+			vec3 n = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
+			sph = 0.4 + 0.75 * max(dot(n, normalize(vec3(-0.4, 0.6, 0.7))), 0.0);
+		}
+		vec3 specCol = vec3(0.0);
+		if (uLookP4.x > 0.001 && uGlyph.x < 0.5) {
+			vec3 ns = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
+			specCol = mix(vColor, vec3(1.0), 0.65) * pow(max(dot(ns, normalize(vec3(-0.35, 0.55, 0.75))), 0.0), 18.0) * uLookP4.x * 1.4;
+		}
+		if (vCoc > 0.01) {
+			float bokeh = 1.0 - smoothstep(0.16, 0.25, r2);
+			core = mix(core, bokeh, vCoc * 0.8);
+		}
+		float dofAlpha = 1.0 / (1.0 + vCoc * 1.8) * clamp((1.0 - smoothstep(0.5 - 0.4 * uLookP3.z, 0.5, dm)) * (1.0 + 0.9 * uLookP3.z), 0.0, 1.0);
+		if (uAdd > 0.5) {
+			float aura = pow(core, mix(1.8, 0.7, uGlow));
+			float sizeK = 0.5 + uGlow;
+			vec3 col = (vColor * (0.08 + aura * (0.2 + uGlow * 0.28)) + vColor * vD * 0.08) * uDens * uGhost * dofAlpha * sph * (1.0 - vDk) / (sizeK * sizeK);
+			float ga = core * uGhost * dofAlpha * (1.0 - vDk);
 
-		gl_FragColor = vec4(vColor * (uFr.x > 0.5 ? 1.0 : mix(0.55 + 0.45 * core, 1.0, uLookP3.w)) * sph + specCol, dofAlpha * (1.0 - vDk));
+			if (uFr.x > 0.5) ga *= clamp(dot(vColor, vec3(0.3, 0.59, 0.11)) * 5.0, 0.0, 1.0);
+			gl_FragColor = vec4(col + specCol * ga, ga);
+		} else {
+
+			gl_FragColor = vec4(vColor * (uFr.x > 0.5 ? 1.0 : mix(0.55 + 0.45 * core, 1.0, uLookP3.w)) * sph + specCol, dofAlpha * (1.0 - vDk));
+		}
 	}
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
@@ -96377,12 +100106,14 @@ this._materialNorm = c.norm;
 this.morph = 1;
 this.morphing = false;
 this.app.viewport.scene.add(pts);
+this._applySplat(c);
 this._computeLinks();
 }
 _disposePoints() {
 if (!this.points) return;
 this._disposeExperiments();
 this._disposeMaterialGeometry();
+this._disposeSplat();
 this.app.viewport.scene.remove(this.points);
 this.points.traverse((o) => {
 if (o.geometry && o !== this.points) o.geometry.dispose();
@@ -99466,11 +103197,15 @@ uniform vec3 uP1;
 uniform vec3 uP2;
 uniform vec3 uSliceC;
 uniform vec3 uMarkC;
+uniform vec4 uSplat;
+uniform highp sampler2D uSplatTex;
+uniform vec2 uPx;
 varying vec3 vColor;
 varying float vD;
 varying float vDk;
 varying float vCoc;
 varying float vGl;
+varying vec4 vSp;
 ` + common + `
 #ifdef VSHOOT
 
@@ -100478,6 +104213,7 @@ void main() {
 	s *= 1.0 - 0.85 * gHypF;
 	s *= (1.0 + gScopeT * uScopeQ.y + gScopeG * uScopeQ.z * 2.5 + gDepthG * 0.8) * (1.0 - gScopeD);
 
+	float sMod = s * experimentScale * (1.0 - 0.45 * gCrumbleFade) / max(uSize * uPR, 0.0001);
 	s *= uAtt > 0.001 ? 0.73 * uAtt / max(-mv.z, uAtt * 0.1) : 0.73;
 	s *= 1.0 + 0.5 * uLookP3.z;
 #ifndef SHADOW
@@ -100487,6 +104223,48 @@ void main() {
 	s *= mix(1.0, 2.8, uShd.y);
 #endif
 	gl_PointSize = clamp(s * experimentScale * (1.0 - 0.45 * gCrumbleFade), 1.0, 95.0);
+	vSp = vec4(0.0);
+#ifndef SHADOW
+#ifndef HERO
+	if (uSplat.x > 0.5) {
+		int si = int(aIdx * uSplat.w + 0.5) * 2;
+		ivec2 sst = ivec2(si % 2048, si / 2048);
+		vec4 sca = texelFetch(uSplatTex, sst, 0);
+		vec4 scb = texelFetch(uSplatTex, sst + ivec2(1, 0), 0);
+		if (scb.w > 0.5) {
+			float sk = sMod * uSplat.y;
+			vec3 sr0 = vec3(sca.x, sca.y, sca.z) * (sk * sk);
+			vec3 sr1 = vec3(sca.y, sca.w, scb.x) * (sk * sk);
+			vec3 sr2 = vec3(sca.z, scb.x, scb.y) * (sk * sk);
+			vec2 sfoc = vec2(projectionMatrix[0][0], projectionMatrix[1][1]) * 0.5 * uPx;
+			vec3 j0 = vec3(sfoc.x, 0.0, 0.0);
+			vec3 j1 = vec3(0.0, sfoc.y, 0.0);
+			if (projectionMatrix[3][3] < 0.5) {
+				float siz = 1.0 / mv.z;
+				j0 = vec3(sfoc.x * siz, 0.0, -sfoc.x * mv.x * siz * siz);
+				j1 = vec3(0.0, sfoc.y * siz, -sfoc.y * mv.y * siz * siz);
+			}
+			vec3 mc0 = modelViewMatrix[0].xyz;
+			vec3 mc1 = modelViewMatrix[1].xyz;
+			vec3 mc2 = modelViewMatrix[2].xyz;
+			vec3 t0 = vec3(dot(mc0, j0), dot(mc1, j0), dot(mc2, j0));
+			vec3 t1 = vec3(dot(mc0, j1), dot(mc1, j1), dot(mc2, j1));
+			vec3 v0 = vec3(dot(sr0, t0), dot(sr1, t0), dot(sr2, t0));
+			vec3 v1 = vec3(dot(sr0, t1), dot(sr1, t1), dot(sr2, t1));
+			float qa = dot(t0, v0) + 0.3;
+			float qd = dot(t1, v1) + 0.3;
+			float qb = dot(t0, v1);
+			float qdet = qa * qd - qb * qb;
+			float qmid = 0.5 * (qa + qd);
+			float qside = 2.0 * sqrt(8.0 * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
+			if (qdet > 0.0) {
+				gl_PointSize = clamp(qside, 1.0, uSplat.z);
+				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
+			}
+		}
+	}
+#endif
+#endif
 	if (gScopeD > 0.97 || dkv > 0.97 || gDrop > 0.5 || gGrow < 0.03 || gHypF > 0.97 || bite > 0.97) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -102432,13 +106210,21 @@ u.uP1.value.set(pal.c[1]);
 u.uP2.value.set(pal.c[2]);
 const add = look.blend === 'add';
 u.uAdd.value = add ? 1 : 0;
-const bl = add ? THREE.AdditiveBlending : THREE.NormalBlending;
-if (this.material.blending !== bl && this._gate(add ? 'vert|add' : 'vert|norm', true)) {
-for (const m of [this.material, ...this.ghosts.map((g) => g.material), ...(this.hero ? [this.hero.material] : [])]) {
+const soft = this._splatFrame(add) && !add;
+const bl = add ? THREE.AdditiveBlending : soft ? THREE.CustomBlending : THREE.NormalBlending;
+if (this.material.blending !== bl && this._gate(add || soft ? 'vert|add' : 'vert|norm', true)) {
+for (const m of [this.material, ...this.ghosts.map((g) => g.material)]) {
 m.blending = bl;
-m.transparent = add;
-m.depthWrite = !add;
+m.transparent = add || soft;
+m.depthWrite = !add && !soft;
 m.needsUpdate = true;
+}
+if (this.hero) {
+const hm = this.hero.material;
+hm.blending = add ? THREE.AdditiveBlending : THREE.NormalBlending;
+hm.transparent = add;
+hm.depthWrite = !add;
+hm.needsUpdate = true;
 }
 }
 if (this._tb === undefined) this._tb = -9;
@@ -103485,6 +107271,92 @@ u.uPhysics.value.set(Math.max(0.01, P.amount), P.gravity, P.bounce, 0);
 u.uPhysP.value.set(P.burst, P.peel, P.swirl, 0);
 u.uAsm.value = C.phase === 'asm' ? C.asm : 0;
 u.uCollapseTime.value = 0;
+}
+}
+};
+__defs['src/effects/engine/splats.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'SplatPart', () => SplatPart);
+const THREE = __req('vendor/three/build/three.module.js');
+const { DepthSorter } = __req('src/points/depth-sorter.js');
+const TEX_W = 2048;
+const _px = new THREE.Vector2();
+const _mv = new THREE.Matrix4();
+class SplatPart {
+_applySplat(c) {
+const sh = this.shared;
+const g = this.geometry;
+if (!sh || !g) return;
+const n = g.attributes.aOrigin.count;
+const data = c && c.splat && c.count === n ? c.splat : null;
+const old = sh.uSplatTex.value;
+if (!data) {
+sh.uSplat.value.x = 0;
+if (g.index) g.setIndex(null);
+this._splatSorter?.dispose();
+this._splatSorter = null;
+return;
+}
+const rows = Math.max(1, Math.ceil((n * 2) / TEX_W));
+const buf = new Float32Array(TEX_W * rows * 4);
+buf.set(data.subarray(0, n * 8));
+const tex = new THREE.DataTexture(buf, TEX_W, rows, THREE.RGBAFormat, THREE.FloatType);
+tex.minFilter = tex.magFilter = THREE.NearestFilter;
+tex.generateMipmaps = false;
+tex.needsUpdate = true;
+tex.userData.splat = true;
+sh.uSplatTex.value = tex;
+if (old && old !== tex && old.userData.splat) old.dispose();
+sh.uSplat.value.set(1, 1, this._splatMaxPx(), n);
+const order = new Uint32Array(n);
+for (let i = 0; i < n; i++) order[i] = i;
+const ix = new THREE.BufferAttribute(order, 1);
+ix.setUsage(THREE.DynamicDrawUsage);
+g.setIndex(ix);
+if (!this._splatSorter) this._splatSorter = new DepthSorter((out) => this._onSplatSorted(out), Uint32Array);
+this._splatSorter.load(c.positions);
+}
+_splatMaxPx() {
+if (this._splatMax) return this._splatMax;
+let max = 256;
+try {
+const gl = this.app.viewport.renderer.getContext();
+const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+if (range && range[1] > 1) max = Math.min(512, range[1]);
+} catch (e) {
+max = 256;
+}
+return (this._splatMax = max);
+}
+_onSplatSorted(out) {
+const ix = this.geometry?.index;
+if (!ix || ix.count !== out.length) return;
+this._splatSorter.recycle(ix.array);
+ix.array = out;
+ix.needsUpdate = true;
+}
+_splatFrame(add) {
+const sh = this.shared;
+const r = this.app.viewport.renderer;
+r.getDrawingBufferSize(_px);
+sh.uPx.value.copy(_px);
+const u = sh.uSplat.value;
+if (u.x < 0.5) return false;
+u.y = Math.sqrt(Math.max(0.05, this.app.settings.point.size) / 3);
+u.z = this._splatMaxPx();
+if (!add && this.points && this._splatSorter) {
+const cam = this.app.viewport.camera;
+this.points.updateWorldMatrix(true, false);
+const e = _mv.multiplyMatrices(cam.matrixWorldInverse, this.points.matrixWorld).elements;
+this._splatSorter.want([e[2], e[6], e[10], e[14]]);
+}
+return true;
+}
+_disposeSplat() {
+this._splatSorter?.dispose();
+this._splatSorter = null;
+const t = this.shared?.uSplatTex.value;
+if (t && t.userData.splat) t.dispose();
 }
 }
 };
@@ -106415,6 +110287,7 @@ const { RecordingPart } = __req('src/effects/engine/recording.js');
 const { ScreenPart } = __req('src/effects/engine/screen.js');
 const { SlitPart } = __req('src/effects/engine/slitscan.js');
 const { CrumblePart } = __req('src/effects/engine/crumble.js');
+const { SplatPart } = __req('src/effects/engine/splats.js');
 const { ChladniPart } = __req('src/effects/engine/chladni.js');
 const { ShootsPart } = __req('src/effects/engine/shoots.js');
 const { ShadowPart } = __req('src/effects/engine/shadow.js');
@@ -106767,7 +110640,7 @@ nav.paintLock = want;
 this.app.viewport.container.classList.toggle('paint-lock', want);
 }
 }
-mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, MaterialPart, CrumblePart);
+mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, MaterialPart, CrumblePart, SplatPart);
 };
 __defs['src/animation/anim-activity.js'] = function (__exports, __req) {
 'use strict';
@@ -107458,6 +111331,24 @@ const { FX_GROUP_NAMES, FX_ACTIONS, FX_LAYERS } = __req('src/effects/state/layer
 const { EXPERIMENT_IDS } = __req('src/effects/state/experiments.js');
 const { FX_PALETTES, BANDS, COLOR_BY_UI, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } = __req('src/effects/state/options.js');
 const { recDefaults, saveRecDefaults } = __req('src/effects/engine/recording.js');
+function worldCov(e, sp, i, out, o, fill) {
+const si = sp.idx[i];
+const c = sp.cov;
+const v = si * 6;
+const S = [c[v], c[v + 1], c[v + 2], c[v + 1], c[v + 3], c[v + 4], c[v + 2], c[v + 4], c[v + 5]];
+const M = [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
+const T = new Array(9);
+for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) T[r * 3 + q] = M[r * 3] * S[q] + M[r * 3 + 1] * S[3 + q] + M[r * 3 + 2] * S[6 + q];
+const W = (r, q) => (T[r * 3] * M[q * 3] + T[r * 3 + 1] * M[q * 3 + 1] + T[r * 3 + 2] * M[q * 3 + 2]) * fill;
+out[o] = W(0, 0);
+out[o + 1] = W(0, 1);
+out[o + 2] = W(0, 2);
+out[o + 3] = W(1, 1);
+out[o + 4] = W(1, 2);
+out[o + 5] = W(2, 2);
+out[o + 6] = sp.op[si] ?? 1;
+out[o + 7] = 1;
+}
 function makeModelProvider(app) {
 const root = app.viewport.root;
 const shown = (o) => {
@@ -107484,6 +111375,13 @@ let k = 0;
 let seen = 0;
 let next = 0;
 const animated = list.some((o) => o.userData.animPts);
+const splatOf = (o) => {
+const S = o.userData.splat;
+const idx = o.geometry.attributes.aSplat;
+return S && S.src.cov && idx && S.cfg.view !== 'points' ? { cov: S.src.cov, op: S.src.op, idx: idx.array } : null;
+};
+const splat = list.some(splatOf) ? new Float32Array(n * 8) : null;
+const fill = Math.min(2, Math.sqrt(Math.max(1, total / n)));
 const A = animated ? { parts: [], part: new Uint8Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: new Float32Array(n * 3) } : null;
 for (const o of list) {
 o.updateWorldMatrix(true, false);
@@ -107497,6 +111395,8 @@ else A.parts.push({ mesh: o, skinned: false });
 }
 const cnt = g.position.count;
 const nm = new THREE.Matrix3().getNormalMatrix(o.matrixWorld);
+const sp = splat && splatOf(o);
+const wm = sp ? o.matrixWorld.elements : null;
 for (let i = 0; i < cnt && k < n; i++, seen++) {
 if (seen < Math.floor(next)) continue;
 next += step;
@@ -107522,10 +111422,12 @@ v.fromBufferAttribute(g.normal, i).applyMatrix3(nm).normalize();
 normals.set([v.x, v.y, v.z], k * 3);
 } else normals[k * 3 + 1] = 1;
 if (g.color) colors.set([g.color.getX(i), g.color.getY(i), g.color.getZ(i)], k * 3);
+if (sp) worldCov(wm, sp, i, splat, k * 8, fill);
 k++;
 }
 }
 const out = { positions: positions.slice(0, k * 3), normals: normals.slice(0, k * 3), colors: colors.slice(0, k * 3), count: k };
+if (splat) out.splat = splat.slice(0, k * 8);
 if (A && A.parts.some((q) => q.skinned) && app.anim.has) out.animBox = app.anim.animatedBounds();
 if (A && A.parts.some((q) => q.skinned)) out.anim = { parts: A.parts, part: A.part.slice(0, k), bp: A.bp.slice(0, k * 3), bi: A.bi.slice(0, k * 4), bw: A.bw.slice(0, k * 4), bn: A.bn.slice(0, k * 3) };
 return out;
@@ -111844,7 +115746,7 @@ const ab = app.anim.animatedBounds();
 if (!ab.isEmpty()) app.nav.frameBox(ab, true, true);
 }
 const st = app.model.stats();
-this.toast(`Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris || st.points)}`, 'ok');
+this.toast(st.tris ? `Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris)}` : `Загружено: ${r.models.join(', ')}. Точек: ${formatInt(st.points || 0)}`, 'ok');
 const hasTex = app.model.materials().some((m) => m.map);
 if (!hasTex && st.tris) {
 setTimeout(() => this.toast('Текстур нет. Перетащите картинку на модель или нажмите «Текстура» вверху', 'info', 6500), 1200);

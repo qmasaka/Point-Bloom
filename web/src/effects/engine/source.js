@@ -449,6 +449,7 @@ vis.array[offset + 1] = rnd < frac ? 1 : 0;
 vis.needsUpdate = true;
 }
 o.needsUpdate = t.needsUpdate = true;
+this._applySplat(target);
 this.cloudKey = key;
 this._materialNorm = target.norm;
 this._animOut = this._animIn || this._animCloud || null;

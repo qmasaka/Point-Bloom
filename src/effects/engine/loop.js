@@ -142,13 +142,21 @@ export class LoopPart {
 			u.uP2.value.set(pal.c[2]);
 			const add = look.blend === 'add';
 			u.uAdd.value = add ? 1 : 0;
-			const bl = add ? THREE.AdditiveBlending : THREE.NormalBlending;
-			if (this.material.blending !== bl && this._gate(add ? 'vert|add' : 'vert|norm', true)) {
-				for (const m of [this.material, ...this.ghosts.map((g) => g.material), ...(this.hero ? [this.hero.material] : [])]) {
+			const soft = this._splatFrame(add) && !add;
+			const bl = add ? THREE.AdditiveBlending : soft ? THREE.CustomBlending : THREE.NormalBlending;
+			if (this.material.blending !== bl && this._gate(add || soft ? 'vert|add' : 'vert|norm', true)) {
+				for (const m of [this.material, ...this.ghosts.map((g) => g.material)]) {
 					m.blending = bl;
-					m.transparent = add;
-					m.depthWrite = !add;
+					m.transparent = add || soft;
+					m.depthWrite = !add && !soft;
 					m.needsUpdate = true;
+				}
+				if (this.hero) {
+					const hm = this.hero.material;
+					hm.blending = add ? THREE.AdditiveBlending : THREE.NormalBlending;
+					hm.transparent = add;
+					hm.depthWrite = !add;
+					hm.needsUpdate = true;
 				}
 			}
 			if (this._tb === undefined) this._tb = -9;

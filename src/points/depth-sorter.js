@@ -1,0 +1,135 @@
+function makeSorter() {
+	let centers = null;
+	let depth = null;
+	let keys = null;
+	const counts = new Uint32Array(65536);
+	const starts = new Uint32Array(65536);
+	return {
+		load(c) {
+			centers = c;
+			const n = c.length / 3;
+			depth = new Float32Array(n);
+			keys = new Uint16Array(n);
+		},
+		sort(row, out) {
+			const n = depth.length;
+			const a = row[0];
+			const b = row[1];
+			const c = row[2];
+			const w = row[3];
+			let lo = Infinity;
+			let hi = -Infinity;
+			for (let i = 0; i < n; i++) {
+				const z = a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2] + w;
+				depth[i] = z;
+				if (z < lo) lo = z;
+				if (z > hi) hi = z;
+			}
+			const scale = 65535 / (hi - lo || 1);
+			counts.fill(0);
+			for (let i = 0; i < n; i++) {
+				const k = ((depth[i] - lo) * scale) | 0;
+				keys[i] = k;
+				counts[k]++;
+			}
+			starts[0] = 0;
+			for (let k = 1; k < 65536; k++) starts[k] = starts[k - 1] + counts[k - 1];
+			for (let i = 0; i < n; i++) out[starts[keys[i]]++] = i;
+			return out;
+		},
+	};
+}
+
+function startSortWorker() {
+	if (typeof Worker === 'undefined') return null;
+	const code = `const sorter = (${makeSorter.toString()})();
+self.onmessage = (e) => {
+	const d = e.data;
+	if (d.centers) {
+		sorter.load(d.centers);
+		return;
+	}
+	const out = d.out && d.out.length === d.n ? d.out : new self[d.type](d.n);
+	sorter.sort(d.row, out);
+	self.postMessage({ id: d.id, out }, [out.buffer]);
+};`;
+	try {
+		const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+		const w = new Worker(url);
+		URL.revokeObjectURL(url);
+		return w;
+	} catch (e) {
+		return null;
+	}
+}
+
+export class DepthSorter {
+	constructor(onSorted, Type = Float32Array) {
+		this.onSorted = onSorted;
+		this.Type = Type;
+		this.worker = startSortWorker();
+		this.local = this.worker ? null : makeSorter();
+		if (this.worker) this.worker.onmessage = (e) => this._done(e.data);
+		this.count = 0;
+		this.id = 0;
+		this.pending = false;
+		this.wanted = null;
+		this.lastRow = null;
+		this.spare = null;
+	}
+
+	load(centers) {
+		const copy = new Float32Array(centers);
+		this.count = copy.length / 3;
+		this.id++;
+		this.pending = false;
+		this.wanted = null;
+		this.lastRow = null;
+		this.spare = null;
+		if (this.worker) this.worker.postMessage({ centers: copy }, [copy.buffer]);
+		else this.local.load(copy);
+	}
+
+	want(row) {
+		if (!this.count) return;
+		const len = Math.hypot(row[0], row[1], row[2]) || 1;
+		const unit = [row[0] / len, row[1] / len, row[2] / len, row[3] / len];
+		const last = this.lastRow;
+		if (last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
+		this.wanted = { row, unit };
+		this._send();
+	}
+
+	recycle(arr) {
+		if (arr && arr.length === this.count && arr instanceof this.Type) this.spare = arr;
+	}
+
+	_send() {
+		if (!this.wanted || this.pending) return;
+		const { row, unit } = this.wanted;
+		this.wanted = null;
+		this.lastRow = unit;
+		if (!this.worker) {
+			const out = this.spare || new this.Type(this.count);
+			this.spare = null;
+			this.onSorted(this.local.sort(row, out));
+			return;
+		}
+		this.pending = true;
+		const out = this.spare;
+		this.spare = null;
+		this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name }, out ? [out.buffer] : []);
+	}
+
+	_done(d) {
+		this.pending = false;
+		if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out);
+		this._send();
+	}
+
+	dispose() {
+		if (this.worker) this.worker.terminate();
+		this.worker = null;
+		this.count = 0;
+	}
+}

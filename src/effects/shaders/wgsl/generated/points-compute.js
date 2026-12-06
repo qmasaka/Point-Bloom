@@ -33,6 +33,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -154,7 +156,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -179,6 +180,7 @@ struct Frame {
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 @group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(13) var linSamp: sampler;
 @group(0) @binding(14) var pieceTex: texture_2d<f32>;
@@ -191,6 +193,7 @@ struct Frame {
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -210,6 +213,7 @@ var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_Position: vec4f;
 var<private> gl_PointSize: f32;
 
@@ -2594,12 +2598,51 @@ fn main_() {
 	s *= ((1.0 + (coc * 2.4)));
 	s *= (1.0 - (0.85 * gHypF));
 	s *= (((((1.0 + (gScopeT * fr.uScopeQ.y)) + ((gScopeG * fr.uScopeQ.z) * 2.5)) + (gDepthG * 0.8))) * ((1.0 - gScopeD)));
+	var sMod: f32 = (((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))) / max((fr.uSize * fr.uPR), 0.0001));
 	s *= select(0.73, ((0.73 * fr.uAtt) / max(-mv.z, (fr.uAtt * 0.1))), (fr.uAtt > 0.001));
 	s *= (1.0 + (0.5 * fr.uLookP3.z));
 	if ((fr.uAdd > 0.5)) {
 		s *= (0.5 + fr.uGlow);
 	}
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
+	vSp = vec4f(0.0);
+	if ((fr.uSplat.x > 0.5)) {
+		var si: i32 = (i32(((aIdx * fr.uSplat.w) + 0.5)) * 2);
+		var sst: vec2i = vec2i((si % 2048), (si / 2048));
+		var sca: vec4f = textureLoad(splatTex, sst, 0);
+		var scb: vec4f = textureLoad(splatTex, (sst + vec2i(1, 0)), 0);
+		if ((scb.w > 0.5)) {
+			var sk: f32 = (sMod * fr.uSplat.y);
+			var sr0: vec3f = (vec3f(sca.x, sca.y, sca.z) * ((sk * sk)));
+			var sr1: vec3f = (vec3f(sca.y, sca.w, scb.x) * ((sk * sk)));
+			var sr2: vec3f = (vec3f(sca.z, scb.x, scb.y) * ((sk * sk)));
+			var sfoc: vec2f = ((vec2f(fr.projectionMatrix[0][0], fr.projectionMatrix[1][1]) * 0.5) * fr.uPx);
+			var j0: vec3f = vec3f(sfoc.x, 0.0, 0.0);
+			var j1: vec3f = vec3f(0.0, sfoc.y, 0.0);
+			if ((fr.projectionMatrix[3][3] < 0.5)) {
+				var siz: f32 = (1.0 / mv.z);
+				j0 = vec3f((sfoc.x * siz), 0.0, (((-sfoc.x * mv.x) * siz) * siz));
+				j1 = vec3f(0.0, (sfoc.y * siz), (((-sfoc.y * mv.y) * siz) * siz));
+			}
+			var mc0: vec3f = fr.modelViewMatrix[0].xyz;
+			var mc1: vec3f = fr.modelViewMatrix[1].xyz;
+			var mc2: vec3f = fr.modelViewMatrix[2].xyz;
+			var t0: vec3f = vec3f(dot(mc0, j0), dot(mc1, j0), dot(mc2, j0));
+			var t1: vec3f = vec3f(dot(mc0, j1), dot(mc1, j1), dot(mc2, j1));
+			var v0: vec3f = vec3f(dot(sr0, t0), dot(sr1, t0), dot(sr2, t0));
+			var v1: vec3f = vec3f(dot(sr0, t1), dot(sr1, t1), dot(sr2, t1));
+			var qa: f32 = (dot(t0, v0) + 0.3);
+			var qd: f32 = (dot(t1, v1) + 0.3);
+			var qb: f32 = dot(t0, v1);
+			var qdet: f32 = ((qa * qd) - (qb * qb));
+			var qmid: f32 = (0.5 * ((qa + qd)));
+			var qside: f32 = (2.0 * sqrt((8.0 * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
+			if ((qdet > 0.0)) {
+				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
+				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
+			}
+		}
+	}
 	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -2636,5 +2679,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;

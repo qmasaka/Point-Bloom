@@ -4,6 +4,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Grid } from './grid.js';
 import { perf } from '../core/perf.js';
 import { screenRect } from '../core/util.js';
+import { SplatView } from '../points/splat-view.js';
 
 export const LAYER = { MESH: 1, POINTS: 2, WIRE: 3, FACES: 4 };
 
@@ -122,6 +123,7 @@ export class Viewport {
 		this.root = new THREE.Group();
 		this.root.name = 'Model';
 		this.scene.add(this.root);
+		this.splatView = new SplatView(this);
 
 		this.grid = new Grid();
 		this.scene.add(this.grid);
@@ -285,6 +287,7 @@ export class Viewport {
 			this.headlight.target.position.copy(nav.target);
 			this.headlight.target.updateMatrixWorld();
 		}
+		this.splatView.update(this.camera);
 		if (this.renderHook) this.renderHook(this.renderer, this.scene, this.camera);
 		else this.renderer.render(this.scene, this.camera);
 		const now = performance.now();

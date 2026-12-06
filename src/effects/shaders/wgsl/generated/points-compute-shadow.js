@@ -33,6 +33,8 @@ struct Frame {
 	@size(16) uP2: vec3f,
 	@size(16) uSliceC: vec3f,
 	@size(16) uMarkC: vec3f,
+	uSplat: vec4f,
+	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
@@ -154,7 +156,6 @@ struct Frame {
 	viewMatrix: mat4x4f,
 	normalMatrix: mat3x3f,
 	@size(16) uRes: vec2f,
-	@size(16) uPx: vec2f,
 	@size(16) uExposure: f32,
 	@size(16) uTone: f32,
 	@size(16) uDens: f32,
@@ -179,6 +180,7 @@ struct Frame {
 @group(0) @binding(9) var<storage, read_write> outA: array<vec4f>;
 @group(0) @binding(10) var<storage, read_write> outB: array<vec4f>;
 @group(0) @binding(11) var<storage, read_write> outC: array<vec4f>;
+@group(0) @binding(8) var<storage, read_write> outD: array<vec4f>;
 @group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(13) var linSamp: sampler;
 @group(0) @binding(14) var pieceTex: texture_2d<f32>;
@@ -191,6 +193,7 @@ struct Frame {
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -210,6 +213,7 @@ var<private> vD: f32;
 var<private> vDk: f32;
 var<private> vCoc: f32;
 var<private> vGl: f32;
+var<private> vSp: vec4f;
 var<private> gl_Position: vec4f;
 var<private> gl_PointSize: f32;
 
@@ -2607,10 +2611,12 @@ fn main_() {
 	s *= ((1.0 + (coc * 2.4)));
 	s *= (1.0 - (0.85 * gHypF));
 	s *= (((((1.0 + (gScopeT * fr.uScopeQ.y)) + ((gScopeG * fr.uScopeQ.z) * 2.5)) + (gDepthG * 0.8))) * ((1.0 - gScopeD)));
+	var sMod: f32 = (((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))) / max((fr.uSize * fr.uPR), 0.0001));
 	s *= select(0.73, ((0.73 * fr.uAtt) / max(-mv.z, (fr.uAtt * 0.1))), (fr.uAtt > 0.001));
 	s *= (1.0 + (0.5 * fr.uLookP3.z));
 	s *= mix(1.0, 2.8, fr.uShd.y);
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
+	vSp = vec4f(0.0);
 	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
@@ -2647,5 +2653,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 	outA[i] = gl_Position;
 	outB[i] = vec4f(vColor, gl_PointSize);
 	outC[i] = vec4f(vD, vDk, vCoc, vGl);
+	outD[i] = vSp;
 }
 `;
