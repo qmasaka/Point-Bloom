@@ -44,13 +44,21 @@ export class SplatPart {
 		this._splatSorter.load(c.positions);
 	}
 
-	_splatLod() {
+	_splatCfg() {
 		const o = this.app.viewport.root;
-		let on = true;
+		let lod = true;
+		let gain = 1;
+		let soft = 0.5;
 		o.traverse((c) => {
-			if (c.userData.splat && c.userData.splat.cfg.lod === false) on = false;
+			const S = c.userData.splat;
+			if (!S) return;
+			if (S.cfg.lod === false) lod = false;
+			gain = S.cfg.gain ?? 1;
+			soft = S.cfg.soft ?? 0.5;
 		});
-		return on;
+		this._lodOn = lod;
+		this._splatGain = gain;
+		this._splatK = Math.pow(2, 1 - 2 * soft);
 	}
 
 	_splatMaxPx() {
@@ -89,7 +97,7 @@ export class SplatPart {
 		const n = u.w;
 		let fraction = 1;
 		this._lodTick = (this._lodTick || 0) + 1;
-		if (this._lodTick % 30 === 1) this._lodOn = this._splatLod();
+		if (this._lodTick % 30 === 1) this._splatCfg();
 		if (n > 150000 && this._lodOn && !this.frozen) fraction = (this._splatBudget ||= new SplatBudget()).tick(performance.now(), true);
 		else this._splatBudget?.reset();
 		if (add) {

@@ -147,6 +147,13 @@ export class LoopPart {
 			if (this.material.blending !== bl && this._gate(add || soft ? 'vert|add' : 'vert|norm', true)) {
 				for (const m of [this.material, ...this.ghosts.map((g) => g.material)]) {
 					m.blending = bl;
+					if (soft) {
+						m.blendEquation = THREE.AddEquation;
+						m.blendSrc = THREE.SrcAlphaFactor;
+						m.blendDst = THREE.OneMinusSrcAlphaFactor;
+						m.blendSrcAlpha = THREE.OneFactor;
+						m.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+					}
 					m.transparent = add || soft;
 					m.depthWrite = !add && !soft;
 					m.needsUpdate = true;
@@ -383,10 +390,10 @@ export class LoopPart {
 					const cv = box.c.clone().applyMatrix4(this.points.matrixWorld).applyMatrix4(cam.matrixWorldInverse);
 					const sc = this.points.matrixWorld.getMaxScaleOnAxis();
 					u.uLookP3.value.set(look.fog, -cv.z, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-					u.uLookP5.value.set(box.r * sc, 0, 0, 0);
+					u.uLookP5.value.set(box.r * sc, this._splatGain ?? 1, this._splatK ?? 1, 0);
 				} else {
 					u.uLookP3.value.set(0, 1, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-					u.uLookP5.value.set(1, 0, 0, 0);
+					u.uLookP5.value.set(1, this._splatGain ?? 1, this._splatK ?? 1, 0);
 				}
 			}
 			u.uLookP4.value.set(look.spec || 0, look.rim || 0, look.pearl || 0, look.twinkle || 0);

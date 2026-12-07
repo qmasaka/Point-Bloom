@@ -11,6 +11,7 @@ uniform highp sampler2D uCovB;
 uniform vec2 uViewport;
 uniform float uOpacity;
 uniform float uLod;
+uniform float uK;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -60,7 +61,7 @@ void main() {
 	vec2 dir = vec2(b, l1 - a);
 	vec2 e1 = dot(dir, dir) > 1e-12 ? normalize(dir) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
 	vec2 e2 = vec2(e1.y, -e1.x);
-	float mext = sqrt(max(0.0, 2.0 * log(c.w * uOpacity * 40.0)));
+	float mext = sqrt(max(0.0, 2.0 * log(min(c.w * uOpacity, 1.0) * 40.0) / uK));
 	if (mext < 0.6) {
 		hideSplat();
 		return;
@@ -74,18 +75,19 @@ void main() {
 	float r = floor(p / 65536.0);
 	float g = floor((p - r * 65536.0) / 256.0);
 	float bl = p - r * 65536.0 - g * 256.0;
-	vColor = vec4(vec3(r, g, bl) / 255.0, c.w * uOpacity);
+	vColor = vec4(vec3(r, g, bl) / 255.0, min(c.w * uOpacity, 1.0));
 	vPos = position.xy * mext;
 }
 `;
 const splatFrag = `
 precision highp float;
+uniform float uK;
 varying vec4 vColor;
 varying vec2 vPos;
 
 void main() {
 	float A = dot(vPos, vPos);
-	float alpha = exp(-0.5 * A) * vColor.a;
+	float alpha = exp(-0.5 * A * uK) * vColor.a;
 	if (alpha < 0.025) discard;
 	gl_FragColor = vec4(vColor.rgb, alpha);
 }
@@ -190,6 +192,7 @@ uCovB: { value: floatTexture(covB, rows) },
 uViewport: { value: new THREE.Vector2(1, 1) },
 uOpacity: { value: 1 },
 uLod: { value: 1 },
+uK: { value: 1 },
 },
 transparent: true,
 depthWrite: false,
@@ -223,7 +226,10 @@ const now = performance.now();
 const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) > 1e-5 * (1 + Math.abs(v)));
 this.lastRow = row;
 if (moved) this.lastMove = now;
-const auto = this.pts.userData.splat.cfg.lod !== false;
+const cfg = this.pts.userData.splat.cfg;
+this.mesh.material.uniforms.uOpacity.value = cfg.gain ?? 1;
+this.mesh.material.uniforms.uK.value = Math.pow(2, 1 - 2 * (cfg.soft ?? 0.5));
+const auto = cfg.lod !== false;
 const moving = auto && now - (this.lastMove || 0) < 220;
 const fraction = this.budget.tick(now, moving);
 const limit = moving ? Math.max(1, Math.round(this.count * fraction)) : this.count;
@@ -278,7 +284,7 @@ wantsSplats(o) {
 const S = o.userData.splat;
 if (!S || S.cfg.view !== 'splats' || !S.src.cov) return false;
 const app = this.viewport.app;
-if (app.pointEdit?.isPointTool && app.model.selected === o) return false;
+if (app.pointEdit?.isPointTool && (app.model.selected === o || app.pointEdit.obj === o)) return false;
 return true;
 }
 update(camera) {

@@ -32,9 +32,16 @@ export class PointEditor {
 		app.bus.on('scene', () => this.retarget());
 	}
 
+	candidates() {
+		return this.app.viewport.root.children.filter((c) => c.isPoints && !c.userData.helper && !c.userData.media && c.visible && c.geometry.attributes.position);
+	}
+
 	target() {
 		const o = this.app.model.selected;
-		return o && o.isPoints && !o.userData.helper && o.geometry.attributes.position ? o : null;
+		if (o && o.isPoints && !o.userData.helper && o.geometry.attributes.position) return o;
+		if (o) return null;
+		const cand = this.candidates();
+		return cand.length === 1 ? cand[0] : null;
 	}
 
 	retarget() {
@@ -74,10 +81,8 @@ export class PointEditor {
 			return;
 		}
 		if (on) {
-			if (!this.target()) {
-				const cand = this.app.viewport.root.children.filter((c) => c.isPoints && !c.userData.helper && c.visible && c.geometry.attributes.position);
-				if (cand.length === 1) model.select(cand[0]);
-			}
+			const found = this.target();
+			if (found && model.selected !== found) model.select(found);
 			if (!this.target()) {
 				this.app.toast('Выберите облако точек в сцене, чтобы править его точки', 'info', 2600);
 				model.setTool(this._back || 'select');

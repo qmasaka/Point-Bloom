@@ -33203,7 +33203,7 @@ __def(__exports, 'splatColors', () => splatColors);
 __def(__exports, 'writeSplatColors', () => writeSplatColors);
 const THREE = __req('vendor/three/build/three.module.js');
 function initSplat(pts, src) {
-pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats' }, depthApplied: 1 };
+pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats', gain: 1, soft: 0.5 }, depthApplied: 1 };
 applySplat(pts);
 }
 function translateSplat(pts, dx, dy, dz) {
@@ -33561,9 +33561,15 @@ app.bus.on('tool', () => this._syncTool());
 app.bus.on('selection', () => this.retarget());
 app.bus.on('scene', () => this.retarget());
 }
+candidates() {
+return this.app.viewport.root.children.filter((c) => c.isPoints && !c.userData.helper && !c.userData.media && c.visible && c.geometry.attributes.position);
+}
 target() {
 const o = this.app.model.selected;
-return o && o.isPoints && !o.userData.helper && o.geometry.attributes.position ? o : null;
+if (o && o.isPoints && !o.userData.helper && o.geometry.attributes.position) return o;
+if (o) return null;
+const cand = this.candidates();
+return cand.length === 1 ? cand[0] : null;
 }
 retarget() {
 const t = this.target();
@@ -33598,10 +33604,8 @@ if (on) this._emit();
 return;
 }
 if (on) {
-if (!this.target()) {
-const cand = this.app.viewport.root.children.filter((c) => c.isPoints && !c.userData.helper && c.visible && c.geometry.attributes.position);
-if (cand.length === 1) model.select(cand[0]);
-}
+const found = this.target();
+if (found && model.selected !== found) model.select(found);
 if (!this.target()) {
 this.app.toast('Выберите облако точек в сцене, чтобы править его точки', 'info', 2600);
 model.setTool(this._back || 'select');
@@ -35562,6 +35566,7 @@ uniform highp sampler2D uCovB;
 uniform vec2 uViewport;
 uniform float uOpacity;
 uniform float uLod;
+uniform float uK;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -35611,7 +35616,7 @@ void main() {
 	vec2 dir = vec2(b, l1 - a);
 	vec2 e1 = dot(dir, dir) > 1e-12 ? normalize(dir) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
 	vec2 e2 = vec2(e1.y, -e1.x);
-	float mext = sqrt(max(0.0, 2.0 * log(c.w * uOpacity * 40.0)));
+	float mext = sqrt(max(0.0, 2.0 * log(min(c.w * uOpacity, 1.0) * 40.0) / uK));
 	if (mext < 0.6) {
 		hideSplat();
 		return;
@@ -35625,18 +35630,19 @@ void main() {
 	float r = floor(p / 65536.0);
 	float g = floor((p - r * 65536.0) / 256.0);
 	float bl = p - r * 65536.0 - g * 256.0;
-	vColor = vec4(vec3(r, g, bl) / 255.0, c.w * uOpacity);
+	vColor = vec4(vec3(r, g, bl) / 255.0, min(c.w * uOpacity, 1.0));
 	vPos = position.xy * mext;
 }
 `;
 const splatFrag = `
 precision highp float;
+uniform float uK;
 varying vec4 vColor;
 varying vec2 vPos;
 
 void main() {
 	float A = dot(vPos, vPos);
-	float alpha = exp(-0.5 * A) * vColor.a;
+	float alpha = exp(-0.5 * A * uK) * vColor.a;
 	if (alpha < 0.025) discard;
 	gl_FragColor = vec4(vColor.rgb, alpha);
 }
@@ -35741,6 +35747,7 @@ uCovB: { value: floatTexture(covB, rows) },
 uViewport: { value: new THREE.Vector2(1, 1) },
 uOpacity: { value: 1 },
 uLod: { value: 1 },
+uK: { value: 1 },
 },
 transparent: true,
 depthWrite: false,
@@ -35774,7 +35781,10 @@ const now = performance.now();
 const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) > 1e-5 * (1 + Math.abs(v)));
 this.lastRow = row;
 if (moved) this.lastMove = now;
-const auto = this.pts.userData.splat.cfg.lod !== false;
+const cfg = this.pts.userData.splat.cfg;
+this.mesh.material.uniforms.uOpacity.value = cfg.gain ?? 1;
+this.mesh.material.uniforms.uK.value = Math.pow(2, 1 - 2 * (cfg.soft ?? 0.5));
+const auto = cfg.lod !== false;
 const moving = auto && now - (this.lastMove || 0) < 220;
 const fraction = this.budget.tick(now, moving);
 const limit = moving ? Math.max(1, Math.round(this.count * fraction)) : this.count;
@@ -35829,7 +35839,7 @@ wantsSplats(o) {
 const S = o.userData.splat;
 if (!S || S.cfg.view !== 'splats' || !S.src.cov) return false;
 const app = this.viewport.app;
-if (app.pointEdit?.isPointTool && app.model.selected === o) return false;
+if (app.pointEdit?.isPointTool && (app.model.selected === o || app.pointEdit.obj === o)) return false;
 return true;
 }
 update(camera) {
@@ -41714,7 +41724,12 @@ const { applySplat } = __req('src/points/splat-tools.js');
 function findSplats(app, selectedOnly) {
 if (selectedOnly) {
 const o = app.model.selected;
-return o && o.isPoints && o.userData.splat ? [o] : [];
+if (o) return o.isPoints && o.userData.splat ? [o] : [];
+const all = [];
+app.viewport.root.children.forEach((c) => {
+if (c.isPoints && c.userData.splat && !c.userData.helper) all.push(c);
+});
+return all.length === 1 ? all : [];
 }
 const out = [];
 app.viewport.root.traverse((o) => {
@@ -41722,11 +41737,13 @@ if (o.isPoints && o.userData.splat && !o.userData.helper) out.push(o);
 });
 return out;
 }
-function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true } = {}) {
+function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true } = {}) {
 const info = h('div', { class: 'field-hint' });
 const count = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => apply({ count: v }), onChange: () => {} });
 const minOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => apply({ minOp: v }) });
 const depth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => apply({ depth: v }) });
+const gain = slider({ noNorm: true, min: 0.3, max: 2.5, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ gain: v }) });
+const soft = slider({ min: 0, max: 1, step: 0.05, value: 0.5, onInput: (v) => live({ soft: v }) });
 const view = segmented({
 label: viewTitle,
 options: [
@@ -41744,7 +41761,9 @@ info,
 ...(withView ? [field(viewTitle, view.el, { hint: 'Одинаково в редакторе и в режиме «Эффекты»' })] : []),
 ...(withCount ? [field('Сколько точек оставить', count.el, { hint: 'Детализация: чем меньше, тем быстрее' })] : []),
 field('Отсечь прозрачные', minOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }),
-field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }),
+field('Плотность сплатов', gain.el, { hint: 'Больше: пятна плотнее и непрозрачнее, меньше: призрачнее' }),
+field('Мягкость краёв', soft.el, { hint: 'Мягче: размытые пятна, резче: чёткие мелкие детали' }),
+...(withDepth ? [field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' })] : []),
 lod.el
 );
 let timer = 0;
@@ -41768,6 +41787,10 @@ app.bus.emit('scene');
 text();
 }, 60);
 }
+function live(patch) {
+for (const o of targets()) Object.assign(o.userData.splat.cfg, patch);
+app.viewport.invalidate();
+}
 function setView(v) {
 const list = targets();
 if (!list.length) return;
@@ -41789,6 +41812,8 @@ count.setRange && count.setRange(2000, Math.max(2001, room));
 count.set(S.cfg.count);
 minOp.set(S.cfg.minOp);
 depth.set(S.cfg.depth);
+gain.set(S.cfg.gain ?? 1);
+soft.set(S.cfg.soft ?? 0.5);
 view.set(S.cfg.view || 'points');
 lod.set(S.cfg.lod !== false);
 text();
@@ -72235,11 +72260,11 @@ fn main_() {
 			var qb: f32 = dot(t0, v1);
 			var qdet: f32 = ((qa * qd) - (qb * qb));
 			var qmid: f32 = (0.5 * ((qa + qd)));
-			var spw: f32 = min(4.0, log(max((min(scb.z, 0.99) * 40.0), 1e-4)));
+			var spw: f32 = min(4.0, (log(max((min((scb.z * fr.uLookP5.y), 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
 			var qside: f32 = (2.0 * sqrt(((2.0 * max(spw, 0.2)) * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
 			if (((qdet > 0.0) && (spw > 0.2))) {
 				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
-				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
+				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min((scb.z * fr.uLookP5.y), 0.99));
 			}
 		}
 	}
@@ -77520,10 +77545,10 @@ fn frag_main_() {
 	if ((vSp.w > 0.0)) {
 		var q: vec2f = vec2f(c.x, -c.y);
 		var pw: f32 = (0.5 * (((((vSp.x * q.x) * q.x) + (((2.0 * vSp.y) * q.x) * q.y)) + ((vSp.z * q.y) * q.y))));
-		if ((pw > min(4.0, log(max((vSp.w * 40.0), 1e-4))))) {
+		if ((pw > min(4.0, (log(max((vSp.w * 40.0), 1e-4)) / fr.uLookP5.z)))) {
 			discard;
 		}
-		var sa: f32 = (((vSp.w * exp(-pw)) * fr.uGhost) * ((1.0 - vDk)));
+		var sa: f32 = (((vSp.w * exp((-pw * fr.uLookP5.z))) * fr.uGhost) * ((1.0 - vDk)));
 		if ((sa < 0.004)) {
 			discard;
 		}
@@ -80216,7 +80241,7 @@ const FX_LAYERS = [
 ] },
 { id: 'spectrum', group: 'Движение', name: 'Спектр', icon: 'equalizer', hint: 'Форма отзывается на звук. Виды: колонки эквалайзера, горный рельеф, шерсть по кругу, шерсть по высоте', max: 2, def: { on: false, amount: 0.9, band: 'none', react: 0, mode: 'bars', bars: 24 }, extras: [{ key: 'mode', label: 'Вид', type: 'select', options: [['bars', 'Колонки: полосы эквалайзера'], ['terrain', 'Рельеф: звуковой ландшафт'], ['wool', 'Радиальные иглы: по кругу'], ['height', 'Вертикальные иглы: по высоте']] }, { key: 'bars', label: 'Число колонок', min: 8, max: 64, step: 1, int: true, when: ['mode', ['bars']] }] },
 { id: 'wave', group: 'Движение', name: 'Волны', icon: 'waves', hint: 'Волны бегут по форме. Виды: капли, кольца, плоская волна, спираль вокруг формы, гребни вверх', max: 2, def: { on: false, amount: 0.7, band: 'none', react: 0.8, freq: 5, speed: 1, period: 1.4, mode: 'rings', origin: 'center', decay: 1.2, dir: 0 }, extras: [{ key: 'mode', label: 'Вид', type: 'select', options: [['drops', 'Капли: импульсы по ритму'], ['rings', 'Кольца: круговой фронт'], ['plane', 'Плоская волна: направленный фронт'], ['spiral', 'Спираль: закрутка вокруг формы'], ['rise', 'Гребни: вертикальный подъём']] }, { key: 'freq', label: 'Масштаб (частота)', min: 1, max: 14, step: 0.5 }, { key: 'speed', label: 'Скорость', min: 0.2, max: 3, step: 0.05 }, { key: 'origin', label: 'Откуда', type: 'seg', options: [['center', 'Центр'], ['cursor', 'Курсор, рука']], when: ['mode', ['rings']] }, { key: 'period', label: 'Капля раз в, с', min: 0.3, max: 4, step: 0.1, when: ['mode', ['drops']] }, { key: 'decay', label: 'Затухание', min: 0.2, max: 4, step: 0.1, when: ['mode', ['drops']] }, { key: 'dir', label: 'Направление', min: 0, max: 6.28, step: 0.1, when: ['mode', ['plane']] }] },
-{ id: 'twist', group: 'Движение', name: 'Деформация', icon: 'wind', hint: 'Форма меняет очертания. Виды: скрутка, изгиб, конус, змейка, дыхание, желе', max: 2, def: { on: false, amount: 1, band: 'none', react: 0, mode: 'twist', speed: 0, jmode: 'auto', jperiod: 1.8, jfreq: 8, jdamp: 1.6, jsquash: 0.5 }, extras: [{ key: 'mode', label: 'Вид', type: 'select', options: [['twist', 'Скрутка: осевое вращение'], ['bend', 'Изгиб: боковое отклонение'], ['taper', 'Конус: сужение к вершине'], ['snake', 'Змейка: волновой изгиб'], ['breathe', 'Дыхание: радиальная пульсация'], ['jelly', 'Желе: упругая вибрация']] }, { key: 'speed', label: 'Покачивание', min: 0, max: 3, step: 0.05, when: ['mode', ['twist', 'bend', 'taper', 'snake', 'breathe']] }, { key: 'jmode', label: 'Что вызывает дрожь', type: 'seg', options: [['auto', 'Сама по таймеру'], ['motion', 'Движение модели']], when: ['mode', ['jelly']] }, { key: 'jperiod', label: 'Толчок раз в, с', min: 0.4, max: 5, step: 0.1, when: ['mode', ['jelly']] }, { key: 'jfreq', label: 'Частота дрожи', min: 3, max: 16, step: 0.5, when: ['mode', ['jelly']] }, { key: 'jdamp', label: 'Затухание', min: 0.5, max: 5, step: 0.1, when: ['mode', ['jelly']] }, { key: 'jsquash', label: 'Сплющивание', min: 0, max: 1, step: 0.05, when: ['mode', ['jelly']] }] },
+{ id: 'twist', hidden: true, group: 'Движение', name: 'Деформация', icon: 'wind', hint: 'Форма меняет очертания. Виды: скрутка, изгиб, конус, змейка, дыхание, желе', max: 2, def: { on: false, amount: 1, band: 'none', react: 0, mode: 'twist', speed: 0, jmode: 'auto', jperiod: 1.8, jfreq: 8, jdamp: 1.6, jsquash: 0.5 }, extras: [{ key: 'mode', label: 'Вид', type: 'select', options: [['twist', 'Скрутка: осевое вращение'], ['bend', 'Изгиб: боковое отклонение'], ['taper', 'Конус: сужение к вершине'], ['snake', 'Змейка: волновой изгиб'], ['breathe', 'Дыхание: радиальная пульсация'], ['jelly', 'Желе: упругая вибрация']] }, { key: 'speed', label: 'Покачивание', min: 0, max: 3, step: 0.05, when: ['mode', ['twist', 'bend', 'taper', 'snake', 'breathe']] }, { key: 'jmode', label: 'Что вызывает дрожь', type: 'seg', options: [['auto', 'Сама по таймеру'], ['motion', 'Движение модели']], when: ['mode', ['jelly']] }, { key: 'jperiod', label: 'Толчок раз в, с', min: 0.4, max: 5, step: 0.1, when: ['mode', ['jelly']] }, { key: 'jfreq', label: 'Частота дрожи', min: 3, max: 16, step: 0.5, when: ['mode', ['jelly']] }, { key: 'jdamp', label: 'Затухание', min: 0.5, max: 5, step: 0.1, when: ['mode', ['jelly']] }, { key: 'jsquash', label: 'Сплющивание', min: 0, max: 1, step: 0.05, when: ['mode', ['jelly']] }] },
 { id: 'blast', group: 'Движение', name: 'Взрыв', icon: 'asterisk', hint: 'Точки отлетают и пружинят обратно, или форма бьётся, как сердце. Виды: взрыв, пульс оболочкой, сжатием, всей формой сразу', max: 2, def: { on: false, amount: 1, band: 'none', react: 0, style: 'burst', decay: 2.2, random: 0.6, period: 1.6, delay: 0.35, pspeed: 1 }, extras: [{ key: 'style', label: 'Вид', type: 'select', options: [['burst', 'Взрыв: разлёт с возвратом'], ['shell', 'Пульс: сферическая оболочка'], ['squash', 'Пульс: сжатие и растяжение'], ['flat', 'Пульс: синхронно всей формой']] }, { key: 'period', label: 'Бьёт сам раз в, с', min: 0.4, max: 5, step: 0.1 }, { key: 'decay', label: 'Возврат (пружина)', min: 0.8, max: 6, step: 0.1, when: ['style', ['burst']] }, { key: 'random', label: 'Разброс направлений', min: 0, max: 1, step: 0.05, when: ['style', ['burst']] }, { key: 'delay', label: 'Задержка к краю', min: 0, max: 1, step: 0.02, when: ['style', ['shell', 'squash']] }, { key: 'pspeed', label: 'Скорость затухания', min: 0.3, max: 3, step: 0.05, when: ['style', ['shell', 'squash', 'flat']] }] },
 { id: 'flow', hidden: true, group: 'Движение', name: 'Течение', icon: 'path', hint: 'Точки скользят вдоль формы по линиям потока, а силуэт не меняется. Настраиваются масштаб, скорость и поворот потока', max: 2, def: { on: false, amount: 1, band: 'none', react: 0, scale: 1.6, speed: 1, dir: 0 }, extras: [{ key: 'scale', label: 'Масштаб течений', min: 0.4, max: 4, step: 0.1 }, { key: 'speed', label: 'Скорость', min: 0.1, max: 3, step: 0.05 }, { key: 'dir', label: 'Поворот потока', min: 0, max: 6.28, step: 0.1 }] },
 { id: 'explode', group: 'Разрушение', name: 'Разбор на части', icon: 'cube', hint: 'Форма разъезжается на жёсткие куски, они поворачиваются и возвращаются на место. Настраиваются число кусков, дальность и вращение', max: 1.5, def: { on: false, amount: 1, band: 'none', react: 0, mode: 'loop', speed: 0.8, pieces: 40, dist: 1, spin: 0.5, stagger: 0.5 }, extras: [{ key: 'mode', label: 'Запуск', type: 'seg', options: [['loop', 'Цикл'], ['hold', 'Всегда разобрана']] }, { key: 'pieces', label: 'Число кусков', min: 6, max: 256, step: 1, int: true }, { key: 'dist', label: 'Как далеко расходятся', min: 0.2, max: 3, step: 0.05 }, { key: 'spin', label: 'Вращение кусков', min: 0, max: 1, step: 0.05 }, { key: 'stagger', label: 'Разброс по времени', min: 0, max: 0.9, step: 0.05 }, { key: 'speed', label: 'Скорость', min: 0.1, max: 3, step: 0.1, when: ['mode', ['loop']] }] },
@@ -80339,7 +80364,7 @@ const FX_LAYERS = [
 const FX_GROUPS = {
 'Видео': ['depth', 'pixelsort', 'frames', 'chrono', 'slitscan', 'tsplit', 'mrelief'],
 'Анимация': ['trail', 'temporalFabric'],
-'Движение': ['curl', 'gravity', 'twist'],
+'Движение': ['curl', 'gravity'],
 'Звук и ритм': ['spectrum', 'wave', 'blast', 'shoots', 'chladni', 'scope'],
 'Разрушение': ['physics', 'explode', 'dissolve'],
 'Цифровые': ['voxel', 'glitch', 'datamosh'],
@@ -87202,6 +87227,10 @@ __defs['src/i18n/more.js'] = function (__exports, __req) {
 __def(__exports, 'default', () => __default);
 const __default = {
 en: {
+"Плотность сплатов": "Splat density",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "More: denser, more opaque blobs; less: ghostlier",
+"Мягкость краёв": "Edge softness",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Softer: blurry blobs; sharper: crisp fine detail",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Plain point cloud: shape, size and color like any other points",
 "Упрощать при движении": "Simplify while moving",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "While you rotate the scene some small splats are skipped: smoother, and the full picture returns at rest",
@@ -88649,6 +88678,10 @@ en: {
 'Затухание упавших': 'Fade of fallen pieces',
 },
 uk: {
+"Плотность сплатов": "Щільність сплатів",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Більше: плями щільніші й непрозоріші, менше: примарніше",
+"Мягкость краёв": "М’якість країв",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "М’якше: розмиті плями, різкіше: чіткі дрібні деталі",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Звичайна хмара точок: форма, розмір і колір як у всіх точок",
 "Упрощать при движении": "Спрощувати під час руху",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Поки ви обертаєте сцену, частина дрібних сплатів не малюється: так плавніше, а в спокої картинка повна",
@@ -90096,6 +90129,10 @@ uk: {
 'Затухание упавших': 'Згасання впалих',
 },
 es: {
+"Плотность сплатов": "Densidad de splats",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Más: manchas más densas y opacas; menos: más fantasmales",
+"Мягкость краёв": "Suavidad de bordes",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Más suave: manchas difusas; más nítido: detalles finos definidos",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Nube de puntos normal: forma, tamaño y color como en cualquier punto",
 "Упрощать при движении": "Simplificar al moverse",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Mientras giras la escena se omiten algunos splats pequeños: más fluido, y en reposo vuelve la imagen completa",
@@ -91543,6 +91580,10 @@ es: {
 'Затухание упавших': 'Atenuación de los caídos',
 },
 de: {
+"Плотность сплатов": "Splat-Dichte",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Mehr: dichtere, deckendere Flecken; weniger: geisterhafter",
+"Мягкость краёв": "Kantenweichheit",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Weicher: verwischte Flecken; schärfer: klare feine Details",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Normale Punktwolke: Form, Größe und Farbe wie bei allen Punkten",
 "Упрощать при движении": "Bei Bewegung vereinfachen",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Beim Drehen der Szene werden kleine Splats ausgelassen: flüssiger, in Ruhe kommt das volle Bild zurück",
@@ -95943,7 +95984,7 @@ const { fitCount } = __req('src/effects/shapes/cloud-utils.js');
 const { recDefaults } = __req('src/effects/engine/recording.js');
 class KeyframesPart {
 _animLayers() {
-return ['curl', 'spectrum', 'wave', 'twist', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
+return ['curl', 'spectrum', 'wave', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
 }
 animCapture() {
 const nav = this.app.nav;
@@ -96488,7 +96529,6 @@ A.clips = [
 { id: 'c_pr_10', layerId: 'morph', start: 1.5, dur: 4.5, fadeIn: 0.4, fadeOut: 0.6, amount: 1.0 },
 { id: 'c_pr_11', layerId: 'blast', start: 2.2, dur: 3.8, fadeIn: 0.3, fadeOut: 0.9, amount: 1.0 },
 { id: 'c_pr_12', layerId: 'bloom', start: 3.5, dur: 3.0, fadeIn: 0.4, fadeOut: 0.8, amount: 0.9 },
-{ id: 'c_pr_13', layerId: 'twist', start: 4.0, dur: 3.5, fadeIn: 0.6, fadeOut: 0.8, amount: 0.85 },
 ];
 }
 this.animSeek(0);
@@ -97453,6 +97493,7 @@ uniform float uShape;
 uniform vec3 uGlyph;
 uniform vec4 uLookP3;
 uniform vec4 uLookP4;
+uniform vec4 uLookP5;
 uniform sampler2D uAtlas;
 varying vec3 vColor;
 varying float vD;
@@ -97465,8 +97506,8 @@ void main() {
 	if (vSp.w > 0.0) {
 		vec2 q = vec2(c.x, -c.y);
 		float pw = 0.5 * (vSp.x * q.x * q.x + 2.0 * vSp.y * q.x * q.y + vSp.z * q.y * q.y);
-		if (pw > min(4.0, log(max(vSp.w * 40.0, 1e-4)))) discard;
-		float sa = vSp.w * exp(-pw) * uGhost * (1.0 - vDk);
+		if (pw > min(4.0, log(max(vSp.w * 40.0, 1e-4)) / uLookP5.z)) discard;
+		float sa = vSp.w * exp(-pw * uLookP5.z) * uGhost * (1.0 - vDk);
 		if (sa < 0.004) discard;
 		if (uAdd > 0.5) gl_FragColor = vec4(vColor * uDens * (0.2 + 0.25 * uGlow), sa);
 		else gl_FragColor = vec4(vColor, sa);
@@ -101856,11 +101897,11 @@ void main() {
 			float qb = dot(t0, v1);
 			float qdet = qa * qd - qb * qb;
 			float qmid = 0.5 * (qa + qd);
-			float spw = min(4.0, log(max(min(scb.z, 0.99) * 40.0, 1e-4)));
+			float spw = min(4.0, log(max(min(scb.z * uLookP5.y, 0.99) * 40.0, 1e-4)) / uLookP5.z);
 			float qside = 2.0 * sqrt(2.0 * max(spw, 0.2) * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
 			if (qdet > 0.0 && spw > 0.2) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
-				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
+				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z * uLookP5.y, 0.99));
 			}
 		}
 	}
@@ -103816,6 +103857,13 @@ const bl = add ? THREE.AdditiveBlending : soft ? THREE.CustomBlending : THREE.No
 if (this.material.blending !== bl && this._gate(add || soft ? 'vert|add' : 'vert|norm', true)) {
 for (const m of [this.material, ...this.ghosts.map((g) => g.material)]) {
 m.blending = bl;
+if (soft) {
+m.blendEquation = THREE.AddEquation;
+m.blendSrc = THREE.SrcAlphaFactor;
+m.blendDst = THREE.OneMinusSrcAlphaFactor;
+m.blendSrcAlpha = THREE.OneFactor;
+m.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
+}
 m.transparent = add || soft;
 m.depthWrite = !add && !soft;
 m.needsUpdate = true;
@@ -104048,10 +104096,10 @@ const cam = this.app.viewport.camera;
 const cv = box.c.clone().applyMatrix4(this.points.matrixWorld).applyMatrix4(cam.matrixWorldInverse);
 const sc = this.points.matrixWorld.getMaxScaleOnAxis();
 u.uLookP3.value.set(look.fog, -cv.z, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-u.uLookP5.value.set(box.r * sc, 0, 0, 0);
+u.uLookP5.value.set(box.r * sc, this._splatGain ?? 1, this._splatK ?? 1, 0);
 } else {
 u.uLookP3.value.set(0, 1, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-u.uLookP5.value.set(1, 0, 0, 0);
+u.uLookP5.value.set(1, this._splatGain ?? 1, this._splatK ?? 1, 0);
 }
 }
 u.uLookP4.value.set(look.spec || 0, look.rim || 0, look.pearl || 0, look.twinkle || 0);
@@ -104921,13 +104969,21 @@ this._splatBudget?.reset();
 if (!this._splatSorter) this._splatSorter = new DepthSorter((out, limit) => this._onSplatSorted(out, limit), Uint32Array);
 this._splatSorter.load(c.positions);
 }
-_splatLod() {
+_splatCfg() {
 const o = this.app.viewport.root;
-let on = true;
+let lod = true;
+let gain = 1;
+let soft = 0.5;
 o.traverse((c) => {
-if (c.userData.splat && c.userData.splat.cfg.lod === false) on = false;
+const S = c.userData.splat;
+if (!S) return;
+if (S.cfg.lod === false) lod = false;
+gain = S.cfg.gain ?? 1;
+soft = S.cfg.soft ?? 0.5;
 });
-return on;
+this._lodOn = lod;
+this._splatGain = gain;
+this._splatK = Math.pow(2, 1 - 2 * soft);
 }
 _splatMaxPx() {
 if (this._splatMax) return this._splatMax;
@@ -104963,7 +105019,7 @@ const g = this.geometry;
 const n = u.w;
 let fraction = 1;
 this._lodTick = (this._lodTick || 0) + 1;
-if (this._lodTick % 30 === 1) this._lodOn = this._splatLod();
+if (this._lodTick % 30 === 1) this._splatCfg();
 if (n > 150000 && this._lodOn && !this.frozen) fraction = (this._splatBudget ||= new SplatBudget()).tick(performance.now(), true);
 else this._splatBudget?.reset();
 if (add) {
@@ -107969,6 +108025,7 @@ this.state._m4 = 1;
 }
 if (this.state.look.colorBy === 'height' || this.state.look.colorBy === 'index') this.state.look.colorBy = 'disp';
 if (this.state.look.palette === 'brand') this.state.look.palette = 'cyber';
+if (this.state.layers.twist) this.state.layers.twist.on = false;
 const Ch = this.state.layers.chrono;
 if (Ch && Ch.mask === 'any') Ch.mask = 'person';
 const Dp = this.state.layers.depth;
@@ -109383,7 +109440,7 @@ renderForms();
 syncAI();
 }
 };
-const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false });
+const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false });
 const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
 const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
 secSplatFx.el.hidden = true;
@@ -109536,7 +109593,7 @@ rotate: { id: 'rotate', name: 'Вращение', icon: 'arrows-clockwise', hint
 bloom: { id: 'bloom', name: 'Блум', icon: 'sparkle', hint: 'Вспышка и усиление свечения точек' },
 };
 const getLayerDef = (id) => EXTRA_ANIM_LAYERS[id] || FX_LAYERS.find((x) => x.id === id) || { id, name: id, icon: 'sparkle', hint: '' };
-const ANIM_LAYERS = ['morph', 'curl', 'wave', 'twist', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
+const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
 let toggleAnim = () => {};
 let animAddFromInspector = () => {};
 let chronoStat = null;

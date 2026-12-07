@@ -9,6 +9,7 @@ uniform float uShape;
 uniform vec3 uGlyph;
 uniform vec4 uLookP3;
 uniform vec4 uLookP4;
+uniform vec4 uLookP5;
 uniform sampler2D uAtlas;
 varying vec3 vColor;
 varying float vD;
@@ -21,8 +22,8 @@ void main() {
 	if (vSp.w > 0.0) {
 		vec2 q = vec2(c.x, -c.y);
 		float pw = 0.5 * (vSp.x * q.x * q.x + 2.0 * vSp.y * q.x * q.y + vSp.z * q.y * q.y);
-		if (pw > min(4.0, log(max(vSp.w * 40.0, 1e-4)))) discard;
-		float sa = vSp.w * exp(-pw) * uGhost * (1.0 - vDk);
+		if (pw > min(4.0, log(max(vSp.w * 40.0, 1e-4)) / uLookP5.z)) discard;
+		float sa = vSp.w * exp(-pw * uLookP5.z) * uGhost * (1.0 - vDk);
 		if (sa < 0.004) discard;
 		if (uAdd > 0.5) gl_FragColor = vec4(vColor * uDens * (0.2 + 0.25 * uGlow), sa);
 		else gl_FragColor = vec4(vColor, sa);

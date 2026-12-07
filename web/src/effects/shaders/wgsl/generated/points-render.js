@@ -194,10 +194,10 @@ fn frag_main_() {
 	if ((vSp.w > 0.0)) {
 		var q: vec2f = vec2f(c.x, -c.y);
 		var pw: f32 = (0.5 * (((((vSp.x * q.x) * q.x) + (((2.0 * vSp.y) * q.x) * q.y)) + ((vSp.z * q.y) * q.y))));
-		if ((pw > min(4.0, log(max((vSp.w * 40.0), 1e-4))))) {
+		if ((pw > min(4.0, (log(max((vSp.w * 40.0), 1e-4)) / fr.uLookP5.z)))) {
 			discard;
 		}
-		var sa: f32 = (((vSp.w * exp(-pw)) * fr.uGhost) * ((1.0 - vDk)));
+		var sa: f32 = (((vSp.w * exp((-pw * fr.uLookP5.z))) * fr.uGhost) * ((1.0 - vDk)));
 		if ((sa < 0.004)) {
 			discard;
 		}

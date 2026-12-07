@@ -1,5 +1,9 @@
 export default {
 en: {
+"Плотность сплатов": "Splat density",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "More: denser, more opaque blobs; less: ghostlier",
+"Мягкость краёв": "Edge softness",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Softer: blurry blobs; sharper: crisp fine detail",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Plain point cloud: shape, size and color like any other points",
 "Упрощать при движении": "Simplify while moving",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "While you rotate the scene some small splats are skipped: smoother, and the full picture returns at rest",
@@ -1447,6 +1451,10 @@ en: {
 'Затухание упавших': 'Fade of fallen pieces',
 },
 uk: {
+"Плотность сплатов": "Щільність сплатів",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Більше: плями щільніші й непрозоріші, менше: примарніше",
+"Мягкость краёв": "М’якість країв",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "М’якше: розмиті плями, різкіше: чіткі дрібні деталі",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Звичайна хмара точок: форма, розмір і колір як у всіх точок",
 "Упрощать при движении": "Спрощувати під час руху",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Поки ви обертаєте сцену, частина дрібних сплатів не малюється: так плавніше, а в спокої картинка повна",
@@ -2894,6 +2902,10 @@ uk: {
 'Затухание упавших': 'Згасання впалих',
 },
 es: {
+"Плотность сплатов": "Densidad de splats",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Más: manchas más densas y opacas; menos: más fantasmales",
+"Мягкость краёв": "Suavidad de bordes",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Más suave: manchas difusas; más nítido: detalles finos definidos",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Nube de puntos normal: forma, tamaño y color como en cualquier punto",
 "Упрощать при движении": "Simplificar al moverse",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Mientras giras la escena se omiten algunos splats pequeños: más fluido, y en reposo vuelve la imagen completa",
@@ -4341,6 +4353,10 @@ es: {
 'Затухание упавших': 'Atenuación de los caídos',
 },
 de: {
+"Плотность сплатов": "Splat-Dichte",
+"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Mehr: dichtere, deckendere Flecken; weniger: geisterhafter",
+"Мягкость краёв": "Kantenweichheit",
+"Мягче: размытые пятна, резче: чёткие мелкие детали": "Weicher: verwischte Flecken; schärfer: klare feine Details",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Normale Punktwolke: Form, Größe und Farbe wie bei allen Punkten",
 "Упрощать при движении": "Bei Bewegung vereinfachen",
 "Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Beim Drehen der Szene werden kleine Splats ausgelassen: flüssiger, in Ruhe kommt das volle Bild zurück",

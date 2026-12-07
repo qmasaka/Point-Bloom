@@ -4,7 +4,12 @@ import { applySplat } from '../points/splat-tools.js';
 export function findSplats(app, selectedOnly) {
 if (selectedOnly) {
 const o = app.model.selected;
-return o && o.isPoints && o.userData.splat ? [o] : [];
+if (o) return o.isPoints && o.userData.splat ? [o] : [];
+const all = [];
+app.viewport.root.children.forEach((c) => {
+if (c.isPoints && c.userData.splat && !c.userData.helper) all.push(c);
+});
+return all.length === 1 ? all : [];
 }
 const out = [];
 app.viewport.root.traverse((o) => {
@@ -12,11 +17,13 @@ if (o.isPoints && o.userData.splat && !o.userData.helper) out.push(o);
 });
 return out;
 }
-export function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true } = {}) {
+export function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true } = {}) {
 const info = h('div', { class: 'field-hint' });
 const count = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => apply({ count: v }), onChange: () => {} });
 const minOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => apply({ minOp: v }) });
 const depth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => apply({ depth: v }) });
+const gain = slider({ noNorm: true, min: 0.3, max: 2.5, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ gain: v }) });
+const soft = slider({ min: 0, max: 1, step: 0.05, value: 0.5, onInput: (v) => live({ soft: v }) });
 const view = segmented({
 label: viewTitle,
 options: [
@@ -34,7 +41,9 @@ info,
 ...(withView ? [field(viewTitle, view.el, { hint: 'Одинаково в редакторе и в режиме «Эффекты»' })] : []),
 ...(withCount ? [field('Сколько точек оставить', count.el, { hint: 'Детализация: чем меньше, тем быстрее' })] : []),
 field('Отсечь прозрачные', minOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }),
-field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }),
+field('Плотность сплатов', gain.el, { hint: 'Больше: пятна плотнее и непрозрачнее, меньше: призрачнее' }),
+field('Мягкость краёв', soft.el, { hint: 'Мягче: размытые пятна, резче: чёткие мелкие детали' }),
+...(withDepth ? [field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' })] : []),
 lod.el
 );
 let timer = 0;
@@ -58,6 +67,10 @@ app.bus.emit('scene');
 text();
 }, 60);
 }
+function live(patch) {
+for (const o of targets()) Object.assign(o.userData.splat.cfg, patch);
+app.viewport.invalidate();
+}
 function setView(v) {
 const list = targets();
 if (!list.length) return;
@@ -79,6 +92,8 @@ count.setRange && count.setRange(2000, Math.max(2001, room));
 count.set(S.cfg.count);
 minOp.set(S.cfg.minOp);
 depth.set(S.cfg.depth);
+gain.set(S.cfg.gain ?? 1);
+soft.set(S.cfg.soft ?? 0.5);
 view.set(S.cfg.view || 'points');
 lod.set(S.cfg.lod !== false);
 text();
