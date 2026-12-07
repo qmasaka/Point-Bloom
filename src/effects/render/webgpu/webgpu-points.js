@@ -577,7 +577,7 @@ export class WebGPUPoints {
 			if (pipe) {
 				rp.setPipeline(pipe);
 				rp.setBindGroup(0, g.renderGroup);
-				rp.draw(4, L.count);
+				rp.draw(4, L.drawLimit > 0 ? Math.min(L.drawLimit, L.count) : L.count);
 			}
 			rp.end();
 		});

@@ -151,6 +151,8 @@ return true;
 }
 _syncOrder(g, S, layer) {
 const ix = layer === 'main' ? g.index : null;
+const lim = ix && Number.isFinite(g.drawRange.count) ? g.drawRange.count : 0;
+if (this.pts.layers[layer]) this.pts.layers[layer].drawLimit = lim;
 const key = ix ? ix.array : null;
 if (S.order === key && (!ix || S.orderVer === ix.version)) return;
 S.order = key;

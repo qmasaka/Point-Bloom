@@ -1109,8 +1109,9 @@ void main() {
 			float qb = dot(t0, v1);
 			float qdet = qa * qd - qb * qb;
 			float qmid = 0.5 * (qa + qd);
-			float qside = 2.0 * sqrt(8.0 * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
-			if (qdet > 0.0) {
+			float spw = min(4.0, log(max(min(scb.z, 0.99) * 40.0, 1e-4)));
+			float qside = 2.0 * sqrt(2.0 * max(spw, 0.2) * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
+			if (qdet > 0.0 && spw > 0.2) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
 				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
 			}

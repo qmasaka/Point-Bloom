@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DepthSorter } from '../../points/depth-sorter.js';
+import { SplatBudget } from '../../points/splat-budget.js';
 const TEX_W = 2048;
 const _px = new THREE.Vector2();
 const _mv = new THREE.Matrix4();
@@ -14,6 +15,7 @@ const old = sh.uSplatTex.value;
 if (!data) {
 sh.uSplat.value.x = 0;
 if (g.index) g.setIndex(null);
+g.setDrawRange(0, Infinity);
 this._splatSorter?.dispose();
 this._splatSorter = null;
 return;
@@ -34,8 +36,18 @@ for (let i = 0; i < n; i++) order[i] = i;
 const ix = new THREE.BufferAttribute(order, 1);
 ix.setUsage(THREE.DynamicDrawUsage);
 g.setIndex(ix);
-if (!this._splatSorter) this._splatSorter = new DepthSorter((out) => this._onSplatSorted(out), Uint32Array);
+this._splatApplied = 1;
+this._splatBudget?.reset();
+if (!this._splatSorter) this._splatSorter = new DepthSorter((out, limit) => this._onSplatSorted(out, limit), Uint32Array);
 this._splatSorter.load(c.positions);
+}
+_splatLod() {
+const o = this.app.viewport.root;
+let on = true;
+o.traverse((c) => {
+if (c.userData.splat && c.userData.splat.cfg.lod === false) on = false;
+});
+return on;
 }
 _splatMaxPx() {
 if (this._splatMax) return this._splatMax;
@@ -49,12 +61,16 @@ max = 256;
 }
 return (this._splatMax = max);
 }
-_onSplatSorted(out) {
-const ix = this.geometry?.index;
+_onSplatSorted(out, limit) {
+const g = this.geometry;
+const ix = g?.index;
 if (!ix || ix.count !== out.length) return;
 this._splatSorter.recycle(ix.array);
 ix.array = out;
 ix.needsUpdate = true;
+const used = limit || out.length;
+g.setDrawRange(0, used);
+this._splatApplied = used / out.length;
 }
 _splatFrame(add) {
 const sh = this.shared;
@@ -63,13 +79,25 @@ r.getDrawingBufferSize(_px);
 sh.uPx.value.copy(_px);
 const u = sh.uSplat.value;
 if (u.x < 0.5) return false;
-u.y = Math.sqrt(Math.max(0.05, this.app.settings.point.size) / 3);
+const g = this.geometry;
+const n = u.w;
+let fraction = 1;
+this._lodTick = (this._lodTick || 0) + 1;
+if (this._lodTick % 30 === 1) this._lodOn = this._splatLod();
+if (n > 150000 && this._lodOn && !this.frozen) fraction = (this._splatBudget ||= new SplatBudget()).tick(performance.now(), true);
+else this._splatBudget?.reset();
+if (add) {
+const used = Math.max(1, Math.round(n * fraction));
+g.setDrawRange(0, used);
+this._splatApplied = used / n;
+}
+u.y = Math.sqrt(Math.max(0.05, this.app.settings.point.size) / 3 / Math.max(0.2, this._splatApplied ?? 1));
 u.z = this._splatMaxPx();
 if (!add && this.points && this._splatSorter) {
 const cam = this.app.viewport.camera;
 this.points.updateWorldMatrix(true, false);
 const e = _mv.multiplyMatrices(cam.matrixWorldInverse, this.points.matrixWorld).elements;
-this._splatSorter.want([e[2], e[6], e[10], e[14]]);
+this._splatSorter.want([e[2], e[6], e[10], e[14]], Math.round(n * fraction));
 }
 return true;
 }

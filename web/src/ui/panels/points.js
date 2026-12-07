@@ -5,6 +5,7 @@ import { sampleSurface, verticesToCloud, cloudToPoints, overrideMats } from '../
 import { getDevice, hintForCount } from '../device-card.js';
 import { createTextSection } from '../../points/text-points.js';
 import { createPointEditSection } from './point-edit.js';
+import { createSplatControls } from '../splat-controls.js';
 const compact = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
 export const SHAPES = [
 { value: 'circle', label: 'Круг' },
@@ -218,13 +219,18 @@ const textSec = createTextSection(app);
 const mediaNote = h('div', { class: 'fx-morph-note' }, h('b', {}, 'Фото или видео в точках'), h('span', {}, 'Количество точек, рельеф и запись настраиваются на вкладке «Медиа». Форма, размер и цвет точек общие и лежат ниже.'), button({ label: 'Открыть «Медиа»', icon: 'film-strip', variant: 'secondary', cls: 'btn-block', onClick: () => app.ui.showTab('media') }));
 mediaNote.hidden = true;
 const secEdit = createPointEditSection(app);
-root.append(mediaNote, textSec.el, secCreate.el, secEdit.el, secLook.el);
+const splatCtl = createSplatControls(app);
+const secSplatPts = section('Облако точек', { key: 'p-splat' }, splatCtl.el);
+secSplatPts.el.hidden = true;
+root.append(mediaNote, textSec.el, secSplatPts.el, secCreate.el, secEdit.el, secLook.el);
 function syncMedia() {
 const sel = model.selected;
 const isMedia = !!(sel && sel.userData && sel.userData.media);
 mediaNote.hidden = !isMedia;
+const isSplat = splatCtl.refresh();
+secSplatPts.el.hidden = !isSplat;
 textSec.el.hidden = isMedia;
-secCreate.el.hidden = isMedia;
+secCreate.el.hidden = isMedia || isSplat;
 texRow.hidden = isMedia;
 texName.hidden = isMedia;
 }

@@ -15,13 +15,13 @@ pos[i + 2] += dz;
 export function cloneSplatData(S) {
 return { ...S, cfg: { ...S.cfg } };
 }
-export function applySplat(pts) {
-const S = pts.userData.splat;
+export function buildSplatGeometry(S, count) {
 const { pos, col, op, nrm } = S.src;
 const n = pos.length / 3;
+const dead = S.src.dead;
 const keep = [];
-for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp) keep.push(i);
-const want = Math.max(1000, Math.min(Math.round(S.cfg.count), keep.length));
+for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp && !(dead && dead[i])) keep.push(i);
+const want = Math.max(1000, Math.min(Math.round(count), keep.length));
 const step = keep.length / want;
 const m = Math.min(want, keep.length);
 const P = new Float32Array(m * 3);
@@ -37,17 +37,112 @@ C[k * 3 + c] = col[i * 3 + c];
 if (N) N[k * 3 + c] = nrm[i * 3 + c];
 }
 }
-const old = pts.geometry;
 const g = new THREE.BufferGeometry();
 g.setAttribute('position', new THREE.BufferAttribute(P, 3));
 g.setAttribute('color', new THREE.BufferAttribute(C, 3));
 if (N) g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
 g.setAttribute('aSplat', new THREE.BufferAttribute(I, 1));
-pts.geometry = g;
+return { g, shown: m, available: keep.length };
+}
+export function applySplat(pts) {
+const S = pts.userData.splat;
+const r = buildSplatGeometry(S, S.cfg.count);
+const old = pts.geometry;
+pts.geometry = r.g;
 old.dispose();
 const prevDepth = S.depthApplied || 1;
 pts.scale.z = (pts.scale.z / prevDepth) * S.cfg.depth;
 S.depthApplied = S.cfg.depth;
-S.shown = m;
-S.available = keep.length;
+S.shown = r.shown;
+S.available = r.available;
+}
+export function splatSrcOf(pts, local) {
+const a = pts.geometry.attributes.aSplat;
+const out = new Uint32Array(local.length);
+for (let i = 0; i < local.length; i++) out[i] = a ? a.array[local[i]] : local[i];
+return out;
+}
+function cellKey(x, y, z, h) {
+return ((Math.floor(x / h) + 1024) * 2048 + (Math.floor(y / h) + 1024)) * 2048 + (Math.floor(z / h) + 1024);
+}
+export function killSplats(pts, local) {
+const S = pts.userData.splat;
+const src = S.src;
+const n = src.pos.length / 3;
+const dead = (src.dead ||= new Uint8Array(n));
+const direct = splatSrcOf(pts, local);
+const killed = Array.from(direct);
+for (const i of direct) dead[i] = 1;
+const hidden = S.available > S.shown ? S.available - S.shown : 0;
+if (hidden > 0 && direct.length) {
+const geo = pts.geometry.attributes;
+const shownIdx = geo.aSplat ? geo.aSplat.array : null;
+const m = geo.position.count;
+const P = geo.position.array;
+let lo = [Infinity, Infinity, Infinity];
+let hi = [-Infinity, -Infinity, -Infinity];
+for (let i = 0; i < m; i += 7) for (let c = 0; c < 3; c++) {
+lo[c] = Math.min(lo[c], P[i * 3 + c]);
+hi[c] = Math.max(hi[c], P[i * 3 + c]);
+}
+const ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]].sort((a, b) => a - b);
+const vol = Math.max(ext[0], ext[2] * 0.02) * Math.max(ext[1], ext[2] * 0.02) * Math.max(ext[2], 1e-6);
+const h = Math.max(1e-5, Math.cbrt(vol / Math.max(1, m)) * 1.6);
+const removed = new Set(direct);
+const zone = new Set();
+for (const i of direct) {
+const x = src.pos[i * 3], y = src.pos[i * 3 + 1], z = src.pos[i * 3 + 2];
+for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) zone.add(cellKey(x + a * h, y + b * h, z + c * h, h));
+}
+const cells = new Map();
+const shownMask = new Uint8Array(n);
+for (let k = 0; k < m; k++) {
+const si = shownIdx ? shownIdx[k] : k;
+shownMask[si] = 1;
+const key = cellKey(P[k * 3], P[k * 3 + 1], P[k * 3 + 2], h);
+if (!zone.has(key)) continue;
+let list = cells.get(key);
+if (!list) cells.set(key, (list = []));
+list.push(si);
+}
+const minOp = S.cfg.minOp;
+for (let i = 0; i < n; i++) {
+if (dead[i] || shownMask[i] || src.op[i] < minOp) continue;
+const x = src.pos[i * 3], y = src.pos[i * 3 + 1], z = src.pos[i * 3 + 2];
+if (!zone.has(cellKey(x, y, z, h))) continue;
+let best = -1;
+let bd = Infinity;
+for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+const list = cells.get(cellKey(x + a * h, y + b * h, z + c * h, h));
+if (!list) continue;
+for (const j of list) {
+const d = (src.pos[j * 3] - x) ** 2 + (src.pos[j * 3 + 1] - y) ** 2 + (src.pos[j * 3 + 2] - z) ** 2;
+if (d < bd) {
+bd = d;
+best = j;
+}
+}
+}
+if (best >= 0 && removed.has(best)) {
+dead[i] = 1;
+killed.push(i);
+}
+}
+}
+return Uint32Array.from(killed);
+}
+export function reviveSplats(pts, srcIdx) {
+const dead = pts.userData.splat?.src.dead;
+if (!dead) return;
+for (const i of srcIdx) dead[i] = 0;
+}
+export function splatColors(pts, srcIdx) {
+const col = pts.userData.splat.src.col;
+const out = new Float32Array(srcIdx.length * 3);
+for (let k = 0; k < srcIdx.length; k++) for (let c = 0; c < 3; c++) out[k * 3 + c] = col[srcIdx[k] * 3 + c];
+return out;
+}
+export function writeSplatColors(pts, srcIdx, rgb) {
+const col = pts.userData.splat.src.col;
+for (let k = 0; k < srcIdx.length; k++) for (let c = 0; c < 3; c++) col[srcIdx[k] * 3 + c] = rgb[k * 3 + c];
 }

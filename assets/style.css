@@ -2046,6 +2046,10 @@ body {
 	border-radius: 50%;
 	background: radial-gradient(circle at 35% 30%, #fff 0%, currentColor 45%, rgba(0, 0, 0, 0.55) 100%);
 }
+.shape-tile[data-shape='gsplat'] .shape-glyph::before {
+	border-radius: 50%;
+	background: radial-gradient(circle, currentColor 0%, currentColor 25%, transparent 72%);
+}
 .shape-tile[data-shape='ring'] .shape-glyph::before {
 	border-radius: 50%;
 	background: transparent;

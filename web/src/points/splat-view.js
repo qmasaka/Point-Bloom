@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DepthSorter } from './depth-sorter.js';
+import { SplatBudget } from './splat-budget.js';
 const TEX_W = 2048;
 const splatVert = `
 precision highp float;
@@ -9,6 +10,7 @@ uniform highp sampler2D uCovA;
 uniform highp sampler2D uCovB;
 uniform vec2 uViewport;
 uniform float uOpacity;
+uniform float uLod;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -39,7 +41,7 @@ void main() {
 		float s = 1.0 / (viewCenter.z * viewCenter.z);
 		J = mat3(focal.x / viewCenter.z, 0.0, -(focal.x * viewCenter.x) * s, 0.0, focal.y / viewCenter.z, -(focal.y * viewCenter.y) * s, 0.0, 0.0, 0.0);
 	}
-	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y);
+	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * uLod;
 	mat3 W = transpose(mat3(modelViewMatrix));
 	mat3 T = W * J;
 	mat3 cov2 = transpose(T) * Vrk * T;
@@ -58,9 +60,13 @@ void main() {
 	vec2 dir = vec2(b, l1 - a);
 	vec2 e1 = dot(dir, dir) > 1e-12 ? normalize(dir) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
 	vec2 e2 = vec2(e1.y, -e1.x);
-	const float sqrt8 = 2.8284271;
-	vec2 v1 = e1 * min(sqrt8 * sqrt(l1), 1024.0);
-	vec2 v2 = e2 * min(sqrt8 * sqrt(l2), 1024.0);
+	float mext = sqrt(max(0.0, 2.0 * log(c.w * uOpacity * 40.0)));
+	if (mext < 0.6) {
+		hideSplat();
+		return;
+	}
+	vec2 v1 = e1 * min(mext * sqrt(l1), 1024.0);
+	vec2 v2 = e2 * min(mext * sqrt(l2), 1024.0);
 	vec3 ndc = clipCenter.xyz / clipCenter.w;
 	vec2 off = (position.x * v1 + position.y * v2) / uViewport * 2.0;
 	gl_Position = vec4(ndc.xy + off, ndc.z, 1.0);
@@ -69,7 +75,7 @@ void main() {
 	float g = floor((p - r * 65536.0) / 256.0);
 	float bl = p - r * 65536.0 - g * 256.0;
 	vColor = vec4(vec3(r, g, bl) / 255.0, c.w * uOpacity);
-	vPos = position.xy * sqrt8;
+	vPos = position.xy * mext;
 }
 `;
 const splatFrag = `
@@ -79,9 +85,8 @@ varying vec2 vPos;
 
 void main() {
 	float A = dot(vPos, vPos);
-	if (A > 8.0) discard;
 	float alpha = exp(-0.5 * A) * vColor.a;
-	if (alpha < 1.0 / 255.0) discard;
+	if (alpha < 0.025) discard;
 	gl_FragColor = vec4(vColor.rgb, alpha);
 }
 `;
@@ -93,6 +98,31 @@ t.generateMipmaps = false;
 t.needsUpdate = true;
 return t;
 }
+function importanceOrder(src, idx, n) {
+const imp = new Float32Array(n);
+let top = 1e-12;
+for (let k = 0; k < n; k++) {
+const si = idx ? idx[k] : k;
+const v = si * 6;
+const size = Math.sqrt(Math.max(0, src.cov[v] + src.cov[v + 3] + src.cov[v + 5]));
+imp[k] = (src.op[si] ?? 1) * size;
+if (imp[k] > top) top = imp[k];
+}
+const B = 4096;
+const bucket = new Uint16Array(n);
+const counts = new Uint32Array(B);
+const norm = (B - 1) / Math.log1p(1000);
+for (let k = 0; k < n; k++) {
+const b = Math.min(B - 1, Math.floor(Math.log1p((imp[k] / top) * 1000) * norm));
+bucket[k] = B - 1 - b;
+counts[bucket[k]]++;
+}
+const start = new Uint32Array(B);
+for (let b = 1; b < B; b++) start[b] = start[b - 1] + counts[b - 1];
+const perm = new Uint32Array(n);
+for (let k = 0; k < n; k++) perm[start[bucket[k]]++] = k;
+return perm;
+}
 const toSrgb = (c) => Math.round(Math.pow(Math.max(0, Math.min(1, c)), 1 / 2.2) * 255);
 class SplatMesh {
 constructor(owner, pts) {
@@ -100,7 +130,8 @@ this.owner = owner;
 this.pts = pts;
 this.sig = '';
 this.mesh = null;
-this.sorter = new DepthSorter((out) => this._onSorted(out));
+this.budget = new SplatBudget();
+this.sorter = new DepthSorter((out, limit) => this._onSorted(out, limit));
 }
 signature() {
 const g = this.pts.geometry;
@@ -121,12 +152,14 @@ const centers3 = new Float32Array(n * 3);
 const idx = g.aSplat ? g.aSplat.array : null;
 const P = g.position.array;
 const C = g.color ? g.color.array : null;
+const perm = importanceOrder(src, idx, n);
 for (let k = 0; k < n; k++) {
-const si = idx ? idx[k] : k;
+const g0 = perm[k];
+const si = idx ? idx[g0] : g0;
 const o = k * 4;
-centers[o] = centers3[k * 3] = P[k * 3];
-centers[o + 1] = centers3[k * 3 + 1] = P[k * 3 + 1];
-centers[o + 2] = centers3[k * 3 + 2] = P[k * 3 + 2];
+centers[o] = centers3[k * 3] = P[g0 * 3];
+centers[o + 1] = centers3[k * 3 + 1] = P[g0 * 3 + 1];
+centers[o + 2] = centers3[k * 3 + 2] = P[g0 * 3 + 2];
 centers[o + 3] = src.op[si] ?? 1;
 const v = si * 6;
 covA[o] = src.cov[v];
@@ -135,7 +168,7 @@ covA[o + 2] = src.cov[v + 2];
 covA[o + 3] = src.cov[v + 3];
 covB[o] = src.cov[v + 4];
 covB[o + 1] = src.cov[v + 5];
-covB[o + 2] = C ? toSrgb(C[k * 3]) * 65536 + toSrgb(C[k * 3 + 1]) * 256 + toSrgb(C[k * 3 + 2]) : 0xffffff;
+covB[o + 2] = C ? toSrgb(C[g0 * 3]) * 65536 + toSrgb(C[g0 * 3 + 1]) * 256 + toSrgb(C[g0 * 3 + 2]) : 0xffffff;
 }
 this.disposeMesh();
 const geo = new THREE.InstancedBufferGeometry();
@@ -156,6 +189,7 @@ uCovA: { value: floatTexture(covA, rows) },
 uCovB: { value: floatTexture(covB, rows) },
 uViewport: { value: new THREE.Vector2(1, 1) },
 uOpacity: { value: 1 },
+uLod: { value: 1 },
 },
 transparent: true,
 depthWrite: false,
@@ -184,14 +218,31 @@ this.mesh.matrix.copy(this.pts.matrixWorld);
 this.mesh.matrixWorld.copy(this.pts.matrixWorld);
 this.mesh.material.uniforms.uViewport.value.copy(viewport);
 const mv = new THREE.Matrix4().multiplyMatrices(camera.matrixWorldInverse, this.pts.matrixWorld).elements;
-this.sorter.want([mv[2], mv[6], mv[10], mv[14]]);
+const row = [mv[2], mv[6], mv[10], mv[14]];
+const now = performance.now();
+const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) > 1e-5 * (1 + Math.abs(v)));
+this.lastRow = row;
+if (moved) this.lastMove = now;
+const auto = this.pts.userData.splat.cfg.lod !== false;
+const moving = auto && now - (this.lastMove || 0) < 220;
+const fraction = this.budget.tick(now, moving);
+const limit = moving ? Math.max(1, Math.round(this.count * fraction)) : this.count;
+this.limit = limit;
+this.sorter.want(row, limit);
+if (moving) {
+clearTimeout(this.restTimer);
+this.restTimer = setTimeout(() => this.owner.viewport.invalidate(), 260);
 }
-_onSorted(out) {
+}
+_onSorted(out, limit) {
 const attr = this.mesh?.geometry.attributes.splatIndex;
 if (!attr || out.length !== attr.array.length) return;
 this.sorter.recycle(attr.array);
 attr.array = out;
 attr.needsUpdate = true;
+const used = limit || out.length;
+this.mesh.geometry.instanceCount = used;
+this.mesh.material.uniforms.uLod.value = used < out.length ? 1 / Math.max(0.2, Math.sqrt(used / out.length)) : 1;
 this.owner.viewport.invalidate();
 }
 disposeMesh() {
@@ -206,6 +257,7 @@ this.mesh.material.dispose();
 this.mesh = null;
 }
 dispose() {
+clearTimeout(this.restTimer);
 this.disposeMesh();
 this.sorter.dispose();
 }

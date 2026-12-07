@@ -14,6 +14,8 @@ import { FX_GROUP_NAMES, FX_ACTIONS, FX_LAYERS } from '../state/layers.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
 import { FX_PALETTES, BANDS, COLOR_BY_UI, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
+import { createSplatControls } from '../../ui/splat-controls.js';
+import { buildSplatGeometry } from '../../points/splat-tools.js';
 function worldCov(e, sp, i, out, o, fill) {
 const si = sp.idx[i];
 const c = sp.cov;
@@ -46,7 +48,20 @@ if (o.isPoints && !o.userData.helper && !o.userData.media && o.geometry.attribut
 return a;
 };
 const meshes = () => app.model.meshes().filter(shown);
-const fromClouds = (list, want) => {
+const fitSplats = (list, want) => {
+const avail = list.reduce((n, o) => n + (o.userData.splat ? o.userData.splat.available || o.geometry.attributes.position.count : o.geometry.attributes.position.count), 0);
+return list.map((o) => {
+const S = o.userData.splat;
+if (!S) return o;
+const mine = Math.max(1000, Math.min(S.available, Math.round((want * S.available) / Math.max(1, avail))));
+if (Math.abs(mine - S.shown) <= 0.02 * mine) return o;
+const proxy = Object.create(o);
+proxy.geometry = buildSplatGeometry(S, mine).g;
+return proxy;
+});
+};
+const fromClouds = (list0, want) => {
+const list = fitSplats(list0, want);
 const total = list.reduce((n, o) => n + o.geometry.attributes.position.count, 0);
 const n = Math.min(want, total);
 const step = total / n;
@@ -422,7 +437,10 @@ renderForms();
 syncAI();
 }
 };
+const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false });
 const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
+const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
+secSplatFx.el.hidden = true;
 const secMorph = section('Морфинг', { key: 'fx-morph' }, morphBox);
 const pickers = new Set();
 function levelMeter(L, onThr, onSave) {
@@ -1123,6 +1141,20 @@ sync();
 shapeBtns.set(g.id, b);
 shapeTiles.append(b);
 }
+const splatTile = h('button', { type: 'button', class: 'shape-tile', role: 'radio', 'data-shape': 'gsplat', 'data-tip': 'Гауссовы сплаты: мягкие пятна, как в скане' }, h('span', { class: 'shape-glyph' }), h('span', { class: 'shape-name' }, 'Сплаты'));
+splatTile.addEventListener('click', () => {
+st.look.glyph = 'off';
+splatFx.setView('splats');
+save();
+sync();
+});
+shapeTiles.prepend(splatTile);
+for (const [k, b] of shapeBtns) {
+if (k === 'gsplat') continue;
+b.addEventListener('click', () => {
+if (splatFx.targets().some((o) => o.userData.splat.cfg.view === 'splats')) splatFx.setView('points');
+});
+}
 const solidPick = colorField({ value: pset.solidColor, onInput: (v) => { pset.solidColor = v; }, onChange: () => app.saveSettings() });
 const solidRow = field('Свой цвет', solidPick.el);
 const anim = { format: 'gif', seconds: 4 };
@@ -1188,17 +1220,18 @@ const secLookShow = section('Отображение', { key: 'fx-look-show' }, h
 const secLookPerf = section('Производительность', { key: 'fx-look-perf', open: false }, autoQ.el, field('Лимит кадров', capSeg.el, { wide: true }), field('Движок отрисовки', backendSeg.el, { wide: true }), backendHint, fpsFx.el, perfHint);
 const secLookRec = section('Запись анимации', { key: 'fx-look-rec', open: false }, animTimelineOpenBtn, field('Формат', animFmt.el, { wide: true }), field('Длина', animSec.el), animBtn, animInfo);
 const secMedia = createMediaPanel(app, null, { fx: true }).section;
-const FX_TABS = [['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
+const FX_TABS = [['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secSplatFx, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
 const tabBar = h('div', { class: 'fx-tabs', role: 'tablist', 'aria-label': 'Разделы настроек' });
 let curTab = 'insp';
 try {
 curTab = localStorage.getItem('objglb.fx.tab') || 'insp';
 } catch (_) {}
 const tabBtns = new Map();
+let splatsNow = false;
 const showFxTab = (id) => {
 curTab = FX_TABS.some((t) => t[0] === id) ? id : 'insp';
 for (const [k, , , secs] of FX_TABS) {
-secs.forEach((sec) => (sec.el.hidden = k !== curTab));
+secs.forEach((sec) => (sec.el.hidden = k !== curTab || (sec === secSplatFx && !splatsNow)));
 tabBtns.get(k).setAttribute('aria-selected', String(k === curTab));
 }
 try {
@@ -3185,7 +3218,15 @@ attSw.set(pset.attenuate);
 solidPick.set(pset.solidColor);
 solidRow.hidden = st.look.colorBy !== 'solid';
 palettes.hidden = colorSource(st.look.colorBy) !== 'disp';
-shapeBtns.forEach((b, k) => b.setAttribute('aria-checked', String((st.look.glyph && st.look.glyph !== 'off') ? k === st.look.glyph : k === pset.shape)));
+const hasSplats = splatFx.refresh();
+if (hasSplats !== splatsNow) {
+splatsNow = hasSplats;
+showFxTab(curTab);
+}
+splatTile.hidden = !hasSplats;
+const gView = hasSplats && splatFx.targets().some((o) => o.userData.splat.cfg.view === 'splats');
+shapeBtns.forEach((b, k) => b.setAttribute('aria-checked', String(gView ? false : (st.look.glyph && st.look.glyph !== 'off') ? k === st.look.glyph : k === pset.shape)));
+splatTile.setAttribute('aria-checked', String(gView));
 shade.set(st.look.shade || 0);
 glow.set(st.look.glow);
 bright.set(st.look.bright);

@@ -33189,6 +33189,167 @@ gl.unpackColorSpace = ColorManagement._getUnpackColorSpace();
 }
 }
 };
+__defs['src/points/splat-tools.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'initSplat', () => initSplat);
+__def(__exports, 'translateSplat', () => translateSplat);
+__def(__exports, 'cloneSplatData', () => cloneSplatData);
+__def(__exports, 'buildSplatGeometry', () => buildSplatGeometry);
+__def(__exports, 'applySplat', () => applySplat);
+__def(__exports, 'splatSrcOf', () => splatSrcOf);
+__def(__exports, 'killSplats', () => killSplats);
+__def(__exports, 'reviveSplats', () => reviveSplats);
+__def(__exports, 'splatColors', () => splatColors);
+__def(__exports, 'writeSplatColors', () => writeSplatColors);
+const THREE = __req('vendor/three/build/three.module.js');
+function initSplat(pts, src) {
+pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats' }, depthApplied: 1 };
+applySplat(pts);
+}
+function translateSplat(pts, dx, dy, dz) {
+const pos = pts.userData.splat?.src.pos;
+if (!pos) return;
+for (let i = 0; i < pos.length; i += 3) {
+pos[i] += dx;
+pos[i + 1] += dy;
+pos[i + 2] += dz;
+}
+}
+function cloneSplatData(S) {
+return { ...S, cfg: { ...S.cfg } };
+}
+function buildSplatGeometry(S, count) {
+const { pos, col, op, nrm } = S.src;
+const n = pos.length / 3;
+const dead = S.src.dead;
+const keep = [];
+for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp && !(dead && dead[i])) keep.push(i);
+const want = Math.max(1000, Math.min(Math.round(count), keep.length));
+const step = keep.length / want;
+const m = Math.min(want, keep.length);
+const P = new Float32Array(m * 3);
+const C = new Float32Array(m * 3);
+const N = nrm ? new Float32Array(m * 3) : null;
+const I = new Float32Array(m);
+for (let k = 0; k < m; k++) {
+const i = keep[Math.floor(k * step)];
+I[k] = i;
+for (let c = 0; c < 3; c++) {
+P[k * 3 + c] = pos[i * 3 + c];
+C[k * 3 + c] = col[i * 3 + c];
+if (N) N[k * 3 + c] = nrm[i * 3 + c];
+}
+}
+const g = new THREE.BufferGeometry();
+g.setAttribute('position', new THREE.BufferAttribute(P, 3));
+g.setAttribute('color', new THREE.BufferAttribute(C, 3));
+if (N) g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+g.setAttribute('aSplat', new THREE.BufferAttribute(I, 1));
+return { g, shown: m, available: keep.length };
+}
+function applySplat(pts) {
+const S = pts.userData.splat;
+const r = buildSplatGeometry(S, S.cfg.count);
+const old = pts.geometry;
+pts.geometry = r.g;
+old.dispose();
+const prevDepth = S.depthApplied || 1;
+pts.scale.z = (pts.scale.z / prevDepth) * S.cfg.depth;
+S.depthApplied = S.cfg.depth;
+S.shown = r.shown;
+S.available = r.available;
+}
+function splatSrcOf(pts, local) {
+const a = pts.geometry.attributes.aSplat;
+const out = new Uint32Array(local.length);
+for (let i = 0; i < local.length; i++) out[i] = a ? a.array[local[i]] : local[i];
+return out;
+}
+function cellKey(x, y, z, h) {
+return ((Math.floor(x / h) + 1024) * 2048 + (Math.floor(y / h) + 1024)) * 2048 + (Math.floor(z / h) + 1024);
+}
+function killSplats(pts, local) {
+const S = pts.userData.splat;
+const src = S.src;
+const n = src.pos.length / 3;
+const dead = (src.dead ||= new Uint8Array(n));
+const direct = splatSrcOf(pts, local);
+const killed = Array.from(direct);
+for (const i of direct) dead[i] = 1;
+const hidden = S.available > S.shown ? S.available - S.shown : 0;
+if (hidden > 0 && direct.length) {
+const geo = pts.geometry.attributes;
+const shownIdx = geo.aSplat ? geo.aSplat.array : null;
+const m = geo.position.count;
+const P = geo.position.array;
+let lo = [Infinity, Infinity, Infinity];
+let hi = [-Infinity, -Infinity, -Infinity];
+for (let i = 0; i < m; i += 7) for (let c = 0; c < 3; c++) {
+lo[c] = Math.min(lo[c], P[i * 3 + c]);
+hi[c] = Math.max(hi[c], P[i * 3 + c]);
+}
+const ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]].sort((a, b) => a - b);
+const vol = Math.max(ext[0], ext[2] * 0.02) * Math.max(ext[1], ext[2] * 0.02) * Math.max(ext[2], 1e-6);
+const h = Math.max(1e-5, Math.cbrt(vol / Math.max(1, m)) * 1.6);
+const removed = new Set(direct);
+const zone = new Set();
+for (const i of direct) {
+const x = src.pos[i * 3], y = src.pos[i * 3 + 1], z = src.pos[i * 3 + 2];
+for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) zone.add(cellKey(x + a * h, y + b * h, z + c * h, h));
+}
+const cells = new Map();
+const shownMask = new Uint8Array(n);
+for (let k = 0; k < m; k++) {
+const si = shownIdx ? shownIdx[k] : k;
+shownMask[si] = 1;
+const key = cellKey(P[k * 3], P[k * 3 + 1], P[k * 3 + 2], h);
+if (!zone.has(key)) continue;
+let list = cells.get(key);
+if (!list) cells.set(key, (list = []));
+list.push(si);
+}
+const minOp = S.cfg.minOp;
+for (let i = 0; i < n; i++) {
+if (dead[i] || shownMask[i] || src.op[i] < minOp) continue;
+const x = src.pos[i * 3], y = src.pos[i * 3 + 1], z = src.pos[i * 3 + 2];
+if (!zone.has(cellKey(x, y, z, h))) continue;
+let best = -1;
+let bd = Infinity;
+for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (let c = -1; c <= 1; c++) {
+const list = cells.get(cellKey(x + a * h, y + b * h, z + c * h, h));
+if (!list) continue;
+for (const j of list) {
+const d = (src.pos[j * 3] - x) ** 2 + (src.pos[j * 3 + 1] - y) ** 2 + (src.pos[j * 3 + 2] - z) ** 2;
+if (d < bd) {
+bd = d;
+best = j;
+}
+}
+}
+if (best >= 0 && removed.has(best)) {
+dead[i] = 1;
+killed.push(i);
+}
+}
+}
+return Uint32Array.from(killed);
+}
+function reviveSplats(pts, srcIdx) {
+const dead = pts.userData.splat?.src.dead;
+if (!dead) return;
+for (const i of srcIdx) dead[i] = 0;
+}
+function splatColors(pts, srcIdx) {
+const col = pts.userData.splat.src.col;
+const out = new Float32Array(srcIdx.length * 3);
+for (let k = 0; k < srcIdx.length; k++) for (let c = 0; c < 3; c++) out[k * 3 + c] = col[srcIdx[k] * 3 + c];
+return out;
+}
+function writeSplatColors(pts, srcIdx, rgb) {
+const col = pts.userData.splat.src.col;
+for (let k = 0; k < srcIdx.length; k++) for (let c = 0; c < 3; c++) col[srcIdx[k] * 3 + c] = rgb[k * 3 + c];
+}
+};
 __defs['src/core/util.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, '$', () => $);
@@ -33369,6 +33530,7 @@ __defs['src/points/point-edit.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'PointEditor', () => PointEditor);
 const THREE = __req('vendor/three/build/three.module.js');
+const { killSplats, reviveSplats, splatSrcOf, writeSplatColors } = __req('src/points/splat-tools.js');
 const { h, screenRect } = __req('src/core/util.js');
 class PointEditor {
 constructor(app) {
@@ -33757,6 +33919,13 @@ newAnim[k] = out;
 }
 }
 const removed = this.count;
+const splat = o.userData.splat ? o : null;
+let killed = null;
+if (splat) {
+const sel = [];
+for (let i = 0; i < n; i++) if (this.sel[i]) sel.push(i);
+killed = killSplats(splat, Uint32Array.from(sel));
+}
 const apply = (g, anim) => {
 o.geometry = g;
 o.userData.animPts = anim;
@@ -33809,7 +33978,9 @@ const target = j === 0 ? c.r : j === 1 ? c.g : c.b;
 after[k * 3 + j] = arr[i + j] * (1 - s) + target * s;
 }
 }
+const srcIds = o.userData.splat ? splatSrcOf(o, ids) : null;
 const write = (vals) => {
+if (srcIds) writeSplatColors(o, srcIds, vals);
 const a = o.geometry.attributes.color.array;
 for (let k = 0; k < ids.length; k++) for (let j = 0; j < 3; j++) a[ids[k] * 3 + j] = vals[k * 3 + j];
 o.geometry.attributes.color.needsUpdate = true;
@@ -35203,8 +35374,8 @@ const n = c.length / 3;
 depth = new Float32Array(n);
 keys = new Uint16Array(n);
 },
-sort(row, out) {
-const n = depth.length;
+sort(row, out, limit) {
+const n = Math.min(depth.length, limit > 0 ? limit : depth.length);
 const a = row[0];
 const b = row[1];
 const c = row[2];
@@ -35241,8 +35412,8 @@ self.onmessage = (e) => {
 		return;
 	}
 	const out = d.out && d.out.length === d.n ? d.out : new self[d.type](d.n);
-	sorter.sort(d.row, out);
-	self.postMessage({ id: d.id, out }, [out.buffer]);
+	sorter.sort(d.row, out, d.limit);
+	self.postMessage({ id: d.id, out, limit: d.limit }, [out.buffer]);
 };`;
 try {
 const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
@@ -35274,17 +35445,19 @@ this.id++;
 this.pending = false;
 this.wanted = null;
 this.lastRow = null;
+this.lastLimit = 0;
 this.spare = null;
 if (this.worker) this.worker.postMessage({ centers: copy }, [copy.buffer]);
 else this.local.load(copy);
 }
-want(row) {
+want(row, limit = this.count) {
 if (!this.count) return;
+limit = Math.max(1, Math.min(this.count, Math.round(limit)));
 const len = Math.hypot(row[0], row[1], row[2]) || 1;
 const unit = [row[0] / len, row[1] / len, row[2] / len, row[3] / len];
 const last = this.lastRow;
-if (last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
-this.wanted = { row, unit };
+if (limit === this.lastLimit && last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
+this.wanted = { row, unit, limit };
 this._send();
 }
 recycle(arr) {
@@ -35292,23 +35465,24 @@ if (arr && arr.length === this.count && arr instanceof this.Type) this.spare = a
 }
 _send() {
 if (!this.wanted || this.pending) return;
-const { row, unit } = this.wanted;
+const { row, unit, limit } = this.wanted;
 this.wanted = null;
 this.lastRow = unit;
+this.lastLimit = limit;
 if (!this.worker) {
 const out = this.spare || new this.Type(this.count);
 this.spare = null;
-this.onSorted(this.local.sort(row, out));
+this.onSorted(this.local.sort(row, out, limit), limit);
 return;
 }
 this.pending = true;
 const out = this.spare;
 this.spare = null;
-this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name }, out ? [out.buffer] : []);
+this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name, limit }, out ? [out.buffer] : []);
 }
 _done(d) {
 this.pending = false;
-if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out);
+if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out, d.limit);
 this._send();
 }
 dispose() {
@@ -35318,11 +35492,50 @@ this.count = 0;
 }
 }
 };
+__defs['src/points/splat-budget.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'SplatBudget', () => SplatBudget);
+class SplatBudget {
+constructor(target = 22, floor = 0.12) {
+this.target = target;
+this.floor = floor;
+this.fraction = 1;
+this.ema = 16;
+this.last = 0;
+this.hold = 0;
+}
+reset() {
+this.fraction = 1;
+this.ema = 16;
+this.last = 0;
+this.hold = 0;
+}
+tick(now, busy) {
+const dt = this.last ? now - this.last : 0;
+this.last = now;
+if (!busy) {
+this.last = 0;
+this.hold = 0;
+return this.fraction;
+}
+if (dt <= 0 || dt > 200) return this.fraction;
+this.ema += (dt - this.ema) * 0.25;
+if (this.ema > this.target * 1.15) {
+this.fraction = Math.max(this.floor, this.fraction * 0.88);
+this.ema = this.target;
+} else if (this.ema < this.target * 0.75 && this.fraction < 1) {
+this.fraction = Math.min(1, this.fraction * 1.06);
+}
+return this.fraction;
+}
+}
+};
 __defs['src/points/splat-view.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'SplatView', () => SplatView);
 const THREE = __req('vendor/three/build/three.module.js');
 const { DepthSorter } = __req('src/points/depth-sorter.js');
+const { SplatBudget } = __req('src/points/splat-budget.js');
 const TEX_W = 2048;
 const splatVert = `
 precision highp float;
@@ -35332,6 +35545,7 @@ uniform highp sampler2D uCovA;
 uniform highp sampler2D uCovB;
 uniform vec2 uViewport;
 uniform float uOpacity;
+uniform float uLod;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -35362,7 +35576,7 @@ void main() {
 		float s = 1.0 / (viewCenter.z * viewCenter.z);
 		J = mat3(focal.x / viewCenter.z, 0.0, -(focal.x * viewCenter.x) * s, 0.0, focal.y / viewCenter.z, -(focal.y * viewCenter.y) * s, 0.0, 0.0, 0.0);
 	}
-	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y);
+	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * uLod;
 	mat3 W = transpose(mat3(modelViewMatrix));
 	mat3 T = W * J;
 	mat3 cov2 = transpose(T) * Vrk * T;
@@ -35381,9 +35595,13 @@ void main() {
 	vec2 dir = vec2(b, l1 - a);
 	vec2 e1 = dot(dir, dir) > 1e-12 ? normalize(dir) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
 	vec2 e2 = vec2(e1.y, -e1.x);
-	const float sqrt8 = 2.8284271;
-	vec2 v1 = e1 * min(sqrt8 * sqrt(l1), 1024.0);
-	vec2 v2 = e2 * min(sqrt8 * sqrt(l2), 1024.0);
+	float mext = sqrt(max(0.0, 2.0 * log(c.w * uOpacity * 40.0)));
+	if (mext < 0.6) {
+		hideSplat();
+		return;
+	}
+	vec2 v1 = e1 * min(mext * sqrt(l1), 1024.0);
+	vec2 v2 = e2 * min(mext * sqrt(l2), 1024.0);
 	vec3 ndc = clipCenter.xyz / clipCenter.w;
 	vec2 off = (position.x * v1 + position.y * v2) / uViewport * 2.0;
 	gl_Position = vec4(ndc.xy + off, ndc.z, 1.0);
@@ -35392,7 +35610,7 @@ void main() {
 	float g = floor((p - r * 65536.0) / 256.0);
 	float bl = p - r * 65536.0 - g * 256.0;
 	vColor = vec4(vec3(r, g, bl) / 255.0, c.w * uOpacity);
-	vPos = position.xy * sqrt8;
+	vPos = position.xy * mext;
 }
 `;
 const splatFrag = `
@@ -35402,9 +35620,8 @@ varying vec2 vPos;
 
 void main() {
 	float A = dot(vPos, vPos);
-	if (A > 8.0) discard;
 	float alpha = exp(-0.5 * A) * vColor.a;
-	if (alpha < 1.0 / 255.0) discard;
+	if (alpha < 0.025) discard;
 	gl_FragColor = vec4(vColor.rgb, alpha);
 }
 `;
@@ -35416,6 +35633,31 @@ t.generateMipmaps = false;
 t.needsUpdate = true;
 return t;
 }
+function importanceOrder(src, idx, n) {
+const imp = new Float32Array(n);
+let top = 1e-12;
+for (let k = 0; k < n; k++) {
+const si = idx ? idx[k] : k;
+const v = si * 6;
+const size = Math.sqrt(Math.max(0, src.cov[v] + src.cov[v + 3] + src.cov[v + 5]));
+imp[k] = (src.op[si] ?? 1) * size;
+if (imp[k] > top) top = imp[k];
+}
+const B = 4096;
+const bucket = new Uint16Array(n);
+const counts = new Uint32Array(B);
+const norm = (B - 1) / Math.log1p(1000);
+for (let k = 0; k < n; k++) {
+const b = Math.min(B - 1, Math.floor(Math.log1p((imp[k] / top) * 1000) * norm));
+bucket[k] = B - 1 - b;
+counts[bucket[k]]++;
+}
+const start = new Uint32Array(B);
+for (let b = 1; b < B; b++) start[b] = start[b - 1] + counts[b - 1];
+const perm = new Uint32Array(n);
+for (let k = 0; k < n; k++) perm[start[bucket[k]]++] = k;
+return perm;
+}
 const toSrgb = (c) => Math.round(Math.pow(Math.max(0, Math.min(1, c)), 1 / 2.2) * 255);
 class SplatMesh {
 constructor(owner, pts) {
@@ -35423,7 +35665,8 @@ this.owner = owner;
 this.pts = pts;
 this.sig = '';
 this.mesh = null;
-this.sorter = new DepthSorter((out) => this._onSorted(out));
+this.budget = new SplatBudget();
+this.sorter = new DepthSorter((out, limit) => this._onSorted(out, limit));
 }
 signature() {
 const g = this.pts.geometry;
@@ -35444,12 +35687,14 @@ const centers3 = new Float32Array(n * 3);
 const idx = g.aSplat ? g.aSplat.array : null;
 const P = g.position.array;
 const C = g.color ? g.color.array : null;
+const perm = importanceOrder(src, idx, n);
 for (let k = 0; k < n; k++) {
-const si = idx ? idx[k] : k;
+const g0 = perm[k];
+const si = idx ? idx[g0] : g0;
 const o = k * 4;
-centers[o] = centers3[k * 3] = P[k * 3];
-centers[o + 1] = centers3[k * 3 + 1] = P[k * 3 + 1];
-centers[o + 2] = centers3[k * 3 + 2] = P[k * 3 + 2];
+centers[o] = centers3[k * 3] = P[g0 * 3];
+centers[o + 1] = centers3[k * 3 + 1] = P[g0 * 3 + 1];
+centers[o + 2] = centers3[k * 3 + 2] = P[g0 * 3 + 2];
 centers[o + 3] = src.op[si] ?? 1;
 const v = si * 6;
 covA[o] = src.cov[v];
@@ -35458,7 +35703,7 @@ covA[o + 2] = src.cov[v + 2];
 covA[o + 3] = src.cov[v + 3];
 covB[o] = src.cov[v + 4];
 covB[o + 1] = src.cov[v + 5];
-covB[o + 2] = C ? toSrgb(C[k * 3]) * 65536 + toSrgb(C[k * 3 + 1]) * 256 + toSrgb(C[k * 3 + 2]) : 0xffffff;
+covB[o + 2] = C ? toSrgb(C[g0 * 3]) * 65536 + toSrgb(C[g0 * 3 + 1]) * 256 + toSrgb(C[g0 * 3 + 2]) : 0xffffff;
 }
 this.disposeMesh();
 const geo = new THREE.InstancedBufferGeometry();
@@ -35479,6 +35724,7 @@ uCovA: { value: floatTexture(covA, rows) },
 uCovB: { value: floatTexture(covB, rows) },
 uViewport: { value: new THREE.Vector2(1, 1) },
 uOpacity: { value: 1 },
+uLod: { value: 1 },
 },
 transparent: true,
 depthWrite: false,
@@ -35507,14 +35753,31 @@ this.mesh.matrix.copy(this.pts.matrixWorld);
 this.mesh.matrixWorld.copy(this.pts.matrixWorld);
 this.mesh.material.uniforms.uViewport.value.copy(viewport);
 const mv = new THREE.Matrix4().multiplyMatrices(camera.matrixWorldInverse, this.pts.matrixWorld).elements;
-this.sorter.want([mv[2], mv[6], mv[10], mv[14]]);
+const row = [mv[2], mv[6], mv[10], mv[14]];
+const now = performance.now();
+const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) > 1e-5 * (1 + Math.abs(v)));
+this.lastRow = row;
+if (moved) this.lastMove = now;
+const auto = this.pts.userData.splat.cfg.lod !== false;
+const moving = auto && now - (this.lastMove || 0) < 220;
+const fraction = this.budget.tick(now, moving);
+const limit = moving ? Math.max(1, Math.round(this.count * fraction)) : this.count;
+this.limit = limit;
+this.sorter.want(row, limit);
+if (moving) {
+clearTimeout(this.restTimer);
+this.restTimer = setTimeout(() => this.owner.viewport.invalidate(), 260);
 }
-_onSorted(out) {
+}
+_onSorted(out, limit) {
 const attr = this.mesh?.geometry.attributes.splatIndex;
 if (!attr || out.length !== attr.array.length) return;
 this.sorter.recycle(attr.array);
 attr.array = out;
 attr.needsUpdate = true;
+const used = limit || out.length;
+this.mesh.geometry.instanceCount = used;
+this.mesh.material.uniforms.uLod.value = used < out.length ? 1 / Math.max(0.2, Math.sqrt(used / out.length)) : 1;
 this.owner.viewport.invalidate();
 }
 disposeMesh() {
@@ -35529,6 +35792,7 @@ this.mesh.material.dispose();
 this.mesh = null;
 }
 dispose() {
+clearTimeout(this.restTimer);
 this.disposeMesh();
 this.sorter.dispose();
 }
@@ -39787,66 +40051,6 @@ return simplifiedGeometry;
 }
 }
 };
-__defs['src/points/splat-tools.js'] = function (__exports, __req) {
-'use strict';
-__def(__exports, 'initSplat', () => initSplat);
-__def(__exports, 'translateSplat', () => translateSplat);
-__def(__exports, 'cloneSplatData', () => cloneSplatData);
-__def(__exports, 'applySplat', () => applySplat);
-const THREE = __req('vendor/three/build/three.module.js');
-function initSplat(pts, src) {
-pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats' }, depthApplied: 1 };
-applySplat(pts);
-}
-function translateSplat(pts, dx, dy, dz) {
-const pos = pts.userData.splat?.src.pos;
-if (!pos) return;
-for (let i = 0; i < pos.length; i += 3) {
-pos[i] += dx;
-pos[i + 1] += dy;
-pos[i + 2] += dz;
-}
-}
-function cloneSplatData(S) {
-return { ...S, cfg: { ...S.cfg } };
-}
-function applySplat(pts) {
-const S = pts.userData.splat;
-const { pos, col, op, nrm } = S.src;
-const n = pos.length / 3;
-const keep = [];
-for (let i = 0; i < n; i++) if (op[i] >= S.cfg.minOp) keep.push(i);
-const want = Math.max(1000, Math.min(Math.round(S.cfg.count), keep.length));
-const step = keep.length / want;
-const m = Math.min(want, keep.length);
-const P = new Float32Array(m * 3);
-const C = new Float32Array(m * 3);
-const N = nrm ? new Float32Array(m * 3) : null;
-const I = new Float32Array(m);
-for (let k = 0; k < m; k++) {
-const i = keep[Math.floor(k * step)];
-I[k] = i;
-for (let c = 0; c < 3; c++) {
-P[k * 3 + c] = pos[i * 3 + c];
-C[k * 3 + c] = col[i * 3 + c];
-if (N) N[k * 3 + c] = nrm[i * 3 + c];
-}
-}
-const old = pts.geometry;
-const g = new THREE.BufferGeometry();
-g.setAttribute('position', new THREE.BufferAttribute(P, 3));
-g.setAttribute('color', new THREE.BufferAttribute(C, 3));
-if (N) g.setAttribute('normal', new THREE.BufferAttribute(N, 3));
-g.setAttribute('aSplat', new THREE.BufferAttribute(I, 1));
-pts.geometry = g;
-old.dispose();
-const prevDepth = S.depthApplied || 1;
-pts.scale.z = (pts.scale.z / prevDepth) * S.cfg.depth;
-S.depthApplied = S.cfg.depth;
-S.shown = m;
-S.available = keep.length;
-}
-};
 __defs['src/scene/ops.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'Ops', () => Ops);
@@ -41484,15 +41688,108 @@ this.draw();
 }
 }
 };
+__defs['src/ui/splat-controls.js'] = function (__exports, __req) {
+'use strict';
+__def(__exports, 'findSplats', () => findSplats);
+__def(__exports, 'createSplatControls', () => createSplatControls);
+const { h, formatInt } = __req('src/core/util.js');
+const { field, fxSlider: slider, segmented, switchRow } = __req('src/ui/ui-kit.js');
+const { applySplat } = __req('src/points/splat-tools.js');
+function findSplats(app, selectedOnly) {
+if (selectedOnly) {
+const o = app.model.selected;
+return o && o.isPoints && o.userData.splat ? [o] : [];
+}
+const out = [];
+app.viewport.root.traverse((o) => {
+if (o.isPoints && o.userData.splat && !o.userData.helper) out.push(o);
+});
+return out;
+}
+function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true } = {}) {
+const info = h('div', { class: 'field-hint' });
+const count = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => apply({ count: v }), onChange: () => {} });
+const minOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => apply({ minOp: v }) });
+const depth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => apply({ depth: v }) });
+const view = segmented({
+label: viewTitle,
+options: [
+{ value: 'splats', label: 'Сплаты', title: 'Мягкие пятна, как в настоящем скане' },
+{ value: 'points', label: 'Точки', title: 'Обычное облако точек: форма, размер и цвет как у всех точек' },
+],
+value: 'splats',
+onChange: (v) => setView(v),
+});
+const lod = switchRow('Упрощать при движении', { value: true, onChange: (v) => setLod(v) }, 'Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная');
+const el = h(
+'div',
+{ class: 'sec-body', style: { padding: 0 } },
+info,
+...(withView ? [field(viewTitle, view.el, { hint: 'Одинаково в редакторе и в режиме «Эффекты»' })] : []),
+...(withCount ? [field('Сколько точек оставить', count.el, { hint: 'Детализация: чем меньше, тем быстрее' })] : []),
+field('Отсечь прозрачные', minOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }),
+field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }),
+lod.el
+);
+let timer = 0;
+const targets = () => findSplats(app, selectedOnly);
+const text = () => {
+const list = targets();
+const total = list.reduce((n, o) => n + o.userData.splat.total, 0);
+const shown = list.reduce((n, o) => n + (o.userData.splat.shown || 0), 0);
+info.textContent = `В файле ${formatInt(total)} сплатов, сейчас точек: ${formatInt(shown)}`;
+};
+function apply(patch) {
+const list = targets();
+if (!list.length) return;
+for (const o of list) Object.assign(o.userData.splat.cfg, patch);
+clearTimeout(timer);
+timer = setTimeout(() => {
+for (const o of list) applySplat(o);
+app.viewport.updateSceneBounds();
+app.viewport.invalidate();
+app.bus.emit('scene');
+text();
+}, 60);
+}
+function setView(v) {
+const list = targets();
+if (!list.length) return;
+for (const o of list) o.userData.splat.cfg.view = v;
+app.display.apply();
+app.viewport.invalidate();
+app.bus.emit('scene');
+}
+function setLod(v) {
+for (const o of targets()) o.userData.splat.cfg.lod = v;
+app.viewport.invalidate();
+}
+function refresh() {
+const list = targets();
+if (!list.length) return false;
+const S = list[0].userData.splat;
+const room = list.reduce((n, o) => n + o.userData.splat.src.pos.length / 3, 0);
+count.setRange && count.setRange(2000, Math.max(2001, room));
+count.set(S.cfg.count);
+minOp.set(S.cfg.minOp);
+depth.set(S.cfg.depth);
+view.set(S.cfg.view || 'points');
+lod.set(S.cfg.lod !== false);
+text();
+return true;
+}
+return { el, refresh, setView, has: () => targets().length > 0, targets };
+}
+};
 __defs['src/ui/panels/scene.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'createScenePanel', () => createScenePanel);
 const THREE = __req('vendor/three/build/three.module.js');
 const { h, fmt, formatInt, deg } = __req('src/core/util.js');
 const { icon } = __req('src/ui/icons.js');
-const { section, field, numberField, fxSlider: slider, button, iconButton, empty, switchRow, segmented } = __req('src/ui/ui-kit.js');
+const { section, field, numberField, fxSlider: slider, button, iconButton, empty, switchRow } = __req('src/ui/ui-kit.js');
 const { triangleCount } = __req('src/core/geom.js');
-const { applySplat } = __req('src/points/splat-tools.js');
+const { createSplatControls } = __req('src/ui/splat-controls.js');
 const compact = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
 function createScenePanel(app, root) {
 const model = app.model;
@@ -41724,52 +42021,10 @@ tbtn('Упростить сетку', 'arrows-in-simple', () => ops.simplify(sim
 field('Отразить', mirrorRow)
 );
 for (const b of need.slice(-3)) b.classList.add('btn-block');
-const splatInfo = h('div', { class: 'field-hint' });
-const splatCount = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => splatApply({ count: v }), onChange: () => {} });
-const splatOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => splatApply({ minOp: v }) });
-const splatDepth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => splatApply({ depth: v }) });
-const splatView = segmented({ label: 'Показывать как', options: [{ value: 'splats', label: 'Сплаты', title: 'Мягкие пятна, как в настоящем скане' }, { value: 'points', label: 'Точки', title: 'Обычное облако точек' }], value: 'splats', onChange: (v) => splatSetView(v) });
-const splatBody = h('div', { class: 'sec-body', style: { padding: 0 } }, splatInfo, field('Показывать как', splatView.el, { hint: 'Так же и в режиме «Эффекты»' }), field('Сколько точек оставить', splatCount.el), field('Отсечь прозрачные', splatOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }), field('Глубина', splatDepth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' }));
-const secSplat = section('Сплаты', { key: 'splat' }, splatBody);
-let splatTimer = 0;
-function splatObj() {
-const o = model.selected;
-return o && o.isPoints && o.userData.splat ? o : null;
-}
-function splatApply(patch) {
-const o = splatObj();
-if (!o) return;
-Object.assign(o.userData.splat.cfg, patch);
-clearTimeout(splatTimer);
-splatTimer = setTimeout(() => {
-applySplat(o);
-app.viewport.updateSceneBounds();
-app.viewport.invalidate();
-app.bus.emit('scene');
-const S = o.userData.splat;
-splatInfo.textContent = `В файле ${formatInt(S.total)} сплатов, сейчас точек: ${formatInt(S.shown || 0)}`;
-}, 60);
-}
-function splatSetView(v) {
-const o = splatObj();
-if (!o) return;
-o.userData.splat.cfg.view = v;
-app.display.apply();
-app.viewport.invalidate();
-app.bus.emit('scene');
-}
+const splatCtl = createSplatControls(app);
+const secSplat = section('Сплаты', { key: 'splat' }, splatCtl.el);
 function refreshSplat() {
-const o = splatObj();
-secSplat.el.hidden = !o;
-if (!o) return;
-const S = o.userData.splat;
-const total = S.src.pos.length / 3;
-splatCount.setRange && splatCount.setRange(2000, total);
-splatCount.set(S.cfg.count);
-splatOp.set(S.cfg.minOp);
-splatDepth.set(S.cfg.depth);
-splatView.set(S.cfg.view || 'points');
-splatInfo.textContent = `В файле ${formatInt(S.total)} сплатов, сейчас точек: ${formatInt(S.shown || 0)}`;
+secSplat.el.hidden = !splatCtl.refresh();
 }
 const secTools = section('Правка', { key: 'tools' }, toolsBody);
 const secMesh = section('Сетка и нормали', { key: 'mesh', open: false }, meshBody);
@@ -50374,316 +50629,6 @@ for ( let i = from, j = 0; i < to; i ++, j ++ ) {
 a[ j ] = b[ i ];
 }
 return a;
-}
-};
-__defs['vendor/three/addons/loaders/TGALoader.js'] = function (__exports, __req) {
-'use strict';
-__def(__exports, 'TGALoader', () => TGALoader);
-const { DataTextureLoader, LinearMipmapLinearFilter } = __req('vendor/three/build/three.module.js');
-class TGALoader extends DataTextureLoader {
-constructor( manager ) {
-super( manager );
-}
-parse( buffer ) {
-function tgaCheckHeader( header ) {
-switch ( header.image_type ) {
-case TGA_TYPE_INDEXED:
-case TGA_TYPE_RLE_INDEXED:
-if ( header.colormap_length > 256 || header.colormap_size !== 24 || header.colormap_type !== 1 ) {
-throw new Error( 'THREE.TGALoader: Invalid type colormap data for indexed type.' );
-}
-break;
-case TGA_TYPE_RGB:
-case TGA_TYPE_GREY:
-case TGA_TYPE_RLE_RGB:
-case TGA_TYPE_RLE_GREY:
-if ( header.colormap_type ) {
-throw new Error( 'THREE.TGALoader: Invalid type colormap data for colormap type.' );
-}
-break;
-case TGA_TYPE_NO_DATA:
-throw new Error( 'THREE.TGALoader: No data.' );
-default:
-throw new Error( 'THREE.TGALoader: Invalid type ' + header.image_type );
-}
-if ( header.width <= 0 || header.height <= 0 ) {
-throw new Error( 'THREE.TGALoader: Invalid image size.' );
-}
-if ( header.pixel_size !== 8 && header.pixel_size !== 16 &&
-header.pixel_size !== 24 && header.pixel_size !== 32 ) {
-throw new Error( 'THREE.TGALoader: Invalid pixel size ' + header.pixel_size );
-}
-}
-function tgaParse( use_rle, use_pal, header, offset, data ) {
-let pixel_data,
-palettes;
-const pixel_size = header.pixel_size >> 3;
-const pixel_total = header.width * header.height * pixel_size;
-if ( use_pal ) {
-palettes = data.subarray( offset, offset += header.colormap_length * ( header.colormap_size >> 3 ) );
-}
-if ( use_rle ) {
-pixel_data = new Uint8Array( pixel_total );
-let c, count, i;
-let shift = 0;
-const pixels = new Uint8Array( pixel_size );
-while ( shift < pixel_total ) {
-c = data[ offset ++ ];
-count = ( c & 0x7f ) + 1;
-if ( c & 0x80 ) {
-for ( i = 0; i < pixel_size; ++ i ) {
-pixels[ i ] = data[ offset ++ ];
-}
-for ( i = 0; i < count; ++ i ) {
-pixel_data.set( pixels, shift + i * pixel_size );
-}
-shift += pixel_size * count;
-} else {
-count *= pixel_size;
-for ( i = 0; i < count; ++ i ) {
-pixel_data[ shift + i ] = data[ offset ++ ];
-}
-shift += count;
-}
-}
-} else {
-pixel_data = data.subarray(
-offset, offset += ( use_pal ? header.width * header.height : pixel_total )
-);
-}
-return {
-pixel_data: pixel_data,
-palettes: palettes
-};
-}
-function tgaGetImageData8bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image, palettes ) {
-const colormap = palettes;
-let color, i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i ++ ) {
-color = image[ i ];
-imageData[ ( x + width * y ) * 4 + 3 ] = 255;
-imageData[ ( x + width * y ) * 4 + 2 ] = colormap[ ( color * 3 ) + 0 ];
-imageData[ ( x + width * y ) * 4 + 1 ] = colormap[ ( color * 3 ) + 1 ];
-imageData[ ( x + width * y ) * 4 + 0 ] = colormap[ ( color * 3 ) + 2 ];
-}
-}
-return imageData;
-}
-function tgaGetImageData16bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
-let color, i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i += 2 ) {
-color = image[ i + 0 ] + ( image[ i + 1 ] << 8 );
-imageData[ ( x + width * y ) * 4 + 0 ] = ( color & 0x7C00 ) >> 7;
-imageData[ ( x + width * y ) * 4 + 1 ] = ( color & 0x03E0 ) >> 2;
-imageData[ ( x + width * y ) * 4 + 2 ] = ( color & 0x001F ) << 3;
-imageData[ ( x + width * y ) * 4 + 3 ] = ( color & 0x8000 ) ? 0 : 255;
-}
-}
-return imageData;
-}
-function tgaGetImageData24bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
-let i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i += 3 ) {
-imageData[ ( x + width * y ) * 4 + 3 ] = 255;
-imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
-imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 1 ];
-imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 2 ];
-}
-}
-return imageData;
-}
-function tgaGetImageData32bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
-let i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i += 4 ) {
-imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
-imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 1 ];
-imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 2 ];
-imageData[ ( x + width * y ) * 4 + 3 ] = image[ i + 3 ];
-}
-}
-return imageData;
-}
-function tgaGetImageDataGrey8bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
-let color, i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i ++ ) {
-color = image[ i ];
-imageData[ ( x + width * y ) * 4 + 0 ] = color;
-imageData[ ( x + width * y ) * 4 + 1 ] = color;
-imageData[ ( x + width * y ) * 4 + 2 ] = color;
-imageData[ ( x + width * y ) * 4 + 3 ] = 255;
-}
-}
-return imageData;
-}
-function tgaGetImageDataGrey16bits( imageData, y_start, y_step, y_end, x_start, x_step, x_end, image ) {
-let i = 0, x, y;
-const width = header.width;
-for ( y = y_start; y !== y_end; y += y_step ) {
-for ( x = x_start; x !== x_end; x += x_step, i += 2 ) {
-imageData[ ( x + width * y ) * 4 + 0 ] = image[ i + 0 ];
-imageData[ ( x + width * y ) * 4 + 1 ] = image[ i + 0 ];
-imageData[ ( x + width * y ) * 4 + 2 ] = image[ i + 0 ];
-imageData[ ( x + width * y ) * 4 + 3 ] = image[ i + 1 ];
-}
-}
-return imageData;
-}
-function getTgaRGBA( data, width, height, image, palette ) {
-let x_start,
-y_start,
-x_step,
-y_step,
-x_end,
-y_end;
-switch ( ( header.flags & TGA_ORIGIN_MASK ) >> TGA_ORIGIN_SHIFT ) {
-default:
-case TGA_ORIGIN_UL:
-x_start = 0;
-x_step = 1;
-x_end = width;
-y_start = 0;
-y_step = 1;
-y_end = height;
-break;
-case TGA_ORIGIN_BL:
-x_start = 0;
-x_step = 1;
-x_end = width;
-y_start = height - 1;
-y_step = - 1;
-y_end = - 1;
-break;
-case TGA_ORIGIN_UR:
-x_start = width - 1;
-x_step = - 1;
-x_end = - 1;
-y_start = 0;
-y_step = 1;
-y_end = height;
-break;
-case TGA_ORIGIN_BR:
-x_start = width - 1;
-x_step = - 1;
-x_end = - 1;
-y_start = height - 1;
-y_step = - 1;
-y_end = - 1;
-break;
-}
-if ( use_grey ) {
-switch ( header.pixel_size ) {
-case 8:
-tgaGetImageDataGrey8bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
-break;
-case 16:
-tgaGetImageDataGrey16bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
-break;
-default:
-throw new Error( 'THREE.TGALoader: Format not supported.' );
-}
-} else {
-switch ( header.pixel_size ) {
-case 8:
-tgaGetImageData8bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image, palette );
-break;
-case 16:
-tgaGetImageData16bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
-break;
-case 24:
-tgaGetImageData24bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
-break;
-case 32:
-tgaGetImageData32bits( data, y_start, y_step, y_end, x_start, x_step, x_end, image );
-break;
-default:
-throw new Error( 'THREE.TGALoader: Format not supported.' );
-}
-}
-return data;
-}
-const TGA_TYPE_NO_DATA = 0,
-TGA_TYPE_INDEXED = 1,
-TGA_TYPE_RGB = 2,
-TGA_TYPE_GREY = 3,
-TGA_TYPE_RLE_INDEXED = 9,
-TGA_TYPE_RLE_RGB = 10,
-TGA_TYPE_RLE_GREY = 11,
-TGA_ORIGIN_MASK = 0x30,
-TGA_ORIGIN_SHIFT = 0x04,
-TGA_ORIGIN_BL = 0x00,
-TGA_ORIGIN_BR = 0x01,
-TGA_ORIGIN_UL = 0x02,
-TGA_ORIGIN_UR = 0x03;
-if ( buffer.length < 19 ) throw new Error( 'THREE.TGALoader: Not enough data to contain header.' );
-let offset = 0;
-const content = new Uint8Array( buffer ),
-header = {
-id_length: content[ offset ++ ],
-colormap_type: content[ offset ++ ],
-image_type: content[ offset ++ ],
-colormap_index: content[ offset ++ ] | content[ offset ++ ] << 8,
-colormap_length: content[ offset ++ ] | content[ offset ++ ] << 8,
-colormap_size: content[ offset ++ ],
-origin: [
-content[ offset ++ ] | content[ offset ++ ] << 8,
-content[ offset ++ ] | content[ offset ++ ] << 8
-],
-width: content[ offset ++ ] | content[ offset ++ ] << 8,
-height: content[ offset ++ ] | content[ offset ++ ] << 8,
-pixel_size: content[ offset ++ ],
-flags: content[ offset ++ ]
-};
-tgaCheckHeader( header );
-if ( header.id_length + offset > buffer.length ) {
-throw new Error( 'THREE.TGALoader: No data.' );
-}
-offset += header.id_length;
-let use_rle = false,
-use_pal = false,
-use_grey = false;
-switch ( header.image_type ) {
-case TGA_TYPE_RLE_INDEXED:
-use_rle = true;
-use_pal = true;
-break;
-case TGA_TYPE_INDEXED:
-use_pal = true;
-break;
-case TGA_TYPE_RLE_RGB:
-use_rle = true;
-break;
-case TGA_TYPE_RGB:
-break;
-case TGA_TYPE_RLE_GREY:
-use_rle = true;
-use_grey = true;
-break;
-case TGA_TYPE_GREY:
-use_grey = true;
-break;
-}
-const imageData = new Uint8Array( header.width * header.height * 4 );
-const result = tgaParse( use_rle, use_pal, header, offset, content );
-getTgaRGBA( imageData, header.width, header.height, result.pixel_data, result.palettes );
-return {
-data: imageData,
-width: header.width,
-height: header.height,
-flipY: true,
-generateMipmaps: true,
-minFilter: LinearMipmapLinearFilter,
-};
-}
 }
 };
 __defs['vendor/three/addons/loaders/collada/ColladaParser.js'] = function (__exports, __req) {
@@ -60915,2200 +60860,6 @@ return target;
 };
 })();
 };
-__defs['vendor/three/addons/libs/fflate.module.js'] = function (__exports, __req) {
-'use strict';
-__def(__exports, 'FlateErrorCode', () => FlateErrorCode);
-__def(__exports, 'Deflate', () => Deflate);
-__def(__exports, 'AsyncDeflate', () => AsyncDeflate);
-__def(__exports, 'deflate', () => deflate);
-__def(__exports, 'deflateSync', () => deflateSync);
-__def(__exports, 'Inflate', () => Inflate);
-__def(__exports, 'AsyncInflate', () => AsyncInflate);
-__def(__exports, 'inflate', () => inflate);
-__def(__exports, 'inflateSync', () => inflateSync);
-__def(__exports, 'Gzip', () => Gzip);
-__def(__exports, 'AsyncGzip', () => AsyncGzip);
-__def(__exports, 'gzip', () => gzip);
-__def(__exports, 'gzipSync', () => gzipSync);
-__def(__exports, 'Gunzip', () => Gunzip);
-__def(__exports, 'AsyncGunzip', () => AsyncGunzip);
-__def(__exports, 'gunzip', () => gunzip);
-__def(__exports, 'gunzipSync', () => gunzipSync);
-__def(__exports, 'Zlib', () => Zlib);
-__def(__exports, 'AsyncZlib', () => AsyncZlib);
-__def(__exports, 'zlib', () => zlib);
-__def(__exports, 'zlibSync', () => zlibSync);
-__def(__exports, 'Unzlib', () => Unzlib);
-__def(__exports, 'AsyncUnzlib', () => AsyncUnzlib);
-__def(__exports, 'unzlib', () => unzlib);
-__def(__exports, 'unzlibSync', () => unzlibSync);
-__def(__exports, 'compress', () => gzip);
-__def(__exports, 'AsyncCompress', () => AsyncGzip);
-__def(__exports, 'compressSync', () => gzipSync);
-__def(__exports, 'Compress', () => Gzip);
-__def(__exports, 'Decompress', () => Decompress);
-__def(__exports, 'AsyncDecompress', () => AsyncDecompress);
-__def(__exports, 'decompress', () => decompress);
-__def(__exports, 'decompressSync', () => decompressSync);
-__def(__exports, 'DecodeUTF8', () => DecodeUTF8);
-__def(__exports, 'EncodeUTF8', () => EncodeUTF8);
-__def(__exports, 'strToU8', () => strToU8);
-__def(__exports, 'strFromU8', () => strFromU8);
-__def(__exports, 'ZipPassThrough', () => ZipPassThrough);
-__def(__exports, 'ZipDeflate', () => ZipDeflate);
-__def(__exports, 'AsyncZipDeflate', () => AsyncZipDeflate);
-__def(__exports, 'Zip', () => Zip);
-__def(__exports, 'zip', () => zip);
-__def(__exports, 'zipSync', () => zipSync);
-__def(__exports, 'UnzipPassThrough', () => UnzipPassThrough);
-__def(__exports, 'UnzipInflate', () => UnzipInflate);
-__def(__exports, 'AsyncUnzipInflate', () => AsyncUnzipInflate);
-__def(__exports, 'Unzip', () => Unzip);
-__def(__exports, 'unzip', () => unzip);
-__def(__exports, 'unzipSync', () => unzipSync);
-var ch2 = {};
-var wk = (function (c, id, msg, transfer, cb) {
-var w = new Worker(ch2[id] || (ch2[id] = URL.createObjectURL(new Blob([
-c + ';addEventListener("error",function(e){e=e.error;postMessage({$e$:[e.message,e.code,e.stack]})})'
-], { type: 'text/javascript' }))));
-w.onmessage = function (e) {
-var d = e.data, ed = d.$e$;
-if (ed) {
-var err = new Error(ed[0]);
-err['code'] = ed[1];
-err.stack = ed[2];
-cb(err, null);
-}
-else
-cb(null, d);
-};
-w.postMessage(msg, transfer);
-return w;
-});
-var u8 = Uint8Array, u16 = Uint16Array, i32 = Int32Array;
-var fleb = new u8([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0]);
-var fdeb = new u8([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]);
-var clim = new u8([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
-var freb = function (eb, start) {
-var b = new u16(31);
-for (var i = 0; i < 31; ++i) {
-b[i] = start += 1 << eb[i - 1];
-}
-var r = new i32(b[30]);
-for (var i = 1; i < 30; ++i) {
-for (var j = b[i]; j < b[i + 1]; ++j) {
-r[j] = ((j - b[i]) << 5) | i;
-}
-}
-return { b: b, r: r };
-};
-var _a = freb(fleb, 2), fl = _a.b, revfl = _a.r;
-fl[28] = 258, revfl[258] = 28;
-var _b = freb(fdeb, 0), fd = _b.b, revfd = _b.r;
-var rev = new u16(32768);
-for (var i = 0; i < 32768; ++i) {
-var x = ((i & 0xAAAA) >> 1) | ((i & 0x5555) << 1);
-x = ((x & 0xCCCC) >> 2) | ((x & 0x3333) << 2);
-x = ((x & 0xF0F0) >> 4) | ((x & 0x0F0F) << 4);
-rev[i] = (((x & 0xFF00) >> 8) | ((x & 0x00FF) << 8)) >> 1;
-}
-var hMap = (function (cd, mb, r) {
-var s = cd.length;
-var i = 0;
-var l = new u16(mb);
-for (; i < s; ++i) {
-if (cd[i])
-++l[cd[i] - 1];
-}
-var le = new u16(mb);
-for (i = 1; i < mb; ++i) {
-le[i] = (le[i - 1] + l[i - 1]) << 1;
-}
-var co;
-if (r) {
-co = new u16(1 << mb);
-var rvb = 15 - mb;
-for (i = 0; i < s; ++i) {
-if (cd[i]) {
-var sv = (i << 4) | cd[i];
-var r_1 = mb - cd[i];
-var v = le[cd[i] - 1]++ << r_1;
-for (var m = v | ((1 << r_1) - 1); v <= m; ++v) {
-co[rev[v] >> rvb] = sv;
-}
-}
-}
-}
-else {
-co = new u16(s);
-for (i = 0; i < s; ++i) {
-if (cd[i]) {
-co[i] = rev[le[cd[i] - 1]++] >> (15 - cd[i]);
-}
-}
-}
-return co;
-});
-var flt = new u8(288);
-for (var i = 0; i < 144; ++i)
-flt[i] = 8;
-for (var i = 144; i < 256; ++i)
-flt[i] = 9;
-for (var i = 256; i < 280; ++i)
-flt[i] = 7;
-for (var i = 280; i < 288; ++i)
-flt[i] = 8;
-var fdt = new u8(32);
-for (var i = 0; i < 32; ++i)
-fdt[i] = 5;
-var flm = hMap(flt, 9, 0), flrm = hMap(flt, 9, 1);
-var fdm = hMap(fdt, 5, 0), fdrm = hMap(fdt, 5, 1);
-var max = function (a) {
-var m = a[0];
-for (var i = 1; i < a.length; ++i) {
-if (a[i] > m)
-m = a[i];
-}
-return m;
-};
-var bits = function (d, p, m) {
-var o = (p / 8) | 0;
-return ((d[o] | (d[o + 1] << 8)) >> (p & 7)) & m;
-};
-var bits16 = function (d, p) {
-var o = (p / 8) | 0;
-return ((d[o] | (d[o + 1] << 8) | (d[o + 2] << 16)) >> (p & 7));
-};
-var shft = function (p) { return ((p + 7) / 8) | 0; };
-var slc = function (v, s, e) {
-if (s == null || s < 0)
-s = 0;
-if (e == null || e > v.length)
-e = v.length;
-return new u8(v.subarray(s, e));
-};
-var FlateErrorCode = {
-UnexpectedEOF: 0,
-InvalidBlockType: 1,
-InvalidLengthLiteral: 2,
-InvalidDistance: 3,
-StreamFinished: 4,
-NoStreamHandler: 5,
-InvalidHeader: 6,
-NoCallback: 7,
-InvalidUTF8: 8,
-ExtraFieldTooLong: 9,
-InvalidDate: 10,
-FilenameTooLong: 11,
-StreamFinishing: 12,
-InvalidZipData: 13,
-UnknownCompressionMethod: 14
-};
-var ec = [
-'unexpected EOF',
-'invalid block type',
-'invalid length/literal',
-'invalid distance',
-'stream finished',
-'no stream handler',
-,
-'no callback',
-'invalid UTF-8 data',
-'extra field too long',
-'date not in range 1980-2099',
-'filename too long',
-'stream finishing',
-'invalid zip data'
-];
-;
-var err = function (ind, msg, nt) {
-var e = new Error(msg || ec[ind]);
-e.code = ind;
-if (Error.captureStackTrace)
-Error.captureStackTrace(e, err);
-if (!nt)
-throw e;
-return e;
-};
-var inflt = function (dat, st, buf, dict) {
-var sl = dat.length, dl = dict ? dict.length : 0;
-if (!sl || st.f && !st.l)
-return buf || new u8(0);
-var noBuf = !buf;
-var resize = noBuf || st.i != 2;
-var noSt = st.i;
-if (noBuf)
-buf = new u8(sl * 3);
-var cbuf = function (l) {
-var bl = buf.length;
-if (l > bl) {
-var nbuf = new u8(Math.max(bl * 2, l));
-nbuf.set(buf);
-buf = nbuf;
-}
-};
-var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
-var tbts = sl * 8;
-do {
-if (!lm) {
-final = bits(dat, pos, 1);
-var type = bits(dat, pos + 1, 3);
-pos += 3;
-if (!type) {
-var s = shft(pos) + 4, l = dat[s - 4] | (dat[s - 3] << 8), t = s + l;
-if (t > sl) {
-if (noSt)
-err(0);
-break;
-}
-if (resize)
-cbuf(bt + l);
-buf.set(dat.subarray(s, t), bt);
-st.b = bt += l, st.p = pos = t * 8, st.f = final;
-continue;
-}
-else if (type == 1)
-lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
-else if (type == 2) {
-var hLit = bits(dat, pos, 31) + 257, hcLen = bits(dat, pos + 10, 15) + 4;
-var tl = hLit + bits(dat, pos + 5, 31) + 1;
-pos += 14;
-var ldt = new u8(tl);
-var clt = new u8(19);
-for (var i = 0; i < hcLen; ++i) {
-clt[clim[i]] = bits(dat, pos + i * 3, 7);
-}
-pos += hcLen * 3;
-var clb = max(clt), clbmsk = (1 << clb) - 1;
-var clm = hMap(clt, clb, 1);
-for (var i = 0; i < tl;) {
-var r = clm[bits(dat, pos, clbmsk)];
-pos += r & 15;
-var s = r >> 4;
-if (s < 16) {
-ldt[i++] = s;
-}
-else {
-var c = 0, n = 0;
-if (s == 16)
-n = 3 + bits(dat, pos, 3), pos += 2, c = ldt[i - 1];
-else if (s == 17)
-n = 3 + bits(dat, pos, 7), pos += 3;
-else if (s == 18)
-n = 11 + bits(dat, pos, 127), pos += 7;
-while (n--)
-ldt[i++] = c;
-}
-}
-var lt = ldt.subarray(0, hLit), dt = ldt.subarray(hLit);
-lbt = max(lt);
-dbt = max(dt);
-lm = hMap(lt, lbt, 1);
-dm = hMap(dt, dbt, 1);
-}
-else
-err(1);
-if (pos > tbts) {
-if (noSt)
-err(0);
-break;
-}
-}
-if (resize)
-cbuf(bt + 131072);
-var lms = (1 << lbt) - 1, dms = (1 << dbt) - 1;
-var lpos = pos;
-for (;; lpos = pos) {
-var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
-pos += c & 15;
-if (pos > tbts) {
-if (noSt)
-err(0);
-break;
-}
-if (!c)
-err(2);
-if (sym < 256)
-buf[bt++] = sym;
-else if (sym == 256) {
-lpos = pos, lm = null;
-break;
-}
-else {
-var add = sym - 254;
-if (sym > 264) {
-var i = sym - 257, b = fleb[i];
-add = bits(dat, pos, (1 << b) - 1) + fl[i];
-pos += b;
-}
-var d = dm[bits16(dat, pos) & dms], dsym = d >> 4;
-if (!d)
-err(3);
-pos += d & 15;
-var dt = fd[dsym];
-if (dsym > 3) {
-var b = fdeb[dsym];
-dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
-}
-if (pos > tbts) {
-if (noSt)
-err(0);
-break;
-}
-if (resize)
-cbuf(bt + 131072);
-var end = bt + add;
-if (bt < dt) {
-var shift = dl - dt, dend = Math.min(dt, end);
-if (shift + bt < 0)
-err(3);
-for (; bt < dend; ++bt)
-buf[bt] = dict[shift + bt];
-}
-for (; bt < end; ++bt)
-buf[bt] = buf[bt - dt];
-}
-}
-st.l = lm, st.p = lpos, st.b = bt, st.f = final;
-if (lm)
-final = 1, st.m = lbt, st.d = dm, st.n = dbt;
-} while (!final);
-return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
-};
-var wbits = function (d, p, v) {
-v <<= p & 7;
-var o = (p / 8) | 0;
-d[o] |= v;
-d[o + 1] |= v >> 8;
-};
-var wbits16 = function (d, p, v) {
-v <<= p & 7;
-var o = (p / 8) | 0;
-d[o] |= v;
-d[o + 1] |= v >> 8;
-d[o + 2] |= v >> 16;
-};
-var hTree = function (d, mb) {
-var t = [];
-for (var i = 0; i < d.length; ++i) {
-if (d[i])
-t.push({ s: i, f: d[i] });
-}
-var s = t.length;
-var t2 = t.slice();
-if (!s)
-return { t: et, l: 0 };
-if (s == 1) {
-var v = new u8(t[0].s + 1);
-v[t[0].s] = 1;
-return { t: v, l: 1 };
-}
-t.sort(function (a, b) { return a.f - b.f; });
-t.push({ s: -1, f: 25001 });
-var l = t[0], r = t[1], i0 = 0, i1 = 1, i2 = 2;
-t[0] = { s: -1, f: l.f + r.f, l: l, r: r };
-while (i1 != s - 1) {
-l = t[t[i0].f < t[i2].f ? i0++ : i2++];
-r = t[i0 != i1 && t[i0].f < t[i2].f ? i0++ : i2++];
-t[i1++] = { s: -1, f: l.f + r.f, l: l, r: r };
-}
-var maxSym = t2[0].s;
-for (var i = 1; i < s; ++i) {
-if (t2[i].s > maxSym)
-maxSym = t2[i].s;
-}
-var tr = new u16(maxSym + 1);
-var mbt = ln(t[i1 - 1], tr, 0);
-if (mbt > mb) {
-var i = 0, dt = 0;
-var lft = mbt - mb, cst = 1 << lft;
-t2.sort(function (a, b) { return tr[b.s] - tr[a.s] || a.f - b.f; });
-for (; i < s; ++i) {
-var i2_1 = t2[i].s;
-if (tr[i2_1] > mb) {
-dt += cst - (1 << (mbt - tr[i2_1]));
-tr[i2_1] = mb;
-}
-else
-break;
-}
-dt >>= lft;
-while (dt > 0) {
-var i2_2 = t2[i].s;
-if (tr[i2_2] < mb)
-dt -= 1 << (mb - tr[i2_2]++ - 1);
-else
-++i;
-}
-for (; i >= 0 && dt; --i) {
-var i2_3 = t2[i].s;
-if (tr[i2_3] == mb) {
---tr[i2_3];
-++dt;
-}
-}
-mbt = mb;
-}
-return { t: new u8(tr), l: mbt };
-};
-var ln = function (n, l, d) {
-return n.s == -1
-? Math.max(ln(n.l, l, d + 1), ln(n.r, l, d + 1))
-: (l[n.s] = d);
-};
-var lc = function (c) {
-var s = c.length;
-while (s && !c[--s])
-;
-var cl = new u16(++s);
-var cli = 0, cln = c[0], cls = 1;
-var w = function (v) { cl[cli++] = v; };
-for (var i = 1; i <= s; ++i) {
-if (c[i] == cln && i != s)
-++cls;
-else {
-if (!cln && cls > 2) {
-for (; cls > 138; cls -= 138)
-w(32754);
-if (cls > 2) {
-w(cls > 10 ? ((cls - 11) << 5) | 28690 : ((cls - 3) << 5) | 12305);
-cls = 0;
-}
-}
-else if (cls > 3) {
-w(cln), --cls;
-for (; cls > 6; cls -= 6)
-w(8304);
-if (cls > 2)
-w(((cls - 3) << 5) | 8208), cls = 0;
-}
-while (cls--)
-w(cln);
-cls = 1;
-cln = c[i];
-}
-}
-return { c: cl.subarray(0, cli), n: s };
-};
-var clen = function (cf, cl) {
-var l = 0;
-for (var i = 0; i < cl.length; ++i)
-l += cf[i] * cl[i];
-return l;
-};
-var wfblk = function (out, pos, dat) {
-var s = dat.length;
-var o = shft(pos + 2);
-out[o] = s & 255;
-out[o + 1] = s >> 8;
-out[o + 2] = out[o] ^ 255;
-out[o + 3] = out[o + 1] ^ 255;
-for (var i = 0; i < s; ++i)
-out[o + i + 4] = dat[i];
-return (o + 4 + s) * 8;
-};
-var wblk = function (dat, out, final, syms, lf, df, eb, li, bs, bl, p) {
-wbits(out, p++, final);
-++lf[256];
-var _a = hTree(lf, 15), dlt = _a.t, mlb = _a.l;
-var _b = hTree(df, 15), ddt = _b.t, mdb = _b.l;
-var _c = lc(dlt), lclt = _c.c, nlc = _c.n;
-var _d = lc(ddt), lcdt = _d.c, ndc = _d.n;
-var lcfreq = new u16(19);
-for (var i = 0; i < lclt.length; ++i)
-++lcfreq[lclt[i] & 31];
-for (var i = 0; i < lcdt.length; ++i)
-++lcfreq[lcdt[i] & 31];
-var _e = hTree(lcfreq, 7), lct = _e.t, mlcb = _e.l;
-var nlcc = 19;
-for (; nlcc > 4 && !lct[clim[nlcc - 1]]; --nlcc)
-;
-var flen = (bl + 5) << 3;
-var ftlen = clen(lf, flt) + clen(df, fdt) + eb;
-var dtlen = clen(lf, dlt) + clen(df, ddt) + eb + 14 + 3 * nlcc + clen(lcfreq, lct) + 2 * lcfreq[16] + 3 * lcfreq[17] + 7 * lcfreq[18];
-if (bs >= 0 && flen <= ftlen && flen <= dtlen)
-return wfblk(out, p, dat.subarray(bs, bs + bl));
-var lm, ll, dm, dl;
-wbits(out, p, 1 + (dtlen < ftlen)), p += 2;
-if (dtlen < ftlen) {
-lm = hMap(dlt, mlb, 0), ll = dlt, dm = hMap(ddt, mdb, 0), dl = ddt;
-var llm = hMap(lct, mlcb, 0);
-wbits(out, p, nlc - 257);
-wbits(out, p + 5, ndc - 1);
-wbits(out, p + 10, nlcc - 4);
-p += 14;
-for (var i = 0; i < nlcc; ++i)
-wbits(out, p + 3 * i, lct[clim[i]]);
-p += 3 * nlcc;
-var lcts = [lclt, lcdt];
-for (var it = 0; it < 2; ++it) {
-var clct = lcts[it];
-for (var i = 0; i < clct.length; ++i) {
-var len = clct[i] & 31;
-wbits(out, p, llm[len]), p += lct[len];
-if (len > 15)
-wbits(out, p, (clct[i] >> 5) & 127), p += clct[i] >> 12;
-}
-}
-}
-else {
-lm = flm, ll = flt, dm = fdm, dl = fdt;
-}
-for (var i = 0; i < li; ++i) {
-var sym = syms[i];
-if (sym > 255) {
-var len = (sym >> 18) & 31;
-wbits16(out, p, lm[len + 257]), p += ll[len + 257];
-if (len > 7)
-wbits(out, p, (sym >> 23) & 31), p += fleb[len];
-var dst = sym & 31;
-wbits16(out, p, dm[dst]), p += dl[dst];
-if (dst > 3)
-wbits16(out, p, (sym >> 5) & 8191), p += fdeb[dst];
-}
-else {
-wbits16(out, p, lm[sym]), p += ll[sym];
-}
-}
-wbits16(out, p, lm[256]);
-return p + ll[256];
-};
-var deo = new i32([65540, 131080, 131088, 131104, 262176, 1048704, 1048832, 2114560, 2117632]);
-var et = new u8(0);
-var dflt = function (dat, lvl, plvl, pre, post, st) {
-var s = st.z || dat.length;
-var o = new u8(pre + s + 5 * (1 + Math.ceil(s / 7000)) + post);
-var w = o.subarray(pre, o.length - post);
-var lst = st.l;
-var pos = (st.r || 0) & 7;
-if (lvl) {
-if (pos)
-w[0] = st.r >> 3;
-var opt = deo[lvl - 1];
-var n = opt >> 13, c = opt & 8191;
-var msk_1 = (1 << plvl) - 1;
-var prev = st.p || new u16(32768), head = st.h || new u16(msk_1 + 1);
-var bs1_1 = Math.ceil(plvl / 3), bs2_1 = 2 * bs1_1;
-var hsh = function (i) { return (dat[i] ^ (dat[i + 1] << bs1_1) ^ (dat[i + 2] << bs2_1)) & msk_1; };
-var syms = new i32(25000);
-var lf = new u16(288), df = new u16(32);
-var lc_1 = 0, eb = 0, i = st.i || 0, li = 0, wi = st.w || 0, bs = 0;
-for (; i + 2 < s; ++i) {
-var hv = hsh(i);
-var imod = i & 32767, pimod = head[hv];
-prev[imod] = pimod;
-head[hv] = imod;
-if (wi <= i) {
-var rem = s - i;
-if ((lc_1 > 7000 || li > 24576) && (rem > 423 || !lst)) {
-pos = wblk(dat, w, 0, syms, lf, df, eb, li, bs, i - bs, pos);
-li = lc_1 = eb = 0, bs = i;
-for (var j = 0; j < 286; ++j)
-lf[j] = 0;
-for (var j = 0; j < 30; ++j)
-df[j] = 0;
-}
-var l = 2, d = 0, ch_1 = c, dif = imod - pimod & 32767;
-if (rem > 2 && hv == hsh(i - dif)) {
-var maxn = Math.min(n, rem) - 1;
-var maxd = Math.min(32767, i);
-var ml = Math.min(258, rem);
-while (dif <= maxd && --ch_1 && imod != pimod) {
-if (dat[i + l] == dat[i + l - dif]) {
-var nl = 0;
-for (; nl < ml && dat[i + nl] == dat[i + nl - dif]; ++nl)
-;
-if (nl > l) {
-l = nl, d = dif;
-if (nl > maxn)
-break;
-var mmd = Math.min(dif, nl - 2);
-var md = 0;
-for (var j = 0; j < mmd; ++j) {
-var ti = i - dif + j & 32767;
-var pti = prev[ti];
-var cd = ti - pti & 32767;
-if (cd > md)
-md = cd, pimod = ti;
-}
-}
-}
-imod = pimod, pimod = prev[imod];
-dif += imod - pimod & 32767;
-}
-}
-if (d) {
-syms[li++] = 268435456 | (revfl[l] << 18) | revfd[d];
-var lin = revfl[l] & 31, din = revfd[d] & 31;
-eb += fleb[lin] + fdeb[din];
-++lf[257 + lin];
-++df[din];
-wi = i + l;
-++lc_1;
-}
-else {
-syms[li++] = dat[i];
-++lf[dat[i]];
-}
-}
-}
-for (i = Math.max(i, wi); i < s; ++i) {
-syms[li++] = dat[i];
-++lf[dat[i]];
-}
-pos = wblk(dat, w, lst, syms, lf, df, eb, li, bs, i - bs, pos);
-if (!lst) {
-st.r = (pos & 7) | w[(pos / 8) | 0] << 3;
-pos -= 7;
-st.h = head, st.p = prev, st.i = i, st.w = wi;
-}
-}
-else {
-for (var i = st.w || 0; i < s + lst; i += 65535) {
-var e = i + 65535;
-if (e >= s) {
-w[(pos / 8) | 0] = lst;
-e = s;
-}
-pos = wfblk(w, pos + 1, dat.subarray(i, e));
-}
-st.i = s;
-}
-return slc(o, 0, pre + shft(pos) + post);
-};
-var crct = (function () {
-var t = new Int32Array(256);
-for (var i = 0; i < 256; ++i) {
-var c = i, k = 9;
-while (--k)
-c = ((c & 1) && -306674912) ^ (c >>> 1);
-t[i] = c;
-}
-return t;
-})();
-var crc = function () {
-var c = -1;
-return {
-p: function (d) {
-var cr = c;
-for (var i = 0; i < d.length; ++i)
-cr = crct[(cr & 255) ^ d[i]] ^ (cr >>> 8);
-c = cr;
-},
-d: function () { return ~c; }
-};
-};
-var adler = function () {
-var a = 1, b = 0;
-return {
-p: function (d) {
-var n = a, m = b;
-var l = d.length | 0;
-for (var i = 0; i != l;) {
-var e = Math.min(i + 2655, l);
-for (; i < e; ++i)
-m += n += d[i];
-n = (n & 65535) + 15 * (n >> 16), m = (m & 65535) + 15 * (m >> 16);
-}
-a = n, b = m;
-},
-d: function () {
-a %= 65521, b %= 65521;
-return (a & 255) << 24 | (a & 0xFF00) << 8 | (b & 255) << 8 | (b >> 8);
-}
-};
-};
-;
-var dopt = function (dat, opt, pre, post, st) {
-if (!st) {
-st = { l: 1 };
-if (opt.dictionary) {
-var dict = opt.dictionary.subarray(-32768);
-var newDat = new u8(dict.length + dat.length);
-newDat.set(dict);
-newDat.set(dat, dict.length);
-dat = newDat;
-st.w = dict.length;
-}
-}
-return dflt(dat, opt.level == null ? 6 : opt.level, opt.mem == null ? (st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20) : (12 + opt.mem), pre, post, st);
-};
-var mrg = function (a, b) {
-var o = {};
-for (var k in a)
-o[k] = a[k];
-for (var k in b)
-o[k] = b[k];
-return o;
-};
-var wcln = function (fn, fnStr, td) {
-var dt = fn();
-var st = fn.toString();
-var ks = st.slice(st.indexOf('[') + 1, st.lastIndexOf(']')).replace(/\s+/g, '').split(',');
-for (var i = 0; i < dt.length; ++i) {
-var v = dt[i], k = ks[i];
-if (typeof v == 'function') {
-fnStr += ';' + k + '=';
-var st_1 = v.toString();
-if (v.prototype) {
-if (st_1.indexOf('[native code]') != -1) {
-var spInd = st_1.indexOf(' ', 8) + 1;
-fnStr += st_1.slice(spInd, st_1.indexOf('(', spInd));
-}
-else {
-fnStr += st_1;
-for (var t in v.prototype)
-fnStr += ';' + k + '.prototype.' + t + '=' + v.prototype[t].toString();
-}
-}
-else
-fnStr += st_1;
-}
-else
-td[k] = v;
-}
-return fnStr;
-};
-var ch = [];
-var cbfs = function (v) {
-var tl = [];
-for (var k in v) {
-if (v[k].buffer) {
-tl.push((v[k] = new v[k].constructor(v[k])).buffer);
-}
-}
-return tl;
-};
-var wrkr = function (fns, init, id, cb) {
-if (!ch[id]) {
-var fnStr = '', td_1 = {}, m = fns.length - 1;
-for (var i = 0; i < m; ++i)
-fnStr = wcln(fns[i], fnStr, td_1);
-ch[id] = { c: wcln(fns[m], fnStr, td_1), e: td_1 };
-}
-var td = mrg({}, ch[id].e);
-return wk(ch[id].c + ';onmessage=function(e){for(var k in e.data)self[k]=e.data[k];onmessage=' + init.toString() + '}', id, td, cbfs(td), cb);
-};
-var bInflt = function () { return [u8, u16, i32, fleb, fdeb, clim, fl, fd, flrm, fdrm, rev, ec, hMap, max, bits, bits16, shft, slc, err, inflt, inflateSync, pbf, gopt]; };
-var bDflt = function () { return [u8, u16, i32, fleb, fdeb, clim, revfl, revfd, flm, flt, fdm, fdt, rev, deo, et, hMap, wbits, wbits16, hTree, ln, lc, clen, wfblk, wblk, shft, slc, dflt, dopt, deflateSync, pbf]; };
-var gze = function () { return [gzh, gzhl, wbytes, crc, crct]; };
-var guze = function () { return [gzs, gzl]; };
-var zle = function () { return [zlh, wbytes, adler]; };
-var zule = function () { return [zls]; };
-var pbf = function (msg) { return postMessage(msg, [msg.buffer]); };
-var gopt = function (o) { return o && {
-out: o.size && new u8(o.size),
-dictionary: o.dictionary
-}; };
-var cbify = function (dat, opts, fns, init, id, cb) {
-var w = wrkr(fns, init, id, function (err, dat) {
-w.terminate();
-cb(err, dat);
-});
-w.postMessage([dat, opts], opts.consume ? [dat.buffer] : []);
-return function () { w.terminate(); };
-};
-var astrm = function (strm) {
-strm.ondata = function (dat, final) { return postMessage([dat, final], [dat.buffer]); };
-return function (ev) {
-if (ev.data.length) {
-strm.push(ev.data[0], ev.data[1]);
-postMessage([ev.data[0].length]);
-}
-else
-strm.flush();
-};
-};
-var astrmify = function (fns, strm, opts, init, id, flush, ext) {
-var t;
-var w = wrkr(fns, init, id, function (err, dat) {
-if (err)
-w.terminate(), strm.ondata.call(strm, err);
-else if (!Array.isArray(dat))
-ext(dat);
-else if (dat.length == 1) {
-strm.queuedSize -= dat[0];
-if (strm.ondrain)
-strm.ondrain(dat[0]);
-}
-else {
-if (dat[1])
-w.terminate();
-strm.ondata.call(strm, err, dat[0], dat[1]);
-}
-});
-w.postMessage(opts);
-strm.queuedSize = 0;
-strm.push = function (d, f) {
-if (!strm.ondata)
-err(5);
-if (t)
-strm.ondata(err(4, 0, 1), null, !!f);
-strm.queuedSize += d.length;
-w.postMessage([d, t = f], [d.buffer]);
-};
-strm.terminate = function () { w.terminate(); };
-if (flush) {
-strm.flush = function () { w.postMessage([]); };
-}
-};
-var b2 = function (d, b) { return d[b] | (d[b + 1] << 8); };
-var b4 = function (d, b) { return (d[b] | (d[b + 1] << 8) | (d[b + 2] << 16) | (d[b + 3] << 24)) >>> 0; };
-var b8 = function (d, b) { return b4(d, b) + (b4(d, b + 4) * 4294967296); };
-var wbytes = function (d, b, v) {
-for (; v; ++b)
-d[b] = v, v >>>= 8;
-};
-var gzh = function (c, o) {
-var fn = o.filename;
-c[0] = 31, c[1] = 139, c[2] = 8, c[8] = o.level < 2 ? 4 : o.level == 9 ? 2 : 0, c[9] = 3;
-if (o.mtime != 0)
-wbytes(c, 4, Math.floor(new Date(o.mtime || Date.now()) / 1000));
-if (fn) {
-c[3] = 8;
-for (var i = 0; i <= fn.length; ++i)
-c[i + 10] = fn.charCodeAt(i);
-}
-};
-var gzs = function (d) {
-if (d[0] != 31 || d[1] != 139 || d[2] != 8)
-err(6, 'invalid gzip data');
-var flg = d[3];
-var st = 10;
-if (flg & 4)
-st += (d[10] | d[11] << 8) + 2;
-for (var zs = (flg >> 3 & 1) + (flg >> 4 & 1); zs > 0; zs -= !d[st++])
-;
-return st + (flg & 2);
-};
-var gzl = function (d) {
-var l = d.length;
-return (d[l - 4] | d[l - 3] << 8 | d[l - 2] << 16 | d[l - 1] << 24) >>> 0;
-};
-var gzhl = function (o) { return 10 + (o.filename ? o.filename.length + 1 : 0); };
-var zlh = function (c, o) {
-var lv = o.level, fl = lv == 0 ? 0 : lv < 6 ? 1 : lv == 9 ? 3 : 2;
-c[0] = 120, c[1] = (fl << 6) | (o.dictionary && 32);
-c[1] |= 31 - ((c[0] << 8) | c[1]) % 31;
-if (o.dictionary) {
-var h = adler();
-h.p(o.dictionary);
-wbytes(c, 2, h.d());
-}
-};
-var zls = function (d, dict) {
-if ((d[0] & 15) != 8 || (d[0] >> 4) > 7 || ((d[0] << 8 | d[1]) % 31))
-err(6, 'invalid zlib data');
-if ((d[1] >> 5 & 1) == +!dict)
-err(6, 'invalid zlib data: ' + (d[1] & 32 ? 'need' : 'unexpected') + ' dictionary');
-return (d[1] >> 3 & 4) + 2;
-};
-function StrmOpt(opts, cb) {
-if (typeof opts == 'function')
-cb = opts, opts = {};
-this.ondata = cb;
-return opts;
-}
-var Deflate = (function () {
-function Deflate(opts, cb) {
-if (typeof opts == 'function')
-cb = opts, opts = {};
-this.ondata = cb;
-this.o = opts || {};
-this.s = { l: 0, i: 32768, w: 32768, z: 32768 };
-this.b = new u8(98304);
-if (this.o.dictionary) {
-var dict = this.o.dictionary.subarray(-32768);
-this.b.set(dict, 32768 - dict.length);
-this.s.i = 32768 - dict.length;
-}
-}
-Deflate.prototype.p = function (c, f) {
-this.ondata(dopt(c, this.o, 0, 0, this.s), f);
-};
-Deflate.prototype.push = function (chunk, final) {
-if (!this.ondata)
-err(5);
-if (this.s.l)
-err(4);
-var endLen = chunk.length + this.s.z;
-if (endLen > this.b.length) {
-if (endLen > 2 * this.b.length - 32768) {
-var newBuf = new u8(endLen & -32768);
-newBuf.set(this.b.subarray(0, this.s.z));
-this.b = newBuf;
-}
-var split = this.b.length - this.s.z;
-this.b.set(chunk.subarray(0, split), this.s.z);
-this.s.z = this.b.length;
-this.p(this.b, false);
-this.b.set(this.b.subarray(-32768));
-this.b.set(chunk.subarray(split), 32768);
-this.s.z = chunk.length - split + 32768;
-this.s.i = 32766, this.s.w = 32768;
-}
-else {
-this.b.set(chunk, this.s.z);
-this.s.z += chunk.length;
-}
-this.s.l = final & 1;
-if (this.s.z > this.s.w + 8191 || final) {
-this.p(this.b, final || false);
-this.s.w = this.s.i, this.s.i -= 2;
-}
-};
-Deflate.prototype.flush = function () {
-if (!this.ondata)
-err(5);
-if (this.s.l)
-err(4);
-this.p(this.b, false);
-this.s.w = this.s.i, this.s.i -= 2;
-};
-return Deflate;
-}());
-var AsyncDeflate = (function () {
-function AsyncDeflate(opts, cb) {
-astrmify([
-bDflt,
-function () { return [astrm, Deflate]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Deflate(ev.data);
-onmessage = astrm(strm);
-}, 6, 1);
-}
-return AsyncDeflate;
-}());
-function deflate(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bDflt,
-], function (ev) { return pbf(deflateSync(ev.data[0], ev.data[1])); }, 0, cb);
-}
-function deflateSync(data, opts) {
-return dopt(data, opts || {}, 0, 0);
-}
-var Inflate = (function () {
-function Inflate(opts, cb) {
-if (typeof opts == 'function')
-cb = opts, opts = {};
-this.ondata = cb;
-var dict = opts && opts.dictionary && opts.dictionary.subarray(-32768);
-this.s = { i: 0, b: dict ? dict.length : 0 };
-this.o = new u8(32768);
-this.p = new u8(0);
-if (dict)
-this.o.set(dict);
-}
-Inflate.prototype.e = function (c) {
-if (!this.ondata)
-err(5);
-if (this.d)
-err(4);
-if (!this.p.length)
-this.p = c;
-else if (c.length) {
-var n = new u8(this.p.length + c.length);
-n.set(this.p), n.set(c, this.p.length), this.p = n;
-}
-};
-Inflate.prototype.c = function (final) {
-this.s.i = +(this.d = final || false);
-var bts = this.s.b;
-var dt = inflt(this.p, this.s, this.o);
-this.ondata(slc(dt, bts, this.s.b), this.d);
-this.o = slc(dt, this.s.b - 32768), this.s.b = this.o.length;
-this.p = slc(this.p, (this.s.p / 8) | 0), this.s.p &= 7;
-};
-Inflate.prototype.push = function (chunk, final) {
-this.e(chunk), this.c(final);
-};
-return Inflate;
-}());
-var AsyncInflate = (function () {
-function AsyncInflate(opts, cb) {
-astrmify([
-bInflt,
-function () { return [astrm, Inflate]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Inflate(ev.data);
-onmessage = astrm(strm);
-}, 7, 0);
-}
-return AsyncInflate;
-}());
-function inflate(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bInflt
-], function (ev) { return pbf(inflateSync(ev.data[0], gopt(ev.data[1]))); }, 1, cb);
-}
-function inflateSync(data, opts) {
-return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
-}
-var Gzip = (function () {
-function Gzip(opts, cb) {
-this.c = crc();
-this.l = 0;
-this.v = 1;
-Deflate.call(this, opts, cb);
-}
-Gzip.prototype.push = function (chunk, final) {
-this.c.p(chunk);
-this.l += chunk.length;
-Deflate.prototype.push.call(this, chunk, final);
-};
-Gzip.prototype.p = function (c, f) {
-var raw = dopt(c, this.o, this.v && gzhl(this.o), f && 8, this.s);
-if (this.v)
-gzh(raw, this.o), this.v = 0;
-if (f)
-wbytes(raw, raw.length - 8, this.c.d()), wbytes(raw, raw.length - 4, this.l);
-this.ondata(raw, f);
-};
-Gzip.prototype.flush = function () {
-Deflate.prototype.flush.call(this);
-};
-return Gzip;
-}());
-var AsyncGzip = (function () {
-function AsyncGzip(opts, cb) {
-astrmify([
-bDflt,
-gze,
-function () { return [astrm, Deflate, Gzip]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Gzip(ev.data);
-onmessage = astrm(strm);
-}, 8, 1);
-}
-return AsyncGzip;
-}());
-function gzip(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bDflt,
-gze,
-function () { return [gzipSync]; }
-], function (ev) { return pbf(gzipSync(ev.data[0], ev.data[1])); }, 2, cb);
-}
-function gzipSync(data, opts) {
-if (!opts)
-opts = {};
-var c = crc(), l = data.length;
-c.p(data);
-var d = dopt(data, opts, gzhl(opts), 8), s = d.length;
-return gzh(d, opts), wbytes(d, s - 8, c.d()), wbytes(d, s - 4, l), d;
-}
-var Gunzip = (function () {
-function Gunzip(opts, cb) {
-this.v = 1;
-this.r = 0;
-Inflate.call(this, opts, cb);
-}
-Gunzip.prototype.push = function (chunk, final) {
-Inflate.prototype.e.call(this, chunk);
-this.r += chunk.length;
-if (this.v) {
-var p = this.p.subarray(this.v - 1);
-var s = p.length > 3 ? gzs(p) : 4;
-if (s > p.length) {
-if (!final)
-return;
-}
-else if (this.v > 1 && this.onmember) {
-this.onmember(this.r - p.length);
-}
-this.p = p.subarray(s), this.v = 0;
-}
-Inflate.prototype.c.call(this, final);
-if (this.s.f && !this.s.l && !final) {
-this.v = shft(this.s.p) + 9;
-this.s = { i: 0 };
-this.o = new u8(0);
-this.push(new u8(0), final);
-}
-};
-return Gunzip;
-}());
-var AsyncGunzip = (function () {
-function AsyncGunzip(opts, cb) {
-var _this = this;
-astrmify([
-bInflt,
-guze,
-function () { return [astrm, Inflate, Gunzip]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Gunzip(ev.data);
-strm.onmember = function (offset) { return postMessage(offset); };
-onmessage = astrm(strm);
-}, 9, 0, function (offset) { return _this.onmember && _this.onmember(offset); });
-}
-return AsyncGunzip;
-}());
-function gunzip(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bInflt,
-guze,
-function () { return [gunzipSync]; }
-], function (ev) { return pbf(gunzipSync(ev.data[0], ev.data[1])); }, 3, cb);
-}
-function gunzipSync(data, opts) {
-var st = gzs(data);
-if (st + 8 > data.length)
-err(6, 'invalid gzip data');
-return inflt(data.subarray(st, -8), { i: 2 }, opts && opts.out || new u8(gzl(data)), opts && opts.dictionary);
-}
-var Zlib = (function () {
-function Zlib(opts, cb) {
-this.c = adler();
-this.v = 1;
-Deflate.call(this, opts, cb);
-}
-Zlib.prototype.push = function (chunk, final) {
-this.c.p(chunk);
-Deflate.prototype.push.call(this, chunk, final);
-};
-Zlib.prototype.p = function (c, f) {
-var raw = dopt(c, this.o, this.v && (this.o.dictionary ? 6 : 2), f && 4, this.s);
-if (this.v)
-zlh(raw, this.o), this.v = 0;
-if (f)
-wbytes(raw, raw.length - 4, this.c.d());
-this.ondata(raw, f);
-};
-Zlib.prototype.flush = function () {
-Deflate.prototype.flush.call(this);
-};
-return Zlib;
-}());
-var AsyncZlib = (function () {
-function AsyncZlib(opts, cb) {
-astrmify([
-bDflt,
-zle,
-function () { return [astrm, Deflate, Zlib]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Zlib(ev.data);
-onmessage = astrm(strm);
-}, 10, 1);
-}
-return AsyncZlib;
-}());
-function zlib(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bDflt,
-zle,
-function () { return [zlibSync]; }
-], function (ev) { return pbf(zlibSync(ev.data[0], ev.data[1])); }, 4, cb);
-}
-function zlibSync(data, opts) {
-if (!opts)
-opts = {};
-var a = adler();
-a.p(data);
-var d = dopt(data, opts, opts.dictionary ? 6 : 2, 4);
-return zlh(d, opts), wbytes(d, d.length - 4, a.d()), d;
-}
-var Unzlib = (function () {
-function Unzlib(opts, cb) {
-Inflate.call(this, opts, cb);
-this.v = opts && opts.dictionary ? 2 : 1;
-}
-Unzlib.prototype.push = function (chunk, final) {
-Inflate.prototype.e.call(this, chunk);
-if (this.v) {
-if (this.p.length < 6 && !final)
-return;
-this.p = this.p.subarray(zls(this.p, this.v - 1)), this.v = 0;
-}
-if (final) {
-if (this.p.length < 4)
-err(6, 'invalid zlib data');
-this.p = this.p.subarray(0, -4);
-}
-Inflate.prototype.c.call(this, final);
-};
-return Unzlib;
-}());
-var AsyncUnzlib = (function () {
-function AsyncUnzlib(opts, cb) {
-astrmify([
-bInflt,
-zule,
-function () { return [astrm, Inflate, Unzlib]; }
-], this, StrmOpt.call(this, opts, cb), function (ev) {
-var strm = new Unzlib(ev.data);
-onmessage = astrm(strm);
-}, 11, 0);
-}
-return AsyncUnzlib;
-}());
-function unzlib(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return cbify(data, opts, [
-bInflt,
-zule,
-function () { return [unzlibSync]; }
-], function (ev) { return pbf(unzlibSync(ev.data[0], gopt(ev.data[1]))); }, 5, cb);
-}
-function unzlibSync(data, opts) {
-return inflt(data.subarray(zls(data, opts && opts.dictionary), -4), { i: 2 }, opts && opts.out, opts && opts.dictionary);
-}
-var Decompress = (function () {
-function Decompress(opts, cb) {
-this.o = StrmOpt.call(this, opts, cb) || {};
-this.G = Gunzip;
-this.I = Inflate;
-this.Z = Unzlib;
-}
-Decompress.prototype.i = function () {
-var _this = this;
-this.s.ondata = function (dat, final) {
-_this.ondata(dat, final);
-};
-};
-Decompress.prototype.push = function (chunk, final) {
-if (!this.ondata)
-err(5);
-if (!this.s) {
-if (this.p && this.p.length) {
-var n = new u8(this.p.length + chunk.length);
-n.set(this.p), n.set(chunk, this.p.length);
-}
-else
-this.p = chunk;
-if (this.p.length > 2) {
-this.s = (this.p[0] == 31 && this.p[1] == 139 && this.p[2] == 8)
-? new this.G(this.o)
-: ((this.p[0] & 15) != 8 || (this.p[0] >> 4) > 7 || ((this.p[0] << 8 | this.p[1]) % 31))
-? new this.I(this.o)
-: new this.Z(this.o);
-this.i();
-this.s.push(this.p, final);
-this.p = null;
-}
-}
-else
-this.s.push(chunk, final);
-};
-return Decompress;
-}());
-var AsyncDecompress = (function () {
-function AsyncDecompress(opts, cb) {
-Decompress.call(this, opts, cb);
-this.queuedSize = 0;
-this.G = AsyncGunzip;
-this.I = AsyncInflate;
-this.Z = AsyncUnzlib;
-}
-AsyncDecompress.prototype.i = function () {
-var _this = this;
-this.s.ondata = function (err, dat, final) {
-_this.ondata(err, dat, final);
-};
-this.s.ondrain = function (size) {
-_this.queuedSize -= size;
-if (_this.ondrain)
-_this.ondrain(size);
-};
-};
-AsyncDecompress.prototype.push = function (chunk, final) {
-this.queuedSize += chunk.length;
-Decompress.prototype.push.call(this, chunk, final);
-};
-return AsyncDecompress;
-}());
-function decompress(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-return (data[0] == 31 && data[1] == 139 && data[2] == 8)
-? gunzip(data, opts, cb)
-: ((data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] << 8 | data[1]) % 31))
-? inflate(data, opts, cb)
-: unzlib(data, opts, cb);
-}
-function decompressSync(data, opts) {
-return (data[0] == 31 && data[1] == 139 && data[2] == 8)
-? gunzipSync(data, opts)
-: ((data[0] & 15) != 8 || (data[0] >> 4) > 7 || ((data[0] << 8 | data[1]) % 31))
-? inflateSync(data, opts)
-: unzlibSync(data, opts);
-}
-var fltn = function (d, p, t, o) {
-for (var k in d) {
-var val = d[k], n = p + k, op = o;
-if (Array.isArray(val))
-op = mrg(o, val[1]), val = val[0];
-if (val instanceof u8)
-t[n] = [val, op];
-else {
-t[n += '/'] = [new u8(0), op];
-fltn(val, n, t, o);
-}
-}
-};
-var te = typeof TextEncoder != 'undefined' && new TextEncoder();
-var td = typeof TextDecoder != 'undefined' && new TextDecoder();
-var tds = 0;
-try {
-td.decode(et, { stream: true });
-tds = 1;
-}
-catch (e) { }
-var dutf8 = function (d) {
-for (var r = '', i = 0;;) {
-var c = d[i++];
-var eb = (c > 127) + (c > 223) + (c > 239);
-if (i + eb > d.length)
-return { s: r, r: slc(d, i - 1) };
-if (!eb)
-r += String.fromCharCode(c);
-else if (eb == 3) {
-c = ((c & 15) << 18 | (d[i++] & 63) << 12 | (d[i++] & 63) << 6 | (d[i++] & 63)) - 65536,
-r += String.fromCharCode(55296 | (c >> 10), 56320 | (c & 1023));
-}
-else if (eb & 1)
-r += String.fromCharCode((c & 31) << 6 | (d[i++] & 63));
-else
-r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | (d[i++] & 63));
-}
-};
-var DecodeUTF8 = (function () {
-function DecodeUTF8(cb) {
-this.ondata = cb;
-if (tds)
-this.t = new TextDecoder();
-else
-this.p = et;
-}
-DecodeUTF8.prototype.push = function (chunk, final) {
-if (!this.ondata)
-err(5);
-final = !!final;
-if (this.t) {
-this.ondata(this.t.decode(chunk, { stream: true }), final);
-if (final) {
-if (this.t.decode().length)
-err(8);
-this.t = null;
-}
-return;
-}
-if (!this.p)
-err(4);
-var dat = new u8(this.p.length + chunk.length);
-dat.set(this.p);
-dat.set(chunk, this.p.length);
-var _a = dutf8(dat), s = _a.s, r = _a.r;
-if (final) {
-if (r.length)
-err(8);
-this.p = null;
-}
-else
-this.p = r;
-this.ondata(s, final);
-};
-return DecodeUTF8;
-}());
-var EncodeUTF8 = (function () {
-function EncodeUTF8(cb) {
-this.ondata = cb;
-}
-EncodeUTF8.prototype.push = function (chunk, final) {
-if (!this.ondata)
-err(5);
-if (this.d)
-err(4);
-this.ondata(strToU8(chunk), this.d = final || false);
-};
-return EncodeUTF8;
-}());
-function strToU8(str, latin1) {
-if (latin1) {
-var ar_1 = new u8(str.length);
-for (var i = 0; i < str.length; ++i)
-ar_1[i] = str.charCodeAt(i);
-return ar_1;
-}
-if (te)
-return te.encode(str);
-var l = str.length;
-var ar = new u8(str.length + (str.length >> 1));
-var ai = 0;
-var w = function (v) { ar[ai++] = v; };
-for (var i = 0; i < l; ++i) {
-if (ai + 5 > ar.length) {
-var n = new u8(ai + 8 + ((l - i) << 1));
-n.set(ar);
-ar = n;
-}
-var c = str.charCodeAt(i);
-if (c < 128 || latin1)
-w(c);
-else if (c < 2048)
-w(192 | (c >> 6)), w(128 | (c & 63));
-else if (c > 55295 && c < 57344)
-c = 65536 + (c & 1023 << 10) | (str.charCodeAt(++i) & 1023),
-w(240 | (c >> 18)), w(128 | ((c >> 12) & 63)), w(128 | ((c >> 6) & 63)), w(128 | (c & 63));
-else
-w(224 | (c >> 12)), w(128 | ((c >> 6) & 63)), w(128 | (c & 63));
-}
-return slc(ar, 0, ai);
-}
-function strFromU8(dat, latin1) {
-if (latin1) {
-var r = '';
-for (var i = 0; i < dat.length; i += 16384)
-r += String.fromCharCode.apply(null, dat.subarray(i, i + 16384));
-return r;
-}
-else if (td) {
-return td.decode(dat);
-}
-else {
-var _a = dutf8(dat), s = _a.s, r = _a.r;
-if (r.length)
-err(8);
-return s;
-}
-}
-;
-var dbf = function (l) { return l == 1 ? 3 : l < 6 ? 2 : l == 9 ? 1 : 0; };
-var slzh = function (d, b) { return b + 30 + b2(d, b + 26) + b2(d, b + 28); };
-var zh = function (d, b, z) {
-var fnl = b2(d, b + 28), fn = strFromU8(d.subarray(b + 46, b + 46 + fnl), !(b2(d, b + 8) & 2048)), es = b + 46 + fnl, bs = b4(d, b + 20);
-var _a = z && bs == 4294967295 ? z64e(d, es) : [bs, b4(d, b + 24), b4(d, b + 42)], sc = _a[0], su = _a[1], off = _a[2];
-return [b2(d, b + 10), sc, su, fn, es + b2(d, b + 30) + b2(d, b + 32), off];
-};
-var z64e = function (d, b) {
-for (; b2(d, b) != 1; b += 4 + b2(d, b + 2))
-;
-return [b8(d, b + 12), b8(d, b + 4), b8(d, b + 20)];
-};
-var exfl = function (ex) {
-var le = 0;
-if (ex) {
-for (var k in ex) {
-var l = ex[k].length;
-if (l > 65535)
-err(9);
-le += l + 4;
-}
-}
-return le;
-};
-var wzh = function (d, b, f, fn, u, c, ce, co) {
-var fl = fn.length, ex = f.extra, col = co && co.length;
-var exl = exfl(ex);
-wbytes(d, b, ce != null ? 0x2014B50 : 0x4034B50), b += 4;
-if (ce != null)
-d[b++] = 20, d[b++] = f.os;
-d[b] = 20, b += 2;
-d[b++] = (f.flag << 1) | (c < 0 && 8), d[b++] = u && 8;
-d[b++] = f.compression & 255, d[b++] = f.compression >> 8;
-var dt = new Date(f.mtime == null ? Date.now() : f.mtime), y = dt.getFullYear() - 1980;
-if (y < 0 || y > 119)
-err(10);
-wbytes(d, b, (y << 25) | ((dt.getMonth() + 1) << 21) | (dt.getDate() << 16) | (dt.getHours() << 11) | (dt.getMinutes() << 5) | (dt.getSeconds() >> 1)), b += 4;
-if (c != -1) {
-wbytes(d, b, f.crc);
-wbytes(d, b + 4, c < 0 ? -c - 2 : c);
-wbytes(d, b + 8, f.size);
-}
-wbytes(d, b + 12, fl);
-wbytes(d, b + 14, exl), b += 16;
-if (ce != null) {
-wbytes(d, b, col);
-wbytes(d, b + 6, f.attrs);
-wbytes(d, b + 10, ce), b += 14;
-}
-d.set(fn, b);
-b += fl;
-if (exl) {
-for (var k in ex) {
-var exf = ex[k], l = exf.length;
-wbytes(d, b, +k);
-wbytes(d, b + 2, l);
-d.set(exf, b + 4), b += 4 + l;
-}
-}
-if (col)
-d.set(co, b), b += col;
-return b;
-};
-var wzf = function (o, b, c, d, e) {
-wbytes(o, b, 0x6054B50);
-wbytes(o, b + 8, c);
-wbytes(o, b + 10, c);
-wbytes(o, b + 12, d);
-wbytes(o, b + 16, e);
-};
-var ZipPassThrough = (function () {
-function ZipPassThrough(filename) {
-this.filename = filename;
-this.c = crc();
-this.size = 0;
-this.compression = 0;
-}
-ZipPassThrough.prototype.process = function (chunk, final) {
-this.ondata(null, chunk, final);
-};
-ZipPassThrough.prototype.push = function (chunk, final) {
-if (!this.ondata)
-err(5);
-this.c.p(chunk);
-this.size += chunk.length;
-if (final)
-this.crc = this.c.d();
-this.process(chunk, final || false);
-};
-return ZipPassThrough;
-}());
-var ZipDeflate = (function () {
-function ZipDeflate(filename, opts) {
-var _this = this;
-if (!opts)
-opts = {};
-ZipPassThrough.call(this, filename);
-this.d = new Deflate(opts, function (dat, final) {
-_this.ondata(null, dat, final);
-});
-this.compression = 8;
-this.flag = dbf(opts.level);
-}
-ZipDeflate.prototype.process = function (chunk, final) {
-try {
-this.d.push(chunk, final);
-}
-catch (e) {
-this.ondata(e, null, final);
-}
-};
-ZipDeflate.prototype.push = function (chunk, final) {
-ZipPassThrough.prototype.push.call(this, chunk, final);
-};
-return ZipDeflate;
-}());
-var AsyncZipDeflate = (function () {
-function AsyncZipDeflate(filename, opts) {
-var _this = this;
-if (!opts)
-opts = {};
-ZipPassThrough.call(this, filename);
-this.d = new AsyncDeflate(opts, function (err, dat, final) {
-_this.ondata(err, dat, final);
-});
-this.compression = 8;
-this.flag = dbf(opts.level);
-this.terminate = this.d.terminate;
-}
-AsyncZipDeflate.prototype.process = function (chunk, final) {
-this.d.push(chunk, final);
-};
-AsyncZipDeflate.prototype.push = function (chunk, final) {
-ZipPassThrough.prototype.push.call(this, chunk, final);
-};
-return AsyncZipDeflate;
-}());
-var Zip = (function () {
-function Zip(cb) {
-this.ondata = cb;
-this.u = [];
-this.d = 1;
-}
-Zip.prototype.add = function (file) {
-var _this = this;
-if (!this.ondata)
-err(5);
-if (this.d & 2)
-this.ondata(err(4 + (this.d & 1) * 8, 0, 1), null, false);
-else {
-var f = strToU8(file.filename), fl_1 = f.length;
-var com = file.comment, o = com && strToU8(com);
-var u = fl_1 != file.filename.length || (o && (com.length != o.length));
-var hl_1 = fl_1 + exfl(file.extra) + 30;
-if (fl_1 > 65535)
-this.ondata(err(11, 0, 1), null, false);
-var header = new u8(hl_1);
-wzh(header, 0, file, f, u, -1);
-var chks_1 = [header];
-var pAll_1 = function () {
-for (var _i = 0, chks_2 = chks_1; _i < chks_2.length; _i++) {
-var chk = chks_2[_i];
-_this.ondata(null, chk, false);
-}
-chks_1 = [];
-};
-var tr_1 = this.d;
-this.d = 0;
-var ind_1 = this.u.length;
-var uf_1 = mrg(file, {
-f: f,
-u: u,
-o: o,
-t: function () {
-if (file.terminate)
-file.terminate();
-},
-r: function () {
-pAll_1();
-if (tr_1) {
-var nxt = _this.u[ind_1 + 1];
-if (nxt)
-nxt.r();
-else
-_this.d = 1;
-}
-tr_1 = 1;
-}
-});
-var cl_1 = 0;
-file.ondata = function (err, dat, final) {
-if (err) {
-_this.ondata(err, dat, final);
-_this.terminate();
-}
-else {
-cl_1 += dat.length;
-chks_1.push(dat);
-if (final) {
-var dd = new u8(16);
-wbytes(dd, 0, 0x8074B50);
-wbytes(dd, 4, file.crc);
-wbytes(dd, 8, cl_1);
-wbytes(dd, 12, file.size);
-chks_1.push(dd);
-uf_1.c = cl_1, uf_1.b = hl_1 + cl_1 + 16, uf_1.crc = file.crc, uf_1.size = file.size;
-if (tr_1)
-uf_1.r();
-tr_1 = 1;
-}
-else if (tr_1)
-pAll_1();
-}
-};
-this.u.push(uf_1);
-}
-};
-Zip.prototype.end = function () {
-var _this = this;
-if (this.d & 2) {
-this.ondata(err(4 + (this.d & 1) * 8, 0, 1), null, true);
-return;
-}
-if (this.d)
-this.e();
-else
-this.u.push({
-r: function () {
-if (!(_this.d & 1))
-return;
-_this.u.splice(-1, 1);
-_this.e();
-},
-t: function () { }
-});
-this.d = 3;
-};
-Zip.prototype.e = function () {
-var bt = 0, l = 0, tl = 0;
-for (var _i = 0, _a = this.u; _i < _a.length; _i++) {
-var f = _a[_i];
-tl += 46 + f.f.length + exfl(f.extra) + (f.o ? f.o.length : 0);
-}
-var out = new u8(tl + 22);
-for (var _b = 0, _c = this.u; _b < _c.length; _b++) {
-var f = _c[_b];
-wzh(out, bt, f, f.f, f.u, -f.c - 2, l, f.o);
-bt += 46 + f.f.length + exfl(f.extra) + (f.o ? f.o.length : 0), l += f.b;
-}
-wzf(out, bt, this.u.length, tl, l);
-this.ondata(null, out, true);
-this.d = 2;
-};
-Zip.prototype.terminate = function () {
-for (var _i = 0, _a = this.u; _i < _a.length; _i++) {
-var f = _a[_i];
-f.t();
-}
-this.d = 2;
-};
-return Zip;
-}());
-function zip(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-var r = {};
-fltn(data, '', r, opts);
-var k = Object.keys(r);
-var lft = k.length, o = 0, tot = 0;
-var slft = lft, files = new Array(lft);
-var term = [];
-var tAll = function () {
-for (var i = 0; i < term.length; ++i)
-term[i]();
-};
-var cbd = function (a, b) {
-mt(function () { cb(a, b); });
-};
-mt(function () { cbd = cb; });
-var cbf = function () {
-var out = new u8(tot + 22), oe = o, cdl = tot - o;
-tot = 0;
-for (var i = 0; i < slft; ++i) {
-var f = files[i];
-try {
-var l = f.c.length;
-wzh(out, tot, f, f.f, f.u, l);
-var badd = 30 + f.f.length + exfl(f.extra);
-var loc = tot + badd;
-out.set(f.c, loc);
-wzh(out, o, f, f.f, f.u, l, tot, f.m), o += 16 + badd + (f.m ? f.m.length : 0), tot = loc + l;
-}
-catch (e) {
-return cbd(e, null);
-}
-}
-wzf(out, o, files.length, cdl, oe);
-cbd(null, out);
-};
-if (!lft)
-cbf();
-var _loop_1 = function (i) {
-var fn = k[i];
-var _a = r[fn], file = _a[0], p = _a[1];
-var c = crc(), size = file.length;
-c.p(file);
-var f = strToU8(fn), s = f.length;
-var com = p.comment, m = com && strToU8(com), ms = m && m.length;
-var exl = exfl(p.extra);
-var compression = p.level == 0 ? 0 : 8;
-var cbl = function (e, d) {
-if (e) {
-tAll();
-cbd(e, null);
-}
-else {
-var l = d.length;
-files[i] = mrg(p, {
-size: size,
-crc: c.d(),
-c: d,
-f: f,
-m: m,
-u: s != fn.length || (m && (com.length != ms)),
-compression: compression
-});
-o += 30 + s + exl + l;
-tot += 76 + 2 * (s + exl) + (ms || 0) + l;
-if (!--lft)
-cbf();
-}
-};
-if (s > 65535)
-cbl(err(11, 0, 1), null);
-if (!compression)
-cbl(null, file);
-else if (size < 160000) {
-try {
-cbl(null, deflateSync(file, p));
-}
-catch (e) {
-cbl(e, null);
-}
-}
-else
-term.push(deflate(file, p, cbl));
-};
-for (var i = 0; i < slft; ++i) {
-_loop_1(i);
-}
-return tAll;
-}
-function zipSync(data, opts) {
-if (!opts)
-opts = {};
-var r = {};
-var files = [];
-fltn(data, '', r, opts);
-var o = 0;
-var tot = 0;
-for (var fn in r) {
-var _a = r[fn], file = _a[0], p = _a[1];
-var compression = p.level == 0 ? 0 : 8;
-var f = strToU8(fn), s = f.length;
-var com = p.comment, m = com && strToU8(com), ms = m && m.length;
-var exl = exfl(p.extra);
-if (s > 65535)
-err(11);
-var d = compression ? deflateSync(file, p) : file, l = d.length;
-var c = crc();
-c.p(file);
-files.push(mrg(p, {
-size: file.length,
-crc: c.d(),
-c: d,
-f: f,
-m: m,
-u: s != fn.length || (m && (com.length != ms)),
-o: o,
-compression: compression
-}));
-o += 30 + s + exl + l;
-tot += 76 + 2 * (s + exl) + (ms || 0) + l;
-}
-var out = new u8(tot + 22), oe = o, cdl = tot - o;
-for (var i = 0; i < files.length; ++i) {
-var f = files[i];
-wzh(out, f.o, f, f.f, f.u, f.c.length);
-var badd = 30 + f.f.length + exfl(f.extra);
-out.set(f.c, f.o + badd);
-wzh(out, o, f, f.f, f.u, f.c.length, f.o, f.m), o += 16 + badd + (f.m ? f.m.length : 0);
-}
-wzf(out, o, files.length, cdl, oe);
-return out;
-}
-var UnzipPassThrough = (function () {
-function UnzipPassThrough() {
-}
-UnzipPassThrough.prototype.push = function (data, final) {
-this.ondata(null, data, final);
-};
-UnzipPassThrough.compression = 0;
-return UnzipPassThrough;
-}());
-var UnzipInflate = (function () {
-function UnzipInflate() {
-var _this = this;
-this.i = new Inflate(function (dat, final) {
-_this.ondata(null, dat, final);
-});
-}
-UnzipInflate.prototype.push = function (data, final) {
-try {
-this.i.push(data, final);
-}
-catch (e) {
-this.ondata(e, null, final);
-}
-};
-UnzipInflate.compression = 8;
-return UnzipInflate;
-}());
-var AsyncUnzipInflate = (function () {
-function AsyncUnzipInflate(_, sz) {
-var _this = this;
-if (sz < 320000) {
-this.i = new Inflate(function (dat, final) {
-_this.ondata(null, dat, final);
-});
-}
-else {
-this.i = new AsyncInflate(function (err, dat, final) {
-_this.ondata(err, dat, final);
-});
-this.terminate = this.i.terminate;
-}
-}
-AsyncUnzipInflate.prototype.push = function (data, final) {
-if (this.i.terminate)
-data = slc(data, 0);
-this.i.push(data, final);
-};
-AsyncUnzipInflate.compression = 8;
-return AsyncUnzipInflate;
-}());
-var Unzip = (function () {
-function Unzip(cb) {
-this.onfile = cb;
-this.k = [];
-this.o = {
-0: UnzipPassThrough
-};
-this.p = et;
-}
-Unzip.prototype.push = function (chunk, final) {
-var _this = this;
-if (!this.onfile)
-err(5);
-if (!this.p)
-err(4);
-if (this.c > 0) {
-var len = Math.min(this.c, chunk.length);
-var toAdd = chunk.subarray(0, len);
-this.c -= len;
-if (this.d)
-this.d.push(toAdd, !this.c);
-else
-this.k[0].push(toAdd);
-chunk = chunk.subarray(len);
-if (chunk.length)
-return this.push(chunk, final);
-}
-else {
-var f = 0, i = 0, is = void 0, buf = void 0;
-if (!this.p.length)
-buf = chunk;
-else if (!chunk.length)
-buf = this.p;
-else {
-buf = new u8(this.p.length + chunk.length);
-buf.set(this.p), buf.set(chunk, this.p.length);
-}
-var l = buf.length, oc = this.c, add = oc && this.d;
-var _loop_2 = function () {
-var _a;
-var sig = b4(buf, i);
-if (sig == 0x4034B50) {
-f = 1, is = i;
-this_1.d = null;
-this_1.c = 0;
-var bf = b2(buf, i + 6), cmp_1 = b2(buf, i + 8), u = bf & 2048, dd = bf & 8, fnl = b2(buf, i + 26), es = b2(buf, i + 28);
-if (l > i + 30 + fnl + es) {
-var chks_3 = [];
-this_1.k.unshift(chks_3);
-f = 2;
-var sc_1 = b4(buf, i + 18), su_1 = b4(buf, i + 22);
-var fn_1 = strFromU8(buf.subarray(i + 30, i += 30 + fnl), !u);
-if (sc_1 == 4294967295) {
-_a = dd ? [-2] : z64e(buf, i), sc_1 = _a[0], su_1 = _a[1];
-}
-else if (dd)
-sc_1 = -1;
-i += es;
-this_1.c = sc_1;
-var d_1;
-var file_1 = {
-name: fn_1,
-compression: cmp_1,
-start: function () {
-if (!file_1.ondata)
-err(5);
-if (!sc_1)
-file_1.ondata(null, et, true);
-else {
-var ctr = _this.o[cmp_1];
-if (!ctr)
-file_1.ondata(err(14, 'unknown compression type ' + cmp_1, 1), null, false);
-d_1 = sc_1 < 0 ? new ctr(fn_1) : new ctr(fn_1, sc_1, su_1);
-d_1.ondata = function (err, dat, final) { file_1.ondata(err, dat, final); };
-for (var _i = 0, chks_4 = chks_3; _i < chks_4.length; _i++) {
-var dat = chks_4[_i];
-d_1.push(dat, false);
-}
-if (_this.k[0] == chks_3 && _this.c)
-_this.d = d_1;
-else
-d_1.push(et, true);
-}
-},
-terminate: function () {
-if (d_1 && d_1.terminate)
-d_1.terminate();
-}
-};
-if (sc_1 >= 0)
-file_1.size = sc_1, file_1.originalSize = su_1;
-this_1.onfile(file_1);
-}
-return "break";
-}
-else if (oc) {
-if (sig == 0x8074B50) {
-is = i += 12 + (oc == -2 && 8), f = 3, this_1.c = 0;
-return "break";
-}
-else if (sig == 0x2014B50) {
-is = i -= 4, f = 3, this_1.c = 0;
-return "break";
-}
-}
-};
-var this_1 = this;
-for (; i < l - 4; ++i) {
-var state_1 = _loop_2();
-if (state_1 === "break")
-break;
-}
-this.p = et;
-if (oc < 0) {
-var dat = f ? buf.subarray(0, is - 12 - (oc == -2 && 8) - (b4(buf, is - 16) == 0x8074B50 && 4)) : buf.subarray(0, i);
-if (add)
-add.push(dat, !!f);
-else
-this.k[+(f == 2)].push(dat);
-}
-if (f & 2)
-return this.push(buf.subarray(i), final);
-this.p = buf.subarray(i);
-}
-if (final) {
-if (this.c)
-err(13);
-this.p = null;
-}
-};
-Unzip.prototype.register = function (decoder) {
-this.o[decoder.compression] = decoder;
-};
-return Unzip;
-}());
-var mt = typeof queueMicrotask == 'function' ? queueMicrotask : typeof setTimeout == 'function' ? setTimeout : function (fn) { fn(); };
-function unzip(data, opts, cb) {
-if (!cb)
-cb = opts, opts = {};
-if (typeof cb != 'function')
-err(7);
-var term = [];
-var tAll = function () {
-for (var i = 0; i < term.length; ++i)
-term[i]();
-};
-var files = {};
-var cbd = function (a, b) {
-mt(function () { cb(a, b); });
-};
-mt(function () { cbd = cb; });
-var e = data.length - 22;
-for (; b4(data, e) != 0x6054B50; --e) {
-if (!e || data.length - e > 65558) {
-cbd(err(13, 0, 1), null);
-return tAll;
-}
-}
-;
-var lft = b2(data, e + 8);
-if (lft) {
-var c = lft;
-var o = b4(data, e + 16);
-var z = o == 4294967295 || c == 65535;
-if (z) {
-var ze = b4(data, e - 12);
-z = b4(data, ze) == 0x6064B50;
-if (z) {
-c = lft = b4(data, ze + 32);
-o = b4(data, ze + 48);
-}
-}
-var fltr = opts && opts.filter;
-var _loop_3 = function (i) {
-var _a = zh(data, o, z), c_1 = _a[0], sc = _a[1], su = _a[2], fn = _a[3], no = _a[4], off = _a[5], b = slzh(data, off);
-o = no;
-var cbl = function (e, d) {
-if (e) {
-tAll();
-cbd(e, null);
-}
-else {
-if (d)
-files[fn] = d;
-if (!--lft)
-cbd(null, files);
-}
-};
-if (!fltr || fltr({
-name: fn,
-size: sc,
-originalSize: su,
-compression: c_1
-})) {
-if (!c_1)
-cbl(null, slc(data, b, b + sc));
-else if (c_1 == 8) {
-var infl = data.subarray(b, b + sc);
-if (su < 524288 || sc > 0.8 * su) {
-try {
-cbl(null, inflateSync(infl, { out: new u8(su) }));
-}
-catch (e) {
-cbl(e, null);
-}
-}
-else
-term.push(inflate(infl, { size: su }, cbl));
-}
-else
-cbl(err(14, 'unknown compression type ' + c_1, 1), null);
-}
-else
-cbl(null, null);
-};
-for (var i = 0; i < c; ++i) {
-_loop_3(i);
-}
-}
-else
-cbd(null, {});
-return tAll;
-}
-function unzipSync(data, opts) {
-var files = {};
-var e = data.length - 22;
-for (; b4(data, e) != 0x6054B50; --e) {
-if (!e || data.length - e > 65558)
-err(13);
-}
-;
-var c = b2(data, e + 8);
-if (!c)
-return {};
-var o = b4(data, e + 16);
-var z = o == 4294967295 || c == 65535;
-if (z) {
-var ze = b4(data, e - 12);
-z = b4(data, ze) == 0x6064B50;
-if (z) {
-c = b4(data, ze + 32);
-o = b4(data, ze + 48);
-}
-}
-var fltr = opts && opts.filter;
-for (var i = 0; i < c; ++i) {
-var _a = zh(data, o, z), c_2 = _a[0], sc = _a[1], su = _a[2], fn = _a[3], no = _a[4], off = _a[5], b = slzh(data, off);
-o = no;
-if (!fltr || fltr({
-name: fn,
-size: sc,
-originalSize: su,
-compression: c_2
-})) {
-if (!c_2)
-files[fn] = slc(data, b, b + sc);
-else if (c_2 == 8)
-files[fn] = inflateSync(data.subarray(b, b + sc), { out: new u8(su) });
-else
-err(14, 'unknown compression type ' + c_2);
-}
-}
-return files;
-}
-};
 __defs['src/io/splat-formats.js'] = function (__exports, __req) {
 'use strict';
 __def(__exports, 'readPlyHeader', () => readPlyHeader);
@@ -66309,241 +64060,6 @@ dstAttribute.setComponent( i, j, srcAttribute.getComponent( i, j ) );
 return dstAttribute;
 }
 };
-};
-__defs['vendor/three/addons/utils/SkeletonUtils.js'] = function (__exports, __req) {
-'use strict';
-__def(__exports, 'retarget', () => retarget);
-__def(__exports, 'retargetClip', () => retargetClip);
-__def(__exports, 'clone', () => clone);
-const { AnimationClip, AnimationMixer, Matrix4, Quaternion, QuaternionKeyframeTrack, SkeletonHelper, Vector3, VectorKeyframeTrack } = __req('vendor/three/build/three.module.js');
-function getBoneName( bone, options ) {
-if ( options.getBoneName !== undefined ) {
-return options.getBoneName( bone );
-}
-return options.names[ bone.name ];
-}
-function retarget( target, source, options = {} ) {
-const quat = new Quaternion(),
-scale = new Vector3(),
-relativeMatrix = new Matrix4(),
-globalMatrix = new Matrix4();
-options.preserveBoneMatrix = options.preserveBoneMatrix !== undefined ? options.preserveBoneMatrix : true;
-options.preserveBonePositions = options.preserveBonePositions !== undefined ? options.preserveBonePositions : true;
-options.useTargetMatrix = options.useTargetMatrix !== undefined ? options.useTargetMatrix : false;
-options.hip = options.hip !== undefined ? options.hip : 'hip';
-options.hipInfluence = options.hipInfluence !== undefined ? options.hipInfluence : new Vector3( 1, 1, 1 );
-options.scale = options.scale !== undefined ? options.scale : 1;
-options.names = options.names || {};
-const sourceBones = source.isObject3D ? source.skeleton.bones : getBones( source ),
-bones = target.isObject3D ? target.skeleton.bones : getBones( target );
-let bone, name, boneTo,
-bonesPosition;
-if ( target.isObject3D ) {
-target.skeleton.pose();
-} else {
-options.useTargetMatrix = true;
-options.preserveBoneMatrix = false;
-}
-if ( options.preserveBonePositions ) {
-bonesPosition = [];
-for ( let i = 0; i < bones.length; i ++ ) {
-bonesPosition.push( bones[ i ].position.clone() );
-}
-}
-if ( options.preserveBoneMatrix ) {
-target.updateMatrixWorld();
-target.matrixWorld.identity();
-for ( let i = 0; i < target.children.length; ++ i ) {
-target.children[ i ].updateMatrixWorld( true );
-}
-}
-for ( let i = 0; i < bones.length; ++ i ) {
-bone = bones[ i ];
-name = getBoneName( bone, options );
-boneTo = getBoneByName( name, sourceBones );
-globalMatrix.copy( bone.matrixWorld );
-if ( boneTo ) {
-boneTo.updateMatrixWorld();
-if ( options.useTargetMatrix ) {
-relativeMatrix.copy( boneTo.matrixWorld );
-} else {
-relativeMatrix.copy( target.matrixWorld ).invert();
-relativeMatrix.multiply( boneTo.matrixWorld );
-}
-scale.setFromMatrixScale( relativeMatrix );
-relativeMatrix.scale( scale.set( 1 / scale.x, 1 / scale.y, 1 / scale.z ) );
-globalMatrix.makeRotationFromQuaternion( quat.setFromRotationMatrix( relativeMatrix ) );
-if ( target.isObject3D ) {
-if ( options.localOffsets ) {
-if ( options.localOffsets[ bone.name ] ) {
-globalMatrix.multiply( options.localOffsets[ bone.name ] );
-}
-}
-}
-globalMatrix.copyPosition( relativeMatrix );
-}
-if ( name === options.hip ) {
-globalMatrix.elements[ 12 ] *= options.scale * options.hipInfluence.x;
-globalMatrix.elements[ 13 ] *= options.scale * options.hipInfluence.y;
-globalMatrix.elements[ 14 ] *= options.scale * options.hipInfluence.z;
-if ( options.hipPosition !== undefined ) {
-globalMatrix.elements[ 12 ] += options.hipPosition.x * options.scale;
-globalMatrix.elements[ 13 ] += options.hipPosition.y * options.scale;
-globalMatrix.elements[ 14 ] += options.hipPosition.z * options.scale;
-}
-}
-if ( bone.parent ) {
-bone.matrix.copy( bone.parent.matrixWorld ).invert();
-bone.matrix.multiply( globalMatrix );
-} else {
-bone.matrix.copy( globalMatrix );
-}
-bone.matrix.decompose( bone.position, bone.quaternion, bone.scale );
-bone.updateMatrixWorld();
-}
-if ( options.preserveBonePositions ) {
-for ( let i = 0; i < bones.length; ++ i ) {
-bone = bones[ i ];
-name = getBoneName( bone, options ) || bone.name;
-if ( name !== options.hip ) {
-bone.position.copy( bonesPosition[ i ] );
-}
-}
-}
-if ( options.preserveBoneMatrix ) {
-target.updateMatrixWorld( true );
-}
-}
-function retargetClip( target, source, clip, options = {} ) {
-options.useFirstFramePosition = options.useFirstFramePosition !== undefined ? options.useFirstFramePosition : false;
-options.fps = options.fps !== undefined ? options.fps : ( Math.max( ...clip.tracks.map( track => track.times.length ) ) / clip.duration );
-options.names = options.names || [];
-if ( ! source.isObject3D ) {
-source = getHelperFromSkeleton( source );
-}
-const numFrames = Math.round( clip.duration * ( options.fps / 1000 ) * 1000 ),
-delta = clip.duration / ( numFrames - 1 ),
-convertedTracks = [],
-mixer = new AnimationMixer( source ),
-bones = getBones( target.skeleton ),
-boneDatas = [];
-let positionOffset,
-bone, boneTo, boneData,
-name;
-mixer.clipAction( clip ).play();
-let start = 0, end = numFrames;
-if ( options.trim !== undefined ) {
-start = Math.round( options.trim[ 0 ] * options.fps );
-end = Math.min( Math.round( options.trim[ 1 ] * options.fps ), numFrames ) - start;
-mixer.update( options.trim[ 0 ] );
-} else {
-mixer.update( 0 );
-}
-source.updateMatrixWorld();
-for ( let frame = 0; frame < end; ++ frame ) {
-const time = frame * delta;
-retarget( target, source, options );
-for ( let j = 0; j < bones.length; ++ j ) {
-bone = bones[ j ];
-name = getBoneName( bone, options ) || bone.name;
-boneTo = getBoneByName( name, source.skeleton );
-if ( boneTo ) {
-boneData = boneDatas[ j ] = boneDatas[ j ] || { bone: bone };
-if ( options.hip === name ) {
-if ( ! boneData.pos ) {
-boneData.pos = {
-times: new Float32Array( end ),
-values: new Float32Array( end * 3 )
-};
-}
-if ( options.useFirstFramePosition ) {
-if ( frame === 0 ) {
-positionOffset = bone.position.clone();
-}
-bone.position.sub( positionOffset );
-}
-boneData.pos.times[ frame ] = time;
-bone.position.toArray( boneData.pos.values, frame * 3 );
-}
-if ( ! boneData.quat ) {
-boneData.quat = {
-times: new Float32Array( end ),
-values: new Float32Array( end * 4 )
-};
-}
-boneData.quat.times[ frame ] = time;
-bone.quaternion.toArray( boneData.quat.values, frame * 4 );
-}
-}
-if ( frame === end - 2 ) {
-mixer.update( delta - 0.0000001 );
-} else {
-mixer.update( delta );
-}
-source.updateMatrixWorld();
-}
-for ( let i = 0; i < boneDatas.length; ++ i ) {
-boneData = boneDatas[ i ];
-if ( boneData ) {
-if ( boneData.pos ) {
-convertedTracks.push( new VectorKeyframeTrack(
-'.bones[' + boneData.bone.name + '].position',
-boneData.pos.times,
-boneData.pos.values
-) );
-}
-convertedTracks.push( new QuaternionKeyframeTrack(
-'.bones[' + boneData.bone.name + '].quaternion',
-boneData.quat.times,
-boneData.quat.values
-) );
-}
-}
-mixer.uncacheAction( clip );
-return new AnimationClip( clip.name, - 1, convertedTracks );
-}
-function clone( source ) {
-const sourceLookup = new Map();
-const cloneLookup = new Map();
-const clone = source.clone();
-parallelTraverse( source, clone, function ( sourceNode, clonedNode ) {
-sourceLookup.set( clonedNode, sourceNode );
-cloneLookup.set( sourceNode, clonedNode );
-} );
-clone.traverse( function ( node ) {
-if ( ! node.isSkinnedMesh ) return;
-const clonedMesh = node;
-const sourceMesh = sourceLookup.get( node );
-const sourceBones = sourceMesh.skeleton.bones;
-clonedMesh.skeleton = sourceMesh.skeleton.clone();
-clonedMesh.bindMatrix.copy( sourceMesh.bindMatrix );
-clonedMesh.skeleton.bones = sourceBones.map( function ( bone ) {
-return cloneLookup.get( bone );
-} );
-clonedMesh.bind( clonedMesh.skeleton, clonedMesh.bindMatrix );
-} );
-return clone;
-}
-function getBoneByName( name, skeleton ) {
-for ( let i = 0, bones = getBones( skeleton ); i < bones.length; i ++ ) {
-if ( name === bones[ i ].name )
-return bones[ i ];
-}
-}
-function getBones( skeleton ) {
-return Array.isArray( skeleton ) ? skeleton : skeleton.bones;
-}
-function getHelperFromSkeleton( skeleton ) {
-const source = new SkeletonHelper( skeleton.bones[ 0 ] );
-source.skeleton = skeleton;
-return source;
-}
-function parallelTraverse( a, b, callback ) {
-callback( a, b );
-for ( let i = 0; i < a.children.length; i ++ ) {
-parallelTraverse( a.children[ i ], b.children[ i ], callback );
-}
-}
 };
 __defs['vendor/three/addons/exporters/STLExporter.js'] = function (__exports, __req) {
 'use strict';
@@ -69773,6 +67289,7 @@ const { sampleSurface, verticesToCloud, cloudToPoints, overrideMats } = __req('s
 const { getDevice, hintForCount } = __req('src/ui/device-card.js');
 const { createTextSection } = __req('src/points/text-points.js');
 const { createPointEditSection } = __req('src/ui/panels/point-edit.js');
+const { createSplatControls } = __req('src/ui/splat-controls.js');
 const compact = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
 const SHAPES = [
 { value: 'circle', label: 'Круг' },
@@ -69986,13 +67503,18 @@ const textSec = createTextSection(app);
 const mediaNote = h('div', { class: 'fx-morph-note' }, h('b', {}, 'Фото или видео в точках'), h('span', {}, 'Количество точек, рельеф и запись настраиваются на вкладке «Медиа». Форма, размер и цвет точек общие и лежат ниже.'), button({ label: 'Открыть «Медиа»', icon: 'film-strip', variant: 'secondary', cls: 'btn-block', onClick: () => app.ui.showTab('media') }));
 mediaNote.hidden = true;
 const secEdit = createPointEditSection(app);
-root.append(mediaNote, textSec.el, secCreate.el, secEdit.el, secLook.el);
+const splatCtl = createSplatControls(app);
+const secSplatPts = section('Облако точек', { key: 'p-splat' }, splatCtl.el);
+secSplatPts.el.hidden = true;
+root.append(mediaNote, textSec.el, secSplatPts.el, secCreate.el, secEdit.el, secLook.el);
 function syncMedia() {
 const sel = model.selected;
 const isMedia = !!(sel && sel.userData && sel.userData.media);
 mediaNote.hidden = !isMedia;
+const isSplat = splatCtl.refresh();
+secSplatPts.el.hidden = !isSplat;
 textSec.el.hidden = isMedia;
-secCreate.el.hidden = isMedia;
+secCreate.el.hidden = isMedia || isSplat;
 texRow.hidden = isMedia;
 texName.hidden = isMedia;
 }
@@ -74662,8 +72184,9 @@ fn main_() {
 			var qb: f32 = dot(t0, v1);
 			var qdet: f32 = ((qa * qd) - (qb * qb));
 			var qmid: f32 = (0.5 * ((qa + qd)));
-			var qside: f32 = (2.0 * sqrt((8.0 * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
-			if ((qdet > 0.0)) {
+			var spw: f32 = min(4.0, log(max((min(scb.z, 0.99) * 40.0), 1e-4)));
+			var qside: f32 = (2.0 * sqrt(((2.0 * max(spw, 0.2)) * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
+			if (((qdet > 0.0) && (spw > 0.2))) {
 				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
 				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
 			}
@@ -79946,7 +77469,7 @@ fn frag_main_() {
 	if ((vSp.w > 0.0)) {
 		var q: vec2f = vec2f(c.x, -c.y);
 		var pw: f32 = (0.5 * (((((vSp.x * q.x) * q.x) + (((2.0 * vSp.y) * q.x) * q.y)) + ((vSp.z * q.y) * q.y))));
-		if ((pw > 4.0)) {
+		if ((pw > min(4.0, log(max((vSp.w * 40.0), 1e-4))))) {
 			discard;
 		}
 		var sa: f32 = (((vSp.w * exp(-pw)) * fr.uGhost) * ((1.0 - vDk)));
@@ -81008,7 +78531,7 @@ first = false;
 if (pipe) {
 rp.setPipeline(pipe);
 rp.setBindGroup(0, g.renderGroup);
-rp.draw(4, L.count);
+rp.draw(4, L.drawLimit > 0 ? Math.min(L.drawLimit, L.count) : L.count);
 }
 rp.end();
 });
@@ -81987,6 +79510,8 @@ return true;
 }
 _syncOrder(g, S, layer) {
 const ix = layer === 'main' ? g.index : null;
+const lim = ix && Number.isFinite(g.drawRange.count) ? g.drawRange.count : 0;
+if (this.pts.layers[layer]) this.pts.layers[layer].drawLimit = lim;
 const key = ix ? ix.array : null;
 if (S.order === key && (!ix || S.orderVer === ix.version)) return;
 S.order = key;
@@ -89626,6 +87151,12 @@ __defs['src/i18n/more.js'] = function (__exports, __req) {
 __def(__exports, 'default', () => __default);
 const __default = {
 en: {
+"Обычное облако точек: форма, размер и цвет как у всех точек": "Plain point cloud: shape, size and color like any other points",
+"Упрощать при движении": "Simplify while moving",
+"Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "While you rotate the scene some small splats are skipped: smoother, and the full picture returns at rest",
+"Одинаково в редакторе и в режиме «Эффекты»": "Same in the editor and in Effects mode",
+"Детализация: чем меньше, тем быстрее": "Detail: fewer is faster",
+"Гауссовы сплаты: мягкие пятна, как в скане": "Gaussian splats: soft blobs, like in a scan",
 'Показывать как': 'Show as',
 'Мягкие пятна, как в настоящем скане': 'Soft blobs, like in the real scan',
 'Так же и в режиме «Эффекты»': 'Same in Effects mode',
@@ -91067,6 +88598,12 @@ en: {
 'Затухание упавших': 'Fade of fallen pieces',
 },
 uk: {
+"Обычное облако точек: форма, размер и цвет как у всех точек": "Звичайна хмара точок: форма, розмір і колір як у всіх точок",
+"Упрощать при движении": "Спрощувати під час руху",
+"Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Поки ви обертаєте сцену, частина дрібних сплатів не малюється: так плавніше, а в спокої картинка повна",
+"Одинаково в редакторе и в режиме «Эффекты»": "Однаково в редакторі й у режимі «Ефекти»",
+"Детализация: чем меньше, тем быстрее": "Деталізація: чим менше, тим швидше",
+"Гауссовы сплаты: мягкие пятна, как в скане": "Гаусові сплати: м’які плями, як у скані",
 'Показывать как': 'Показувати як',
 'Мягкие пятна, как в настоящем скане': 'М’які плями, як у справжньому скані',
 'Так же и в режиме «Эффекты»': 'Так само й у режимі «Ефекти»',
@@ -92508,6 +90045,12 @@ uk: {
 'Затухание упавших': 'Згасання впалих',
 },
 es: {
+"Обычное облако точек: форма, размер и цвет как у всех точек": "Nube de puntos normal: forma, tamaño y color como en cualquier punto",
+"Упрощать при движении": "Simplificar al moverse",
+"Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Mientras giras la escena se omiten algunos splats pequeños: más fluido, y en reposo vuelve la imagen completa",
+"Одинаково в редакторе и в режиме «Эффекты»": "Igual en el editor y en el modo Efectos",
+"Детализация: чем меньше, тем быстрее": "Detalle: menos es más rápido",
+"Гауссовы сплаты: мягкие пятна, как в скане": "Splats gaussianos: manchas suaves, como en un escaneo",
 'Показывать как': 'Mostrar como',
 'Мягкие пятна, как в настоящем скане': 'Manchas suaves, como en el escaneo real',
 'Так же и в режиме «Эффекты»': 'Igual en el modo Efectos',
@@ -93949,6 +91492,12 @@ es: {
 'Затухание упавших': 'Atenuación de los caídos',
 },
 de: {
+"Обычное облако точек: форма, размер и цвет как у всех точек": "Normale Punktwolke: Form, Größe und Farbe wie bei allen Punkten",
+"Упрощать при движении": "Bei Bewegung vereinfachen",
+"Пока вы вращаете сцену, часть мелких сплатов не рисуется: так плавнее, а в покое картинка полная": "Beim Drehen der Szene werden kleine Splats ausgelassen: flüssiger, in Ruhe kommt das volle Bild zurück",
+"Одинаково в редакторе и в режиме «Эффекты»": "Gleich im Editor und im Effekte-Modus",
+"Детализация: чем меньше, тем быстрее": "Detail: weniger ist schneller",
+"Гауссовы сплаты: мягкие пятна, как в скане": "Gaußsche Splats: weiche Flecken wie im Scan",
 'Показывать как': 'Anzeigen als',
 'Мягкие пятна, как в настоящем скане': 'Weiche Flecken wie im echten Scan',
 'Так же и в режиме «Эффекты»': 'Genauso im Modus „Effekte“',
@@ -99865,7 +97414,7 @@ void main() {
 	if (vSp.w > 0.0) {
 		vec2 q = vec2(c.x, -c.y);
 		float pw = 0.5 * (vSp.x * q.x * q.x + 2.0 * vSp.y * q.x * q.y + vSp.z * q.y * q.y);
-		if (pw > 4.0) discard;
+		if (pw > min(4.0, log(max(vSp.w * 40.0, 1e-4)))) discard;
 		float sa = vSp.w * exp(-pw) * uGhost * (1.0 - vDk);
 		if (sa < 0.004) discard;
 		if (uAdd > 0.5) gl_FragColor = vec4(vColor * uDens * (0.2 + 0.25 * uGlow), sa);
@@ -104256,8 +101805,9 @@ void main() {
 			float qb = dot(t0, v1);
 			float qdet = qa * qd - qb * qb;
 			float qmid = 0.5 * (qa + qd);
-			float qside = 2.0 * sqrt(8.0 * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
-			if (qdet > 0.0) {
+			float spw = min(4.0, log(max(min(scb.z, 0.99) * 40.0, 1e-4)));
+			float qside = 2.0 * sqrt(2.0 * max(spw, 0.2) * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
+			if (qdet > 0.0 && spw > 0.2) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
 				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
 			}
@@ -107279,6 +104829,7 @@ __defs['src/effects/engine/splats.js'] = function (__exports, __req) {
 __def(__exports, 'SplatPart', () => SplatPart);
 const THREE = __req('vendor/three/build/three.module.js');
 const { DepthSorter } = __req('src/points/depth-sorter.js');
+const { SplatBudget } = __req('src/points/splat-budget.js');
 const TEX_W = 2048;
 const _px = new THREE.Vector2();
 const _mv = new THREE.Matrix4();
@@ -107293,6 +104844,7 @@ const old = sh.uSplatTex.value;
 if (!data) {
 sh.uSplat.value.x = 0;
 if (g.index) g.setIndex(null);
+g.setDrawRange(0, Infinity);
 this._splatSorter?.dispose();
 this._splatSorter = null;
 return;
@@ -107313,8 +104865,18 @@ for (let i = 0; i < n; i++) order[i] = i;
 const ix = new THREE.BufferAttribute(order, 1);
 ix.setUsage(THREE.DynamicDrawUsage);
 g.setIndex(ix);
-if (!this._splatSorter) this._splatSorter = new DepthSorter((out) => this._onSplatSorted(out), Uint32Array);
+this._splatApplied = 1;
+this._splatBudget?.reset();
+if (!this._splatSorter) this._splatSorter = new DepthSorter((out, limit) => this._onSplatSorted(out, limit), Uint32Array);
 this._splatSorter.load(c.positions);
+}
+_splatLod() {
+const o = this.app.viewport.root;
+let on = true;
+o.traverse((c) => {
+if (c.userData.splat && c.userData.splat.cfg.lod === false) on = false;
+});
+return on;
 }
 _splatMaxPx() {
 if (this._splatMax) return this._splatMax;
@@ -107328,12 +104890,16 @@ max = 256;
 }
 return (this._splatMax = max);
 }
-_onSplatSorted(out) {
-const ix = this.geometry?.index;
+_onSplatSorted(out, limit) {
+const g = this.geometry;
+const ix = g?.index;
 if (!ix || ix.count !== out.length) return;
 this._splatSorter.recycle(ix.array);
 ix.array = out;
 ix.needsUpdate = true;
+const used = limit || out.length;
+g.setDrawRange(0, used);
+this._splatApplied = used / out.length;
 }
 _splatFrame(add) {
 const sh = this.shared;
@@ -107342,13 +104908,25 @@ r.getDrawingBufferSize(_px);
 sh.uPx.value.copy(_px);
 const u = sh.uSplat.value;
 if (u.x < 0.5) return false;
-u.y = Math.sqrt(Math.max(0.05, this.app.settings.point.size) / 3);
+const g = this.geometry;
+const n = u.w;
+let fraction = 1;
+this._lodTick = (this._lodTick || 0) + 1;
+if (this._lodTick % 30 === 1) this._lodOn = this._splatLod();
+if (n > 150000 && this._lodOn && !this.frozen) fraction = (this._splatBudget ||= new SplatBudget()).tick(performance.now(), true);
+else this._splatBudget?.reset();
+if (add) {
+const used = Math.max(1, Math.round(n * fraction));
+g.setDrawRange(0, used);
+this._splatApplied = used / n;
+}
+u.y = Math.sqrt(Math.max(0.05, this.app.settings.point.size) / 3 / Math.max(0.2, this._splatApplied ?? 1));
 u.z = this._splatMaxPx();
 if (!add && this.points && this._splatSorter) {
 const cam = this.app.viewport.camera;
 this.points.updateWorldMatrix(true, false);
 const e = _mv.multiplyMatrices(cam.matrixWorldInverse, this.points.matrixWorld).elements;
-this._splatSorter.want([e[2], e[6], e[10], e[14]]);
+this._splatSorter.want([e[2], e[6], e[10], e[14]], Math.round(n * fraction));
 }
 return true;
 }
@@ -111331,6 +108909,8 @@ const { FX_GROUP_NAMES, FX_ACTIONS, FX_LAYERS } = __req('src/effects/state/layer
 const { EXPERIMENT_IDS } = __req('src/effects/state/experiments.js');
 const { FX_PALETTES, BANDS, COLOR_BY_UI, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } = __req('src/effects/state/options.js');
 const { recDefaults, saveRecDefaults } = __req('src/effects/engine/recording.js');
+const { createSplatControls } = __req('src/ui/splat-controls.js');
+const { buildSplatGeometry } = __req('src/points/splat-tools.js');
 function worldCov(e, sp, i, out, o, fill) {
 const si = sp.idx[i];
 const c = sp.cov;
@@ -111363,7 +108943,20 @@ if (o.isPoints && !o.userData.helper && !o.userData.media && o.geometry.attribut
 return a;
 };
 const meshes = () => app.model.meshes().filter(shown);
-const fromClouds = (list, want) => {
+const fitSplats = (list, want) => {
+const avail = list.reduce((n, o) => n + (o.userData.splat ? o.userData.splat.available || o.geometry.attributes.position.count : o.geometry.attributes.position.count), 0);
+return list.map((o) => {
+const S = o.userData.splat;
+if (!S) return o;
+const mine = Math.max(1000, Math.min(S.available, Math.round((want * S.available) / Math.max(1, avail))));
+if (Math.abs(mine - S.shown) <= 0.02 * mine) return o;
+const proxy = Object.create(o);
+proxy.geometry = buildSplatGeometry(S, mine).g;
+return proxy;
+});
+};
+const fromClouds = (list0, want) => {
+const list = fitSplats(list0, want);
 const total = list.reduce((n, o) => n + o.geometry.attributes.position.count, 0);
 const n = Math.min(want, total);
 const step = total / n;
@@ -111739,7 +109332,10 @@ renderForms();
 syncAI();
 }
 };
+const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false });
 const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
+const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
+secSplatFx.el.hidden = true;
 const secMorph = section('Морфинг', { key: 'fx-morph' }, morphBox);
 const pickers = new Set();
 function levelMeter(L, onThr, onSave) {
@@ -112440,6 +110036,20 @@ sync();
 shapeBtns.set(g.id, b);
 shapeTiles.append(b);
 }
+const splatTile = h('button', { type: 'button', class: 'shape-tile', role: 'radio', 'data-shape': 'gsplat', 'data-tip': 'Гауссовы сплаты: мягкие пятна, как в скане' }, h('span', { class: 'shape-glyph' }), h('span', { class: 'shape-name' }, 'Сплаты'));
+splatTile.addEventListener('click', () => {
+st.look.glyph = 'off';
+splatFx.setView('splats');
+save();
+sync();
+});
+shapeTiles.prepend(splatTile);
+for (const [k, b] of shapeBtns) {
+if (k === 'gsplat') continue;
+b.addEventListener('click', () => {
+if (splatFx.targets().some((o) => o.userData.splat.cfg.view === 'splats')) splatFx.setView('points');
+});
+}
 const solidPick = colorField({ value: pset.solidColor, onInput: (v) => { pset.solidColor = v; }, onChange: () => app.saveSettings() });
 const solidRow = field('Свой цвет', solidPick.el);
 const anim = { format: 'gif', seconds: 4 };
@@ -112505,17 +110115,18 @@ const secLookShow = section('Отображение', { key: 'fx-look-show' }, h
 const secLookPerf = section('Производительность', { key: 'fx-look-perf', open: false }, autoQ.el, field('Лимит кадров', capSeg.el, { wide: true }), field('Движок отрисовки', backendSeg.el, { wide: true }), backendHint, fpsFx.el, perfHint);
 const secLookRec = section('Запись анимации', { key: 'fx-look-rec', open: false }, animTimelineOpenBtn, field('Формат', animFmt.el, { wide: true }), field('Длина', animSec.el), animBtn, animInfo);
 const secMedia = createMediaPanel(app, null, { fx: true }).section;
-const FX_TABS = [['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
+const FX_TABS = [['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secSplatFx, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
 const tabBar = h('div', { class: 'fx-tabs', role: 'tablist', 'aria-label': 'Разделы настроек' });
 let curTab = 'insp';
 try {
 curTab = localStorage.getItem('objglb.fx.tab') || 'insp';
 } catch (_) {}
 const tabBtns = new Map();
+let splatsNow = false;
 const showFxTab = (id) => {
 curTab = FX_TABS.some((t) => t[0] === id) ? id : 'insp';
 for (const [k, , , secs] of FX_TABS) {
-secs.forEach((sec) => (sec.el.hidden = k !== curTab));
+secs.forEach((sec) => (sec.el.hidden = k !== curTab || (sec === secSplatFx && !splatsNow)));
 tabBtns.get(k).setAttribute('aria-selected', String(k === curTab));
 }
 try {
@@ -114502,7 +112113,15 @@ attSw.set(pset.attenuate);
 solidPick.set(pset.solidColor);
 solidRow.hidden = st.look.colorBy !== 'solid';
 palettes.hidden = colorSource(st.look.colorBy) !== 'disp';
-shapeBtns.forEach((b, k) => b.setAttribute('aria-checked', String((st.look.glyph && st.look.glyph !== 'off') ? k === st.look.glyph : k === pset.shape)));
+const hasSplats = splatFx.refresh();
+if (hasSplats !== splatsNow) {
+splatsNow = hasSplats;
+showFxTab(curTab);
+}
+splatTile.hidden = !hasSplats;
+const gView = hasSplats && splatFx.targets().some((o) => o.userData.splat.cfg.view === 'splats');
+shapeBtns.forEach((b, k) => b.setAttribute('aria-checked', String(gView ? false : (st.look.glyph && st.look.glyph !== 'off') ? k === st.look.glyph : k === pset.shape)));
+splatTile.setAttribute('aria-checked', String(gView));
 shade.set(st.look.shade || 0);
 glow.set(st.look.glow);
 bright.set(st.look.bright);

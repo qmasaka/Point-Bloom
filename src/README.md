@@ -28,6 +28,7 @@ src/
     media-controller.js text-points.js splat-tools.js
     splat-view.js         гауссовы сплаты в редакторе: мягкие пятна вместо точек
     depth-sorter.js       сортировка от дальних к ближним в фоновом потоке (сплаты в редакторе и в эффектах)
+    splat-budget.js       сколько сплатов рисовать при движении камеры: по времени кадра, самые важные остаются
   animation/              анимация персонажа (скелет, клипы)
   io/                     ввод и вывод файлов
     importers.js          OBJ, GLB, FBX, STL, PLY и другие
@@ -38,6 +39,7 @@ src/
     mp4-muxer.js          упаковка закодированных кадров и звука в MP4
   ui/                     интерфейс
     ui.js ui-kit.js       основной интерфейс и набор компонентов
+    splat-controls.js     общие настройки сплатов (вид, сколько точек, прозрачные, глубина): вкладки «Сцена», «Точки» и «Эффекты»
     panels/               панели редактора (по файлу на панель)
     icons.js icons.generated.js  иконки (generated создаёт build.py)
     mobile.js device-card.js media-bar.js

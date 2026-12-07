@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { killSplats, reviveSplats, splatSrcOf, writeSplatColors } from './splat-tools.js';
 import { h, screenRect } from '../core/util.js';
 export class PointEditor {
 constructor(app) {
@@ -387,6 +388,13 @@ newAnim[k] = out;
 }
 }
 const removed = this.count;
+const splat = o.userData.splat ? o : null;
+let killed = null;
+if (splat) {
+const sel = [];
+for (let i = 0; i < n; i++) if (this.sel[i]) sel.push(i);
+killed = killSplats(splat, Uint32Array.from(sel));
+}
 const apply = (g, anim) => {
 o.geometry = g;
 o.userData.animPts = anim;
@@ -439,7 +447,9 @@ const target = j === 0 ? c.r : j === 1 ? c.g : c.b;
 after[k * 3 + j] = arr[i + j] * (1 - s) + target * s;
 }
 }
+const srcIds = o.userData.splat ? splatSrcOf(o, ids) : null;
 const write = (vals) => {
+if (srcIds) writeSplatColors(o, srcIds, vals);
 const a = o.geometry.attributes.color.array;
 for (let k = 0; k < ids.length; k++) for (let j = 0; j < 3; j++) a[ids[k] * 3 + j] = vals[k * 3 + j];
 o.geometry.attributes.color.needsUpdate = true;

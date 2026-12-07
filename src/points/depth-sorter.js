@@ -11,8 +11,8 @@ function makeSorter() {
 			depth = new Float32Array(n);
 			keys = new Uint16Array(n);
 		},
-		sort(row, out) {
-			const n = depth.length;
+		sort(row, out, limit) {
+			const n = Math.min(depth.length, limit > 0 ? limit : depth.length);
 			const a = row[0];
 			const b = row[1];
 			const c = row[2];
@@ -50,8 +50,8 @@ self.onmessage = (e) => {
 		return;
 	}
 	const out = d.out && d.out.length === d.n ? d.out : new self[d.type](d.n);
-	sorter.sort(d.row, out);
-	self.postMessage({ id: d.id, out }, [out.buffer]);
+	sorter.sort(d.row, out, d.limit);
+	self.postMessage({ id: d.id, out, limit: d.limit }, [out.buffer]);
 };`;
 	try {
 		const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
@@ -85,18 +85,20 @@ export class DepthSorter {
 		this.pending = false;
 		this.wanted = null;
 		this.lastRow = null;
+		this.lastLimit = 0;
 		this.spare = null;
 		if (this.worker) this.worker.postMessage({ centers: copy }, [copy.buffer]);
 		else this.local.load(copy);
 	}
 
-	want(row) {
+	want(row, limit = this.count) {
 		if (!this.count) return;
+		limit = Math.max(1, Math.min(this.count, Math.round(limit)));
 		const len = Math.hypot(row[0], row[1], row[2]) || 1;
 		const unit = [row[0] / len, row[1] / len, row[2] / len, row[3] / len];
 		const last = this.lastRow;
-		if (last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
-		this.wanted = { row, unit };
+		if (limit === this.lastLimit && last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
+		this.wanted = { row, unit, limit };
 		this._send();
 	}
 
@@ -106,24 +108,25 @@ export class DepthSorter {
 
 	_send() {
 		if (!this.wanted || this.pending) return;
-		const { row, unit } = this.wanted;
+		const { row, unit, limit } = this.wanted;
 		this.wanted = null;
 		this.lastRow = unit;
+		this.lastLimit = limit;
 		if (!this.worker) {
 			const out = this.spare || new this.Type(this.count);
 			this.spare = null;
-			this.onSorted(this.local.sort(row, out));
+			this.onSorted(this.local.sort(row, out, limit), limit);
 			return;
 		}
 		this.pending = true;
 		const out = this.spare;
 		this.spare = null;
-		this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name }, out ? [out.buffer] : []);
+		this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name, limit }, out ? [out.buffer] : []);
 	}
 
 	_done(d) {
 		this.pending = false;
-		if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out);
+		if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out, d.limit);
 		this._send();
 	}
 
