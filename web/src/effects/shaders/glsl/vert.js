@@ -1085,7 +1085,8 @@ void main() {
 		vec4 sca = texelFetch(uSplatTex, sst, 0);
 		vec4 scb = texelFetch(uSplatTex, sst + ivec2(1, 0), 0);
 		if (scb.w > 0.5) {
-			float sk = sMod * uSplat.y;
+			float eqf = clamp(pow(uLookP5.w / sqrt(max((sca.x + sca.w + scb.y) / 3.0, 1e-24)), uLookP5.y), 0.25, 4.0);
+			float sk = sMod * uSplat.y * eqf;
 			vec3 sr0 = vec3(sca.x, sca.y, sca.z) * (sk * sk);
 			vec3 sr1 = vec3(sca.y, sca.w, scb.x) * (sk * sk);
 			vec3 sr2 = vec3(sca.z, scb.x, scb.y) * (sk * sk);
@@ -1109,11 +1110,11 @@ void main() {
 			float qb = dot(t0, v1);
 			float qdet = qa * qd - qb * qb;
 			float qmid = 0.5 * (qa + qd);
-			float spw = min(4.0, log(max(min(scb.z * uLookP5.y, 0.99) * 40.0, 1e-4)) / uLookP5.z);
+			float spw = min(4.0, log(max(min(scb.z, 0.99) * 40.0, 1e-4)) / uLookP5.z);
 			float qside = 2.0 * sqrt(2.0 * max(spw, 0.2) * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
 			if (qdet > 0.0 && spw > 0.2) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
-				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z * uLookP5.y, 0.99));
+				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
 			}
 		}
 	}

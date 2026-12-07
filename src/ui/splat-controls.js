@@ -19,12 +19,13 @@ export function findSplats(app, selectedOnly) {
 	return out;
 }
 
-export function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true } = {}) {
+export function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true, size: withSize = true } = {}) {
 	const info = h('div', { class: 'field-hint' });
 	const count = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => apply({ count: v }), onChange: () => {} });
 	const minOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => apply({ minOp: v }) });
 	const depth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => apply({ depth: v }) });
-	const gain = slider({ noNorm: true, min: 0.3, max: 2.5, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ gain: v }) });
+	const eq = slider({ min: 0, max: 1, step: 0.05, value: 0, onInput: (v) => live({ eq: v }) });
+	const scale = slider({ noNorm: true, min: 0.3, max: 3, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ scale: v }) });
 	const soft = slider({ min: 0, max: 1, step: 0.05, value: 0.5, onInput: (v) => live({ soft: v }) });
 	const view = segmented({
 		label: viewTitle,
@@ -43,7 +44,8 @@ export function createSplatControls(app, { selectedOnly = true, viewTitle = 'П�
 		...(withView ? [field(viewTitle, view.el, { hint: 'Одинаково в редакторе и в режиме «Эффекты»' })] : []),
 		...(withCount ? [field('Сколько точек оставить', count.el, { hint: 'Детализация: чем меньше, тем быстрее' })] : []),
 		field('Отсечь прозрачные', minOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }),
-		field('Плотность сплатов', gain.el, { hint: 'Больше: пятна плотнее и непрозрачнее, меньше: призрачнее' }),
+		field('Выровнять размер', eq.el, { hint: 'Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются' }),
+		...(withSize ? [field('Размер сплатов', scale.el, { hint: 'Общий масштаб всех пятен' })] : []),
 		field('Мягкость краёв', soft.el, { hint: 'Мягче: размытые пятна, резче: чёткие мелкие детали' }),
 		...(withDepth ? [field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' })] : []),
 		lod.el
@@ -94,7 +96,8 @@ export function createSplatControls(app, { selectedOnly = true, viewTitle = 'П�
 		count.set(S.cfg.count);
 		minOp.set(S.cfg.minOp);
 		depth.set(S.cfg.depth);
-		gain.set(S.cfg.gain ?? 1);
+		eq.set(S.cfg.eq ?? 0);
+		scale.set(S.cfg.scale ?? 1);
 		soft.set(S.cfg.soft ?? 0.5);
 		view.set(S.cfg.view || 'points');
 		lod.set(S.cfg.lod !== false);

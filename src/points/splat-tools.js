@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 export function initSplat(pts, src) {
-	pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats', gain: 1, soft: 0.5 }, depthApplied: 1 };
+	pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats', eq: 0, scale: 1, soft: 0.5 }, depthApplied: 1 };
 	applySplat(pts);
 }
 

@@ -2612,7 +2612,8 @@ fn main_() {
 		var sca: vec4f = textureLoad(splatTex, sst, 0);
 		var scb: vec4f = textureLoad(splatTex, (sst + vec2i(1, 0)), 0);
 		if ((scb.w > 0.5)) {
-			var sk: f32 = (sMod * fr.uSplat.y);
+			var eqf: f32 = clamp(pow((fr.uLookP5.w / sqrt(max(((((sca.x + sca.w) + scb.y)) / 3.0), 1e-24))), fr.uLookP5.y), 0.25, 4.0);
+			var sk: f32 = ((sMod * fr.uSplat.y) * eqf);
 			var sr0: vec3f = (vec3f(sca.x, sca.y, sca.z) * ((sk * sk)));
 			var sr1: vec3f = (vec3f(sca.y, sca.w, scb.x) * ((sk * sk)));
 			var sr2: vec3f = (vec3f(sca.z, scb.x, scb.y) * ((sk * sk)));
@@ -2636,11 +2637,11 @@ fn main_() {
 			var qb: f32 = dot(t0, v1);
 			var qdet: f32 = ((qa * qd) - (qb * qb));
 			var qmid: f32 = (0.5 * ((qa + qd)));
-			var spw: f32 = min(4.0, (log(max((min((scb.z * fr.uLookP5.y), 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
+			var spw: f32 = min(4.0, (log(max((min(scb.z, 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
 			var qside: f32 = (2.0 * sqrt(((2.0 * max(spw, 0.2)) * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
 			if (((qdet > 0.0) && (spw > 0.2))) {
 				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
-				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min((scb.z * fr.uLookP5.y), 0.99));
+				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
 			}
 		}
 	}

@@ -443,7 +443,7 @@ export function createEffectsPanel(app, root, engine) {
 			syncAI();
 		}
 	};
-	const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false });
+	const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false, size: false });
 	const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
 	const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
 	secSplatFx.el.hidden = true;

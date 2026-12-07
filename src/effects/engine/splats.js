@@ -40,6 +40,13 @@ export class SplatPart {
 		g.setIndex(ix);
 		this._splatApplied = 1;
 		this._splatBudget?.reset();
+		{
+			const stepM = Math.max(1, Math.floor(n / 20000));
+			const sizes = [];
+			for (let i = 0; i < n; i += stepM) sizes.push(Math.sqrt(Math.max(0, (data[i * 8] + data[i * 8 + 3] + data[i * 8 + 5]) / 3)));
+			sizes.sort((a, b) => a - b);
+			this._splatMed = sizes[Math.floor(sizes.length / 2)] || 1e-3;
+		}
 		if (!this._splatSorter) this._splatSorter = new DepthSorter((out, limit) => this._onSplatSorted(out, limit), Uint32Array);
 		this._splatSorter.load(c.positions);
 	}
@@ -47,17 +54,17 @@ export class SplatPart {
 	_splatCfg() {
 		const o = this.app.viewport.root;
 		let lod = true;
-		let gain = 1;
+		let eq = 0;
 		let soft = 0.5;
 		o.traverse((c) => {
 			const S = c.userData.splat;
 			if (!S) return;
 			if (S.cfg.lod === false) lod = false;
-			gain = S.cfg.gain ?? 1;
+			eq = S.cfg.eq ?? 0;
 			soft = S.cfg.soft ?? 0.5;
 		});
 		this._lodOn = lod;
-		this._splatGain = gain;
+		this._splatEq = eq;
 		this._splatK = Math.pow(2, 1 - 2 * soft);
 	}
 

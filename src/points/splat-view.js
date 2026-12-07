@@ -14,6 +14,9 @@ uniform vec2 uViewport;
 uniform float uOpacity;
 uniform float uLod;
 uniform float uK;
+uniform float uEq;
+uniform float uMed;
+uniform float uScale;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -44,7 +47,8 @@ void main() {
 		float s = 1.0 / (viewCenter.z * viewCenter.z);
 		J = mat3(focal.x / viewCenter.z, 0.0, -(focal.x * viewCenter.x) * s, 0.0, focal.y / viewCenter.z, -(focal.y * viewCenter.y) * s, 0.0, 0.0, 0.0);
 	}
-	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * uLod;
+	float eqf = clamp(pow(uMed / sqrt(max((ca.x + ca.w + cb.y) / 3.0, 1e-24)), uEq), 0.25, 4.0);
+	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * (uLod * eqf * eqf * uScale);
 	mat3 W = transpose(mat3(modelViewMatrix));
 	mat3 T = W * J;
 	mat3 cov2 = transpose(T) * Vrk * T;
@@ -181,6 +185,14 @@ class SplatMesh {
 			covB[o + 1] = src.cov[v + 5];
 			covB[o + 2] = C ? toSrgb(C[g0 * 3]) * 65536 + toSrgb(C[g0 * 3 + 1]) * 256 + toSrgb(C[g0 * 3 + 2]) : 0xffffff;
 		}
+		const sample = [];
+		const stepS = Math.max(1, Math.floor(n / 20000));
+		for (let k = 0; k < n; k += stepS) {
+			const si = idx ? idx[k] : k;
+			sample.push(Math.sqrt(Math.max(0, (src.cov[si * 6] + src.cov[si * 6 + 3] + src.cov[si * 6 + 5]) / 3)));
+		}
+		sample.sort((a, b) => a - b);
+		this.median = sample[Math.floor(sample.length / 2)] || 1e-3;
 		this.disposeMesh();
 		const geo = new THREE.InstancedBufferGeometry();
 		geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
@@ -202,6 +214,9 @@ class SplatMesh {
 				uOpacity: { value: 1 },
 				uLod: { value: 1 },
 				uK: { value: 1 },
+				uEq: { value: 0 },
+				uMed: { value: 1 },
+				uScale: { value: 1 },
 			},
 			transparent: true,
 			depthWrite: false,
@@ -210,6 +225,7 @@ class SplatMesh {
 			side: THREE.DoubleSide,
 			toneMapped: false,
 		});
+		mat.uniforms.uMed.value = this.median;
 		mat.name = '__splats';
 		this.mesh = new THREE.Mesh(geo, mat);
 		this.mesh.name = '__splats';
@@ -237,7 +253,8 @@ class SplatMesh {
 		this.lastRow = row;
 		if (moved) this.lastMove = now;
 		const cfg = this.pts.userData.splat.cfg;
-		this.mesh.material.uniforms.uOpacity.value = cfg.gain ?? 1;
+		this.mesh.material.uniforms.uEq.value = cfg.eq ?? 0;
+		this.mesh.material.uniforms.uScale.value = (cfg.scale ?? 1) ** 2;
 		this.mesh.material.uniforms.uK.value = Math.pow(2, 1 - 2 * (cfg.soft ?? 0.5));
 		const auto = cfg.lod !== false;
 		const moving = auto && now - (this.lastMove || 0) < 220;

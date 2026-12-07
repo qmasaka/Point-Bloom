@@ -33203,7 +33203,7 @@ __def(__exports, 'splatColors', () => splatColors);
 __def(__exports, 'writeSplatColors', () => writeSplatColors);
 const THREE = __req('vendor/three/build/three.module.js');
 function initSplat(pts, src) {
-pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats', gain: 1, soft: 0.5 }, depthApplied: 1 };
+pts.userData.splat = { total: src.total, src, cfg: { count: src.pos.length / 3, minOp: 0.05, depth: 1, view: 'splats', eq: 0, scale: 1, soft: 0.5 }, depthApplied: 1 };
 applySplat(pts);
 }
 function translateSplat(pts, dx, dy, dz) {
@@ -35567,6 +35567,9 @@ uniform vec2 uViewport;
 uniform float uOpacity;
 uniform float uLod;
 uniform float uK;
+uniform float uEq;
+uniform float uMed;
+uniform float uScale;
 attribute float splatIndex;
 varying vec4 vColor;
 varying vec2 vPos;
@@ -35597,7 +35600,8 @@ void main() {
 		float s = 1.0 / (viewCenter.z * viewCenter.z);
 		J = mat3(focal.x / viewCenter.z, 0.0, -(focal.x * viewCenter.x) * s, 0.0, focal.y / viewCenter.z, -(focal.y * viewCenter.y) * s, 0.0, 0.0, 0.0);
 	}
-	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * uLod;
+	float eqf = clamp(pow(uMed / sqrt(max((ca.x + ca.w + cb.y) / 3.0, 1e-24)), uEq), 0.25, 4.0);
+	mat3 Vrk = mat3(ca.x, ca.y, ca.z, ca.y, ca.w, cb.x, ca.z, cb.x, cb.y) * (uLod * eqf * eqf * uScale);
 	mat3 W = transpose(mat3(modelViewMatrix));
 	mat3 T = W * J;
 	mat3 cov2 = transpose(T) * Vrk * T;
@@ -35727,6 +35731,14 @@ covB[o] = src.cov[v + 4];
 covB[o + 1] = src.cov[v + 5];
 covB[o + 2] = C ? toSrgb(C[g0 * 3]) * 65536 + toSrgb(C[g0 * 3 + 1]) * 256 + toSrgb(C[g0 * 3 + 2]) : 0xffffff;
 }
+const sample = [];
+const stepS = Math.max(1, Math.floor(n / 20000));
+for (let k = 0; k < n; k += stepS) {
+const si = idx ? idx[k] : k;
+sample.push(Math.sqrt(Math.max(0, (src.cov[si * 6] + src.cov[si * 6 + 3] + src.cov[si * 6 + 5]) / 3)));
+}
+sample.sort((a, b) => a - b);
+this.median = sample[Math.floor(sample.length / 2)] || 1e-3;
 this.disposeMesh();
 const geo = new THREE.InstancedBufferGeometry();
 geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0]), 3));
@@ -35748,6 +35760,9 @@ uViewport: { value: new THREE.Vector2(1, 1) },
 uOpacity: { value: 1 },
 uLod: { value: 1 },
 uK: { value: 1 },
+uEq: { value: 0 },
+uMed: { value: 1 },
+uScale: { value: 1 },
 },
 transparent: true,
 depthWrite: false,
@@ -35756,6 +35771,7 @@ blending: THREE.NormalBlending,
 side: THREE.DoubleSide,
 toneMapped: false,
 });
+mat.uniforms.uMed.value = this.median;
 mat.name = '__splats';
 this.mesh = new THREE.Mesh(geo, mat);
 this.mesh.name = '__splats';
@@ -35782,7 +35798,8 @@ const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) 
 this.lastRow = row;
 if (moved) this.lastMove = now;
 const cfg = this.pts.userData.splat.cfg;
-this.mesh.material.uniforms.uOpacity.value = cfg.gain ?? 1;
+this.mesh.material.uniforms.uEq.value = cfg.eq ?? 0;
+this.mesh.material.uniforms.uScale.value = (cfg.scale ?? 1) ** 2;
 this.mesh.material.uniforms.uK.value = Math.pow(2, 1 - 2 * (cfg.soft ?? 0.5));
 const auto = cfg.lod !== false;
 const moving = auto && now - (this.lastMove || 0) < 220;
@@ -41737,12 +41754,13 @@ if (o.isPoints && o.userData.splat && !o.userData.helper) out.push(o);
 });
 return out;
 }
-function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true } = {}) {
+function createSplatControls(app, { selectedOnly = true, viewTitle = 'Показывать как', count: withCount = true, view: withView = true, depth: withDepth = true, size: withSize = true } = {}) {
 const info = h('div', { class: 'field-hint' });
 const count = slider({ noNorm: true, log: true, min: 2000, max: 1500000, step: 1000, value: 200000, format: (v) => formatInt(v), onInput: (v) => apply({ count: v }), onChange: () => {} });
 const minOp = slider({ min: 0, max: 0.9, step: 0.01, value: 0.05, onInput: (v) => apply({ minOp: v }) });
 const depth = slider({ noNorm: true, min: 0.1, max: 4, step: 0.05, value: 1, digits: 2, onInput: (v) => apply({ depth: v }) });
-const gain = slider({ noNorm: true, min: 0.3, max: 2.5, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ gain: v }) });
+const eq = slider({ min: 0, max: 1, step: 0.05, value: 0, onInput: (v) => live({ eq: v }) });
+const scale = slider({ noNorm: true, min: 0.3, max: 3, step: 0.05, value: 1, digits: 2, unit: ' ×', onInput: (v) => live({ scale: v }) });
 const soft = slider({ min: 0, max: 1, step: 0.05, value: 0.5, onInput: (v) => live({ soft: v }) });
 const view = segmented({
 label: viewTitle,
@@ -41761,7 +41779,8 @@ info,
 ...(withView ? [field(viewTitle, view.el, { hint: 'Одинаково в редакторе и в режиме «Эффекты»' })] : []),
 ...(withCount ? [field('Сколько точек оставить', count.el, { hint: 'Детализация: чем меньше, тем быстрее' })] : []),
 field('Отсечь прозрачные', minOp.el, { hint: 'Убирает почти невидимые сплаты и «пыль» вокруг объекта' }),
-field('Плотность сплатов', gain.el, { hint: 'Больше: пятна плотнее и непрозрачнее, меньше: призрачнее' }),
+field('Выровнять размер', eq.el, { hint: 'Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются' }),
+...(withSize ? [field('Размер сплатов', scale.el, { hint: 'Общий масштаб всех пятен' })] : []),
 field('Мягкость краёв', soft.el, { hint: 'Мягче: размытые пятна, резче: чёткие мелкие детали' }),
 ...(withDepth ? [field('Глубина', depth.el, { hint: '1 это как посчитала нейросеть, больше растягивает сцену вглубь' })] : []),
 lod.el
@@ -41812,7 +41831,8 @@ count.setRange && count.setRange(2000, Math.max(2001, room));
 count.set(S.cfg.count);
 minOp.set(S.cfg.minOp);
 depth.set(S.cfg.depth);
-gain.set(S.cfg.gain ?? 1);
+eq.set(S.cfg.eq ?? 0);
+scale.set(S.cfg.scale ?? 1);
 soft.set(S.cfg.soft ?? 0.5);
 view.set(S.cfg.view || 'points');
 lod.set(S.cfg.lod !== false);
@@ -72236,7 +72256,8 @@ fn main_() {
 		var sca: vec4f = textureLoad(splatTex, sst, 0);
 		var scb: vec4f = textureLoad(splatTex, (sst + vec2i(1, 0)), 0);
 		if ((scb.w > 0.5)) {
-			var sk: f32 = (sMod * fr.uSplat.y);
+			var eqf: f32 = clamp(pow((fr.uLookP5.w / sqrt(max(((((sca.x + sca.w) + scb.y)) / 3.0), 1e-24))), fr.uLookP5.y), 0.25, 4.0);
+			var sk: f32 = ((sMod * fr.uSplat.y) * eqf);
 			var sr0: vec3f = (vec3f(sca.x, sca.y, sca.z) * ((sk * sk)));
 			var sr1: vec3f = (vec3f(sca.y, sca.w, scb.x) * ((sk * sk)));
 			var sr2: vec3f = (vec3f(sca.z, scb.x, scb.y) * ((sk * sk)));
@@ -72260,11 +72281,11 @@ fn main_() {
 			var qb: f32 = dot(t0, v1);
 			var qdet: f32 = ((qa * qd) - (qb * qb));
 			var qmid: f32 = (0.5 * ((qa + qd)));
-			var spw: f32 = min(4.0, (log(max((min((scb.z * fr.uLookP5.y), 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
+			var spw: f32 = min(4.0, (log(max((min(scb.z, 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
 			var qside: f32 = (2.0 * sqrt(((2.0 * max(spw, 0.2)) * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
 			if (((qdet > 0.0) && (spw > 0.2))) {
 				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
-				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min((scb.z * fr.uLookP5.y), 0.99));
+				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
 			}
 		}
 	}
@@ -87227,8 +87248,10 @@ __defs['src/i18n/more.js'] = function (__exports, __req) {
 __def(__exports, 'default', () => __default);
 const __default = {
 en: {
-"Плотность сплатов": "Splat density",
-"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "More: denser, more opaque blobs; less: ghostlier",
+"Выровнять размер": "Equalize size",
+"Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются": "More: all splats get nearly the same size, big blobs and fine dust move closer",
+"Размер сплатов": "Splat size",
+"Общий масштаб всех пятен": "Overall scale of all blobs",
 "Мягкость краёв": "Edge softness",
 "Мягче: размытые пятна, резче: чёткие мелкие детали": "Softer: blurry blobs; sharper: crisp fine detail",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Plain point cloud: shape, size and color like any other points",
@@ -88678,8 +88701,10 @@ en: {
 'Затухание упавших': 'Fade of fallen pieces',
 },
 uk: {
-"Плотность сплатов": "Щільність сплатів",
-"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Більше: плями щільніші й непрозоріші, менше: примарніше",
+"Выровнять размер": "Вирівняти розмір",
+"Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются": "Більше: усі сплати майже одного розміру, великі плями й дрібний пил зближуються",
+"Размер сплатов": "Розмір сплатів",
+"Общий масштаб всех пятен": "Загальний масштаб усіх плям",
 "Мягкость краёв": "М’якість країв",
 "Мягче: размытые пятна, резче: чёткие мелкие детали": "М’якше: розмиті плями, різкіше: чіткі дрібні деталі",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Звичайна хмара точок: форма, розмір і колір як у всіх точок",
@@ -90129,8 +90154,10 @@ uk: {
 'Затухание упавших': 'Згасання впалих',
 },
 es: {
-"Плотность сплатов": "Densidad de splats",
-"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Más: manchas más densas y opacas; menos: más fantasmales",
+"Выровнять размер": "Igualar tamaño",
+"Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются": "Más: todos los splats casi del mismo tamaño, las manchas grandes y el polvo fino se acercan",
+"Размер сплатов": "Tamaño de splats",
+"Общий масштаб всех пятен": "Escala general de todas las manchas",
 "Мягкость краёв": "Suavidad de bordes",
 "Мягче: размытые пятна, резче: чёткие мелкие детали": "Más suave: manchas difusas; más nítido: detalles finos definidos",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Nube de puntos normal: forma, tamaño y color como en cualquier punto",
@@ -91580,8 +91607,10 @@ es: {
 'Затухание упавших': 'Atenuación de los caídos',
 },
 de: {
-"Плотность сплатов": "Splat-Dichte",
-"Больше: пятна плотнее и непрозрачнее, меньше: призрачнее": "Mehr: dichtere, deckendere Flecken; weniger: geisterhafter",
+"Выровнять размер": "Größe angleichen",
+"Больше: все сплаты почти одного размера, крупные пятна и мелкая пыль сближаются": "Mehr: alle Splats fast gleich groß, große Flecken und feiner Staub nähern sich an",
+"Размер сплатов": "Splat-Größe",
+"Общий масштаб всех пятен": "Gesamtmaßstab aller Flecken",
 "Мягкость краёв": "Kantenweichheit",
 "Мягче: размытые пятна, резче: чёткие мелкие детали": "Weicher: verwischte Flecken; schärfer: klare feine Details",
 "Обычное облако точек: форма, размер и цвет как у всех точек": "Normale Punktwolke: Form, Größe und Farbe wie bei allen Punkten",
@@ -101873,7 +101902,8 @@ void main() {
 		vec4 sca = texelFetch(uSplatTex, sst, 0);
 		vec4 scb = texelFetch(uSplatTex, sst + ivec2(1, 0), 0);
 		if (scb.w > 0.5) {
-			float sk = sMod * uSplat.y;
+			float eqf = clamp(pow(uLookP5.w / sqrt(max((sca.x + sca.w + scb.y) / 3.0, 1e-24)), uLookP5.y), 0.25, 4.0);
+			float sk = sMod * uSplat.y * eqf;
 			vec3 sr0 = vec3(sca.x, sca.y, sca.z) * (sk * sk);
 			vec3 sr1 = vec3(sca.y, sca.w, scb.x) * (sk * sk);
 			vec3 sr2 = vec3(sca.z, scb.x, scb.y) * (sk * sk);
@@ -101897,11 +101927,11 @@ void main() {
 			float qb = dot(t0, v1);
 			float qdet = qa * qd - qb * qb;
 			float qmid = 0.5 * (qa + qd);
-			float spw = min(4.0, log(max(min(scb.z * uLookP5.y, 0.99) * 40.0, 1e-4)) / uLookP5.z);
+			float spw = min(4.0, log(max(min(scb.z, 0.99) * 40.0, 1e-4)) / uLookP5.z);
 			float qside = 2.0 * sqrt(2.0 * max(spw, 0.2) * (qmid + sqrt(max(0.0, qmid * qmid - qdet))));
 			if (qdet > 0.0 && spw > 0.2) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
-				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z * uLookP5.y, 0.99));
+				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
 			}
 		}
 	}
@@ -104096,10 +104126,10 @@ const cam = this.app.viewport.camera;
 const cv = box.c.clone().applyMatrix4(this.points.matrixWorld).applyMatrix4(cam.matrixWorldInverse);
 const sc = this.points.matrixWorld.getMaxScaleOnAxis();
 u.uLookP3.value.set(look.fog, -cv.z, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-u.uLookP5.value.set(box.r * sc, this._splatGain ?? 1, this._splatK ?? 1, 0);
+u.uLookP5.value.set(box.r * sc, this._splatEq ?? 0, this._splatK ?? 1, this._splatMed ?? 1);
 } else {
 u.uLookP3.value.set(0, 1, look.soft ?? 0, (look.rimOff ?? 0.7) * Math.min(1, (look.merge || 0) * 4));
-u.uLookP5.value.set(1, this._splatGain ?? 1, this._splatK ?? 1, 0);
+u.uLookP5.value.set(1, this._splatEq ?? 0, this._splatK ?? 1, this._splatMed ?? 1);
 }
 }
 u.uLookP4.value.set(look.spec || 0, look.rim || 0, look.pearl || 0, look.twinkle || 0);
@@ -104966,23 +104996,30 @@ ix.setUsage(THREE.DynamicDrawUsage);
 g.setIndex(ix);
 this._splatApplied = 1;
 this._splatBudget?.reset();
+{
+const stepM = Math.max(1, Math.floor(n / 20000));
+const sizes = [];
+for (let i = 0; i < n; i += stepM) sizes.push(Math.sqrt(Math.max(0, (data[i * 8] + data[i * 8 + 3] + data[i * 8 + 5]) / 3)));
+sizes.sort((a, b) => a - b);
+this._splatMed = sizes[Math.floor(sizes.length / 2)] || 1e-3;
+}
 if (!this._splatSorter) this._splatSorter = new DepthSorter((out, limit) => this._onSplatSorted(out, limit), Uint32Array);
 this._splatSorter.load(c.positions);
 }
 _splatCfg() {
 const o = this.app.viewport.root;
 let lod = true;
-let gain = 1;
+let eq = 0;
 let soft = 0.5;
 o.traverse((c) => {
 const S = c.userData.splat;
 if (!S) return;
 if (S.cfg.lod === false) lod = false;
-gain = S.cfg.gain ?? 1;
+eq = S.cfg.eq ?? 0;
 soft = S.cfg.soft ?? 0.5;
 });
 this._lodOn = lod;
-this._splatGain = gain;
+this._splatEq = eq;
 this._splatK = Math.pow(2, 1 - 2 * soft);
 }
 _splatMaxPx() {
@@ -109440,7 +109477,7 @@ renderForms();
 syncAI();
 }
 };
-const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false });
+const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false, size: false });
 const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
 const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
 secSplatFx.el.hidden = true;
