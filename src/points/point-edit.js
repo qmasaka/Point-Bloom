@@ -436,8 +436,24 @@ export class PointEditor {
 		app.history.push(
 			{
 				label: 'Удаление точек',
-				redo: () => apply(newG, newAnim),
-				undo: () => apply(oldG, oldAnim),
+				redo: () => {
+					if (killed) {
+						const S = splat.userData.splat;
+						for (const i of killed) S.src.dead[i] = 1;
+						S.available -= killed.length;
+						S.shown = newG.attributes.position.count;
+					}
+					apply(newG, newAnim);
+				},
+				undo: () => {
+					if (killed) {
+						reviveSplats(splat, killed);
+						const S = splat.userData.splat;
+						S.available += killed.length;
+						S.shown = oldG.attributes.position.count;
+					}
+					apply(oldG, oldAnim);
+				},
 			},
 			true
 		);

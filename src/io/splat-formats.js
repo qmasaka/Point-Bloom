@@ -61,6 +61,36 @@ function sampler(count) {
 	return { n, at: (k) => Math.min(count - 1, Math.floor(k * step)) };
 }
 
+function importantSampler(count, score) {
+	const B = 4096;
+	const hist = new Uint32Array(B);
+	const vals = new Float32Array(count);
+	let lo = Infinity;
+	let hi = -Infinity;
+	for (let i = 0; i < count; i++) {
+		const v = Math.log(Math.max(score(i), 1e-9));
+		vals[i] = v;
+		if (v < lo) lo = v;
+		if (v > hi) hi = v;
+	}
+	const k = (B - 1) / Math.max(1e-6, hi - lo);
+	for (let i = 0; i < count; i++) hist[Math.floor((vals[i] - lo) * k)]++;
+	let cut = B;
+	let acc = 0;
+	while (cut > 0 && acc + hist[cut - 1] <= MAX_SPLATS) acc += hist[--cut];
+	const pick = [];
+	for (let i = 0; i < count; i++) if (Math.floor((vals[i] - lo) * k) >= cut) pick.push(i);
+	const room = MAX_SPLATS - pick.length;
+	if (room > 0) {
+		const edge = [];
+		for (let i = 0; i < count; i++) if (Math.floor((vals[i] - lo) * k) === cut - 1) edge.push(i);
+		const step = edge.length / Math.max(1, room);
+		for (let j = 0; j < room && j * step < edge.length; j++) pick.push(edge[Math.floor(j * step)]);
+		pick.sort((a, b) => a - b);
+	}
+	return { n: pick.length, at: (j) => pick[j] };
+}
+
 function rawArrays(n, withNormals) {
 	return { n, pos: new Float32Array(n * 3), col: new Float32Array(n * 3), op: new Float32Array(n), rot: new Float32Array(n * 4), scale: new Float32Array(n * 3), nrm: withNormals ? new Float32Array(n * 3) : null, hasShape: true };
 }
@@ -72,9 +102,15 @@ export function parseSplatPLY(buf, name, isOwn) {
 	const P = V.map;
 	if (!P.f_dc_0 || !P.x) return null;
 	const rd = plyReader(buf, V);
-	const S = sampler(V.count);
 	const hasShape = !!(P.rot_0 && P.rot_1 && P.rot_2 && P.rot_3 && P.scale_0 && P.scale_1 && P.scale_2);
 	const hasNormal = !!(P.nx && P.ny && P.nz);
+	const opP = P.opacity || P.opacity_linear;
+	const opLinear = !P.opacity && !!P.opacity_linear;
+	const opAt = (i) => {
+		const v = rd(opP, i);
+		return opLinear ? Math.max(0, Math.min(1, v)) : 1 / (1 + Math.exp(-v));
+	};
+	const S = V.count > MAX_SPLATS && opP ? importantSampler(V.count, (i) => opAt(i) * (hasShape ? Math.exp((rd(P.scale_0, i) + rd(P.scale_1, i) + rd(P.scale_2, i)) / 3) : 1)) : sampler(V.count);
 	const R = rawArrays(S.n, hasNormal);
 	R.hasShape = hasShape;
 	for (let k = 0; k < S.n; k++) {
@@ -85,7 +121,7 @@ export function parseSplatPLY(buf, name, isOwn) {
 		R.col[k * 3] = 0.5 + SH0 * rd(P.f_dc_0, i);
 		R.col[k * 3 + 1] = 0.5 + SH0 * rd(P.f_dc_1, i);
 		R.col[k * 3 + 2] = 0.5 + SH0 * rd(P.f_dc_2, i);
-		R.op[k] = P.opacity ? 1 / (1 + Math.exp(-rd(P.opacity, i))) : 1;
+		R.op[k] = opP ? opAt(i) : 1;
 		if (hasShape) {
 			R.rot[k * 4] = rd(P.rot_0, i);
 			R.rot[k * 4 + 1] = rd(P.rot_1, i);
