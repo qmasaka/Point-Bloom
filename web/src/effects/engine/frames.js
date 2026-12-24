@@ -24,31 +24,51 @@ out.set(ctx.getImageData(0, 0, cols, rows).data);
 return out;
 };
 }
-async _capVideo() {
+async _capVideo(fr, slot = 'cap') {
 const src = this.pm.el.currentSrc || this.pm.el.src;
 const v = document.createElement('video');
 v.muted = true;
 v.playsInline = true;
 v.preload = 'auto';
-v.src = src;
+if (fr) fr[slot] = v;
+try {
 await new Promise((res, rej) => {
-v.onloadeddata = res;
-v.onerror = () => rej(new Error('не удалось открыть видео для съёмки кадров'));
-setTimeout(res, 8000);
+const done = (error) => {
+clearTimeout(timer);
+v.onloadeddata = v.onerror = v._capReady = null;
+if (error) rej(error);
+else res();
+};
+const timer = setTimeout(done, 8000);
+v.onloadeddata = v._capReady = () => done();
+v.onerror = () => done(new Error('не удалось открыть видео для съёмки кадров'));
+v.src = src;
 });
 return v;
+} catch (e) {
+if (fr) this._closeCap(fr, slot);
+else this._releaseCaptureVideo(v);
+throw e;
 }
-_seekTo(el, t) {
-return new Promise((res) => {
-if (Math.abs(el.currentTime - t) < 0.02 && el.readyState >= 2) return res();
+}
+_seekTo(el, t, exact = false) {
+return new Promise((res, rej) => {
+if (!el.seeking && Math.abs(el.currentTime - t) < (exact ? 1e-6 : 0.02) && el.readyState >= 2) return res();
 const done = () => {
 el.removeEventListener('seeked', done);
+if (el._capSeek === done) el._capSeek = null;
 clearTimeout(to);
 res();
 };
 const to = setTimeout(done, 900);
 el.addEventListener('seeked', done);
+el._capSeek = done;
+try {
 el.currentTime = t;
+} catch (e) {
+rej(e);
+done();
+}
 });
 }
 async captureFramesForExport(n, cols, rows, onProgress) {
@@ -64,8 +84,7 @@ onProgress && onProgress((k + 1) / n);
 }
 return out;
 } finally {
-cap.removeAttribute('src');
-cap.load();
+this._releaseCaptureVideo(cap);
 }
 }
 _capStatus(text) {
@@ -82,6 +101,7 @@ document.getElementById('viewport')?.append(this._capEl);
 this._capEl.textContent = text;
 }
 async _captureList(fr, list, onEach) {
+if (fr.dead) return false;
 const take = (fr.take ||= this._frameTaker(fr.cols, fr.rows, fr.cap));
 for (const k of list) {
 if (fr.dead) return false;
@@ -116,22 +136,37 @@ if (!batch || fr.dead || this._frameTex !== tex) return;
 tex.needsUpdate = true;
 batch = 0;
 };
-const ok = await this._captureList(fr, order, (k) => {
+try {
+await this._captureList(fr, order, (k) => {
 count++;
 tex.addLayerUpdate && tex.addLayerUpdate(k);
 if (++batch >= 6) flush();
 if (count % 4 === 0) this._capStatus(`Снимаю кадры: ${Math.round((count / fr.n) * 100)}%`);
 });
 flush();
-if (!fr.dead) this._capStatus('');
+} finally {
+if (!fr.dead && this._frames === fr) this._capStatus('');
 this._closeCap(fr);
 }
-_closeCap(fr) {
-if (!fr?.cap) return;
-fr.cap.removeAttribute('src');
-fr.cap.load();
-fr.cap = null;
-fr.take = null;
+}
+_releaseCaptureVideo(cap) {
+cap._capReady?.();
+cap._capSeek?.();
+cap.removeAttribute('src');
+cap.load();
+}
+_closeCap(fr, slot = 'cap') {
+const cap = fr?.[slot];
+if (!cap) return;
+fr[slot] = null;
+if (slot === 'cap') fr.take = null;
+this._releaseCaptureVideo(cap);
+}
+_cancelFrameCapture(fr) {
+if (!fr) return;
+fr.dead = true;
+this._closeCap(fr);
+this._closeCap(fr, 'depthCap');
 }
 _makeFrameTexture(data, cols, rows, n) {
 const tex = new THREE.DataArrayTexture(data, cols, rows, n);
@@ -158,7 +193,7 @@ if (!this._layoutAnim) u.uFr3.value.set(F.depth, this._layoutCur ?? 0, this._lay
 }
 async enableFrames() {
 if (this._framesBusy || !this.videoReady || !this.active) return;
-this._framesBusy = true;
+const build = this._framesBusy = {};
 const F = this._frP();
 try {
 this.app.ui.busy('Раскладываю видео на кадры', 0.05);
@@ -167,18 +202,17 @@ const aspect = (pm.el.videoWidth || 16) / (pm.el.videoHeight || 9);
 const dur = pm.el.duration || pm.duration || 1;
 const n = F.source === 'whole' && F.all === 'on' ? Math.max(4, Math.min(240, Math.round(dur * 24))) : Math.round(F.frames);
 const { cols, rows } = frameGrid(Math.max(300, F.budget / n), aspect);
-if (this._frames) {
-this._frames.dead = true;
-this._closeCap(this._frames);
-}
+this._cancelFrameCapture(this._frames);
+this._capStatus('');
 const per = cols * rows * 4;
 const data = new Uint8Array(per * n);
 const frames = Array.from({ length: n }, (_, k) => data.subarray(k * per, (k + 1) * per));
-const fr = { frames, cols, rows, aspect, last: this._time, n, dur, head: 0, gain: 1, ts: null, done: new Uint8Array(n), times: null, cap: null, take: null, dead: false, dAi: null, dOk: new Uint8Array(n), dSig: this._frDepthSig(), dJob: false, chrono: !!F.chrono, valid: 1 };
+const fr = build.frame = { frames, cols, rows, aspect, last: this._time, n, dur, head: 0, gain: 1, ts: null, done: new Uint8Array(n), times: null, cap: null, take: null, dead: false, dAi: null, dOk: new Uint8Array(n), dSig: this._frDepthSig(), dJob: false, chrono: !!F.chrono, valid: 1 };
 let refine = null;
 if (F.source === 'whole') {
 fr.times = Array.from({ length: n }, (_, k) => Math.min(Math.max(0.05, dur - 0.04), (k / Math.max(1, n - 1)) * dur));
-fr.cap = await this._capVideo();
+await this._capVideo(fr);
+if (fr.dead) return;
 let step = 1;
 while (step * 2 <= Math.max(1, n / 12)) step *= 2;
 const first = [];
@@ -225,26 +259,37 @@ fr.tNew = pm.el.currentTime || 0;
 }
 this._frameCloud = buildFrameBlock(frames.map(() => this._blankFrame(cols, rows)), cols, rows, aspect, F.layout, F.depth, true);
 this._framesOn = true;
+clearTimeout(this._relayT);
+this._layoutAnim = null;
 this._layoutCur = this._layoutId(F.layout);
 this.shared.uFr3.value.set(F.depth, this._layoutCur, this._layoutCur, 0);
 this.cache.clear();
 this.state.look.colorBy = 'model';
 this._keepVideo = F.source === 'live';
 await this.setSource('frames');
+if (fr.dead) return;
 this._frameUniforms();
 this.shared.uFr5.value.x = 0;
 this._framesFit();
-if (refine) this._refineFrames(fr, refine);
+if (refine?.length) {
+this._refineFrames(fr, refine).catch((e) => {
+if (!fr.dead) console.error(e);
+});
+} else this._closeCap(fr);
 } catch (e) {
+if (this._framesBusy !== build) return;
+this._cancelFrameCapture(build.frame);
 console.error(e);
 this.app.toast('Не удалось разложить видео на кадры: ' + (e.message || e), 'error');
 if (F.chrono) this.state.layers.chrono.on = false;
 else F.on = false;
 this.shared.uFr.value.x = 0;
 } finally {
+if (this._framesBusy === build) {
 this.app.ui.idle();
-this._framesBusy = false;
+this._framesBusy = null;
 this.emit();
+}
 }
 }
 _blankFrame(cols, rows) {
@@ -253,39 +298,56 @@ return (this._blank ||= new Uint8Array(cols * rows * 4));
 async disableFrames() {
 if (!this._framesOn || this._framesBusy) return;
 const fr = this._frames;
-if (fr) {
-fr.dead = true;
-this._closeCap(fr);
-}
-this._capStatus('');
 const g = this.geometry;
 if (fr && g && g.attributes.aColor && g.attributes.aColor.count === fr.cols * fr.rows * fr.n) {
 writeFrameColors(fr.frames, fr.cols, fr.rows, g.attributes.aColor.array, null, 4);
 g.attributes.aColorB.array.set(g.attributes.aColor.array);
 g.attributes.aColor.needsUpdate = g.attributes.aColorB.needsUpdate = true;
 }
+this._clearFrames();
+await this.setSource(this.pm.ready ? 'media' : this.hasModel ? 'model' : 'sphere');
+this.emit();
+}
+_clearFrames() {
+clearTimeout(this._framesT);
+clearTimeout(this._relayT);
+this._framesT = null;
+this._layoutAnim = null;
+this._cancelFrameCapture(this._framesBusy?.frame);
+this._cancelFrameCapture(this._frames);
+if (this._framesBusy) this.app.ui.idle();
+this._framesBusy = null;
+this._capStatus('');
 this._framesOn = false;
 this._keepVideo = false;
+if (this.shared) {
 this.shared.uFr.value.x = 0;
 this.shared.uFr8.value.x = 0;
 this.shared.uHero.value.w = 0;
-if (this.hero) this.hero.visible = false;
-if (this._chronoMoved && this.points) {
+}
+if (this.hero?.parent && this.hero.parent === this.points) {
+this.points.remove(this.hero);
+this.hero.geometry.dispose();
+this.hero.material.dispose();
+}
+this.hero = null;
+if ((this._chronoMoved || this._followed) && this.points) {
 this.points.position.set(0, 0, 0);
 this.points.updateMatrixWorld();
-this._chronoMoved = false;
 }
+this._chronoMoved = false;
+this._followed = false;
 this._frames = null;
 this._frameCloud = null;
 this._frameTex?.dispose();
-this._frameTex = null;
-await this.setSource(this.pm.ready ? 'media' : this.hasModel ? 'model' : 'sphere');
-this.emit();
+this._heroTex?.dispose();
+this._frameTex = this._heroTex = null;
 }
 rebuildFramesSoon() {
 clearTimeout(this._framesT);
 this._framesT = setTimeout(async () => {
-if (!this._framesOn || this._framesBusy) return;
+this._framesT = null;
+if (!this.active || !this._framesOn || this._framesBusy || !this._frP().on || !this.videoReady) return;
 this._framesOn = false;
 this.shared.uFr.value.x = 0;
 await this.enableFrames();
@@ -317,14 +379,15 @@ const fr = this._frames;
 if (!this._framesOn || !fr) return;
 const target = this._layoutId(F.layout);
 this.shared.uFr3.value.x = F.depth;
-if (target !== this._layoutCur && !this._layoutAnim) {
+if (this._layoutAnim) return;
+if (target !== this._layoutCur) {
 this._framesFit();
 this.shared.uFr3.value.z = target;
 this._layoutAnim = { t0: this._time, target };
 }
 clearTimeout(this._relayT);
 this._relayT = setTimeout(() => {
-if (!this._framesOn || !this._frames) return;
+if (!this._framesOn || this._frames !== fr) return;
 this._frameCloud = buildFrameBlock(fr.frames.map(() => this._blankFrame(fr.cols, fr.rows)), fr.cols, fr.rows, fr.aspect, F.layout, F.depth, true);
 const g = this.geometry;
 if (g && g.attributes.aOrigin && g.attributes.aOrigin.count === this._frameCloud.count && !this.morphing) {
@@ -345,8 +408,7 @@ if (!['off', 'peel', 'projector', 'trail'].includes(F.showMode)) F.showMode = 'o
 F.follow = 'off';
 }
 if (this._framesOn && !this._framesBusy && this._frames && !!this._frames.chrono !== !!F.chrono && F.on) {
-this.rebuildFramesSoon();
-return;
+if (!this._framesT) this.rebuildFramesSoon();
 }
 const wantOn = F.on && this.videoReady && this.state.source !== 'sphere';
 if (wantOn && !this._framesOn && !this._framesBusy) {
@@ -374,6 +436,7 @@ if (k >= 1) {
 this._layoutCur = an.target;
 u.uFr3.value.set(F.depth, an.target, an.target, 0);
 this._layoutAnim = null;
+if (this._layoutId(F.layout) !== this._layoutCur) this.relayoutFrames();
 }
 }
 const idx = F.chrono ? fr.n - 1 + Math.min(1, Math.max(0, (this._time - fr.last) / F.step)) : F.source === 'live' ? this._liveIdx(fr) : Math.max(0, Math.min(1, (this.pm.el.currentTime || 0) / Math.max(0.1, fr.dur))) * (fr.n - 1);
@@ -454,12 +517,13 @@ async _frDepthAI(fr) {
 fr.dJob = true;
 const per = fr.cols * fr.rows;
 const st = {};
-let cap = null;
+const alive = () => !fr.dead && this._frames === fr && this.active && this.state.layers.depth.on && this.state.layers.depth.src === 'ai';
 try {
 await this.depthAI.init();
-cap = await this._capVideo();
+if (!alive()) return;
+const cap = await this._capVideo(fr, 'depthCap');
+if (!alive()) return;
 fr.dAi ||= new Float32Array(fr.n * per);
-const alive = () => !fr.dead && this._frames === fr && this.active && this.state.layers.depth.on && this.state.layers.depth.src === 'ai';
 while (alive()) {
 const now = this.pm.el?.currentTime || 0;
 let best = -1;
@@ -501,14 +565,13 @@ tex.needsUpdate = true;
 this._depthEmit();
 }
 } catch (e) {
+if (alive()) {
 this._D.err = e.message || String(e);
 fr.dRetry = this._time + 5;
 this._depthEmit();
-} finally {
-if (cap) {
-cap.removeAttribute('src');
-cap.load();
 }
+} finally {
+this._closeCap(fr, 'depthCap');
 fr.dJob = false;
 }
 }
@@ -620,9 +683,9 @@ this._heroTex.minFilter = this._heroTex.magFilter = THREE.LinearFilter;
 this._heroTex.generateMipmaps = false;
 }
 u.uHeroTex.value = this._heroTex;
-u.uHero.value.set(cols, rows, count, 1);
-this.hero.visible = true;
 this.hero.material.blending = this.material.blending === THREE.CustomBlending ? THREE.NormalBlending : this.material.blending;
+this.hero.visible = this._gate('hero', true);
+u.uHero.value.set(cols, rows, count, this.hero.visible ? 1 : 0);
 }
 _framesFollow(F, fr) {
 const pts = this.points;

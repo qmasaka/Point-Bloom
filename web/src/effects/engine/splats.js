@@ -37,6 +37,7 @@ const ix = new THREE.BufferAttribute(order, 1);
 ix.setUsage(THREE.DynamicDrawUsage);
 g.setIndex(ix);
 this._splatApplied = 1;
+this._splatAdd = false;
 this._splatBudget?.reset();
 {
 const stepM = Math.max(1, Math.floor(n / 20000));
@@ -80,6 +81,11 @@ _onSplatSorted(out, limit) {
 const g = this.geometry;
 const ix = g?.index;
 if (!ix || ix.count !== out.length) return;
+if (this.state.look.blend === 'add') {
+this._splatSorter.recycle(out);
+this._splatSorter.lastRow = null;
+return;
+}
 this._splatSorter.recycle(ix.array);
 ix.array = out;
 ix.needsUpdate = true;
@@ -101,6 +107,15 @@ this._lodTick = (this._lodTick || 0) + 1;
 if (this._lodTick % 30 === 1) this._splatCfg();
 if (n > 150000 && this._lodOn && !this.frozen) fraction = (this._splatBudget ||= new SplatBudget()).tick(performance.now(), true);
 else this._splatBudget?.reset();
+if (add !== this._splatAdd) {
+this._splatAdd = add;
+if (this._splatSorter) this._splatSorter.lastRow = null;
+if (add && g.index) {
+const ix = g.index;
+for (let i = 0; i < ix.count; i++) ix.array[i] = i;
+ix.needsUpdate = true;
+}
+}
 if (add) {
 const used = Math.max(1, Math.round(n * fraction));
 g.setDrawRange(0, used);

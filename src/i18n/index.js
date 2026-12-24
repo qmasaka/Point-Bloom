@@ -10,6 +10,8 @@ const DICTS = { en: EN, uk: UK, es: ES, de: DE };
 for (const k of Object.keys(DICTS)) Object.assign(DICTS[k], MORE[k]);
 const SUPPORTED = ['ru', 'uk', 'es', 'de'];
 const CY = /[А-Яа-яЁё]/;
+const LETTER = /\p{L}/u;
+const CACHE_LIMIT = 5000;
 const ATTRS = ['title', 'aria-label', 'placeholder', 'alt', 'data-tip'];
 const RU_TITLE = 'Point Bloom: студия 3D-облаков точек';
 const RU_DESC = 'Превращайте 3D-модели, фото, видео и текст в живые облака точек. Добавляйте эффекты, правьте точки и экспортируйте в GLB, PLY или веб-страницу прямо в браузере.';
@@ -54,6 +56,10 @@ function build(code) {
 			const b = tx.split('{}');
 			if (a.length === b.length) a.forEach((x, i) => { const k = norm(x).replace(/ /g, ' ').trim(); if (k && CY.test(k) && !frag.has(k)) frag.set(k, norm(b[i]).replace(/ /g, ' ').trim()); });
 		}
+		const cut = [ru.indexOf(': '), tx.indexOf(': ')];
+		if (cut[0] > 0 && cut[1] > 0 && !/[<{]/.test(ru)) {
+			for (const [a, b] of [[ru.slice(0, cut[0]), tx.slice(0, cut[1])], [ru.slice(cut[0] + 2), tx.slice(cut[1] + 2)]]) if (!(a in D) && !frag.has(a)) frag.set(a, b);
+		}
 		if (/<|\{\}/.test(ru)) {
 			const a = ru.split(sp);
 			const b = tx.split(sp);
@@ -67,6 +73,22 @@ function build(code) {
 	return (built[code] = { D, tpl, frag, sub });
 }
 
+const PAIRS = [[/^([^()]+) \((.+)\)$/s, ' (', ')'], [/^([^:]+): (.+)$/s, ': ', '']];
+const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+const upperFirst = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function lookup(core, D, frag) {
+	if (D[core] !== undefined) return D[core];
+	if (frag.has(core)) return frag.get(core);
+	const low = lowerFirst(core);
+	const up = upperFirst(core);
+	if (D[low] !== undefined) return upperFirst(D[low]);
+	if (D[up] !== undefined) return lowerFirst(D[up]);
+	if (frag.has(low)) return upperFirst(frag.get(low));
+	if (frag.has(up)) return lowerFirst(frag.get(up));
+	return null;
+}
+
 export function tr(s) {
 	if (lang === 'ru' || typeof s !== 'string' || !CY.test(s)) return s;
 	const cache = (caches[lang] ||= new Map());
@@ -76,27 +98,12 @@ export function tr(s) {
 	const lead = s.match(/^\s*/)[0];
 	const trail = s.match(/\s*$/)[0];
 	const core = s.trim();
-	let out = null;
-	if (D[core] !== undefined) {
-		out = D[core];
-	} else if (frag.has(core)) {
-		out = frag.get(core);
-	} else {
-		const low = core.charAt(0).toLowerCase() + core.slice(1);
-		const up = core.charAt(0).toUpperCase() + core.slice(1);
-		if (D[low] !== undefined) {
-			const trLow = D[low];
-			out = trLow.charAt(0).toUpperCase() + trLow.slice(1);
-		} else if (D[up] !== undefined) {
-			const trUp = D[up];
-			out = trUp.charAt(0).toLowerCase() + trUp.slice(1);
-		} else if (frag.has(low)) {
-			const frLow = frag.get(low);
-			out = frLow.charAt(0).toUpperCase() + frLow.slice(1);
-		} else if (frag.has(up)) {
-			const frUp = frag.get(up);
-			out = frUp.charAt(0).toLowerCase() + frUp.slice(1);
-		}
+	let out = lookup(core, D, frag);
+	for (const [shape, open, close] of PAIRS) {
+		const pair = out === null && core.match(shape);
+		if (!pair) continue;
+		const parts = [pair[1], pair[2]].map((part) => lookup(part, D, frag));
+		if (!parts.includes(null)) out = parts[0] + open + parts[1] + close;
 	}
 	if (out === null) {
 		for (const t of tpl) {
@@ -116,7 +123,7 @@ export function tr(s) {
 			while ((i = r.indexOf(k, i)) >= 0) {
 				const before = r[i - 1];
 				const after = r[i + k.length];
-				if ((CY.test(k[0]) && CY.test(before || '')) || (CY.test(k[k.length - 1]) && CY.test(after || ''))) {
+				if ((CY.test(k[0]) && LETTER.test(before || '')) || (CY.test(k[k.length - 1]) && LETTER.test(after || ''))) {
 					i += k.length;
 					continue;
 				}
@@ -129,6 +136,7 @@ export function tr(s) {
 		out = r;
 	}
 	const res = lead + out + trail;
+	if (cache.size >= CACHE_LIMIT) cache.clear();
 	cache.set(s, res);
 	if (res.trim() === core || (lang !== 'uk' && CY.test(res))) missing.add(lang + ':' + core);
 	return res;
@@ -148,12 +156,19 @@ function textNode(n) {
 	n[ORIG_EN] = out;
 	if (out !== v) n.nodeValue = out;
 }
+export function readyText(s) {
+	const n = document.createTextNode(s);
+	n[ORIG] = n[ORIG_EN] = s;
+	return n;
+}
 function attrs(el) {
 	for (const a of ATTRS) {
 		const v = el.getAttribute && el.getAttribute(a);
 		if (!v || !CY.test(v)) continue;
+		if (el.__trAttrs && el.__trAttrs[a] === v) continue;
 		const out = tr(v);
 		(el.__ruAttrs ||= {})[a] = v;
+		(el.__trAttrs ||= {})[a] = out;
 		if (out !== v) el.setAttribute(a, out);
 	}
 }
@@ -178,14 +193,20 @@ function applyAll() {
 	let n = tw.currentNode;
 	while (n) {
 		if (n.nodeType === 3) {
-			if (n[ORIG] !== undefined) {
+			if (n[ORIG] !== undefined && n.nodeValue === n[ORIG_EN]) {
 				const out = tr(n[ORIG]);
 				n[ORIG_EN] = out;
 				if (n.nodeValue !== out) n.nodeValue = out;
 			} else if (CY.test(n.nodeValue) && !['SCRIPT', 'STYLE'].includes(n.parentNode && n.parentNode.tagName)) textNode(n);
 		} else if (n.nodeType === 1) {
-			if (n.__ruAttrs) for (const [a, v] of Object.entries(n.__ruAttrs)) n.setAttribute(a, tr(v));
-			else attrs(n);
+			if (n.__ruAttrs) {
+				for (const [a, v] of Object.entries(n.__ruAttrs)) {
+					if (n.getAttribute(a) !== n.__trAttrs[a]) continue;
+					n.__trAttrs[a] = tr(v);
+					n.setAttribute(a, n.__trAttrs[a]);
+				}
+			}
+			attrs(n);
 		}
 		n = tw.nextNode();
 	}

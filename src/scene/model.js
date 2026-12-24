@@ -16,9 +16,9 @@ export class Model {
 		return this.app.viewport.root;
 	}
 
-	renderables() {
+	renderables(from = [this.root]) {
 		const out = [];
-		this.root.traverse((o) => {
+		for (const top of from) top.traverse((o) => {
 			if (o.userData.helper) return;
 			if (o.isMesh || o.isPoints) out.push(o);
 		});
@@ -132,6 +132,10 @@ export class Model {
 		this.app.bus.emit('selection');
 	}
 
+	topSelection() {
+		return this.selection.filter((o) => !this.selection.some((p) => p !== o && this.isDescendant(o, p)));
+	}
+
 	setActiveMaterial(m) {
 		this.activeMaterial = m;
 		this.app.bus.emit('material');
@@ -180,9 +184,9 @@ export class Model {
 		tc.setScaleSnap(s.on ? s.scale : null);
 	}
 
-	stats(onlyVisible = true) {
+	stats(onlyVisible = true, from) {
 		let verts = 0, tris = 0, points = 0, objects = 0;
-		for (const o of this.renderables()) {
+		for (const o of this.renderables(from)) {
 			if (onlyVisible && !this.app.viewport.isVisibleInTree(o)) continue;
 			objects++;
 			const g = o.geometry;

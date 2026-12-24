@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+const SELECTION_BOUNDS_REST = 20;
 export class AnimController {
 constructor(app) {
 this.app = app;
@@ -138,6 +139,7 @@ this._emit();
 }
 pause() {
 this.playing = false;
+this.app.viewport.updateSelectionBox();
 this._emit();
 }
 toggle() {
@@ -197,7 +199,7 @@ this.playing = false;
 this._emit();
 }
 } else if (this.time < 0) this.time = this.loop ? d + (this.time % d) : 0;
-this.apply();
+this.apply(this.playing);
 this.app.viewport.invalidate();
 return true;
 }
@@ -213,7 +215,7 @@ o.geometry.boundingSphere = null;
 o.geometry.boundingBox = null;
 }
 }
-apply() {
+apply(playingFrame = false) {
 for (const m of this.models) {
 if (!m.action) continue;
 const clip = m.action.getClip();
@@ -235,8 +237,15 @@ m.joints.geometry.attributes.position.needsUpdate = true;
 }
 }
 this._movePoints();
-if (this.app.model?.selection?.length) this.app.viewport.updateSelectionBox();
-else this.app.viewport.invalidate();
+if (this.app.model?.selection?.length) {
+const now = performance.now();
+const preciseSkin = !playingFrame || now - (this._selectionBoundsAt ?? -Infinity) >= (this._selectionBoundsCost ?? 0) * SELECTION_BOUNDS_REST;
+this.app.viewport.updateSelectionBox(preciseSkin);
+if (preciseSkin) {
+this._selectionBoundsAt = now;
+this._selectionBoundsCost = performance.now() - now;
+}
+} else this.app.viewport.invalidate();
 this.version++;
 this.app.bus.emit('animpose');
 }

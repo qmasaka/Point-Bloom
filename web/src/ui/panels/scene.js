@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { h, fmt, formatInt, deg } from '../../core/util.js';
 import { icon } from '../icons.js';
-import { section, field, numberField, fxSlider as slider, button, iconButton, empty, switchRow } from '../ui-kit.js';
+import { section, field, numberField, fxSlider as slider, button, iconButton, empty } from '../ui-kit.js';
 import { triangleCount } from '../../core/geom.js';
 import { createSplatControls } from '../splat-controls.js';
 const compact = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'k' : String(n));
@@ -16,14 +16,7 @@ const showAll = iconButton({
 icon: 'eye',
 title: 'Показать все скрытые объекты',
 onClick: () => {
-let n = 0;
-model.root.traverse((o) => {
-if (!o.userData.helper && o !== model.root && !o.visible) {
-o.visible = true;
-n++;
-}
-});
-if (n) model.changed({ display: false });
+const n = ops.showAll();
 app.toast(n ? `Показано объектов: ${n}` : 'Скрытых объектов нет', 'info');
 },
 });
@@ -141,27 +134,31 @@ if (e.key === 'Enter') nameInput.blur();
 });
 const PERM = [2, 0, 1];
 const tf = { p: [], r: [], s: [] };
-const fromFields = (arr) => {
-const out = [0, 0, 0];
-arr.forEach((f, i) => (out[PERM[i]] = parseFloat(f.input.value) || 0));
-return out;
+const TRANSFORM_READ = {
+p: (o) => o.position.toArray(),
+r: (o) => [o.rotation.x, o.rotation.y, o.rotation.z].map(deg),
+s: (o) => o.scale.toArray(),
 };
-const apply = () => {
+const TRANSFORM_KEY = { p: 'position', r: 'rotation', s: 'scale' };
+const applyComponent = (kind, component, value) => {
 const o = model.selected;
 if (!o) return;
-ops.setTransform(o, { position: fromFields(tf.p), rotation: fromFields(tf.r), scale: fromFields(tf.s) });
+const next = TRANSFORM_READ[kind](o);
+next[component] = value;
+ops.setTransform(o, { [TRANSFORM_KEY[kind]]: next });
 };
-const mk = (arr, axis, step, cls, digits, min) => {
-const f = numberField({ value: 0, step, axis, digits, cls, min, onChange: () => apply() });
-arr.push(f);
+const mk = (kind, axis, step, cls, digits, min) => {
+const component = PERM[tf[kind].length];
+const f = numberField({ value: 0, step, axis, digits, cls, min, onChange: (v) => applyComponent(kind, component, v) });
+tf[kind].push(f);
 return f.el;
 };
 const xform = h(
 'div',
 { class: 'xform' },
-h('div', { class: 'xform-row' }, h('span', {}, 'Положение'), mk(tf.p, 'X', 0.1, 'ax-x', 5), mk(tf.p, 'Y', 0.1, 'ax-y', 5), mk(tf.p, 'Z', 0.1, 'ax-z', 5)),
-h('div', { class: 'xform-row' }, h('span', {}, 'Поворот °'), mk(tf.r, 'X', 1, 'ax-x', 3), mk(tf.r, 'Y', 1, 'ax-y', 3), mk(tf.r, 'Z', 1, 'ax-z', 3)),
-h('div', { class: 'xform-row' }, h('span', {}, 'Масштаб'), mk(tf.s, 'X', 0.05, 'ax-x', 4, 1e-6), mk(tf.s, 'Y', 0.05, 'ax-y', 4, 1e-6), mk(tf.s, 'Z', 0.05, 'ax-z', 4, 1e-6))
+h('div', { class: 'xform-row' }, h('span', {}, 'Положение'), mk('p', 'X', 0.1, 'ax-x', 5), mk('p', 'Y', 0.1, 'ax-y', 5), mk('p', 'Z', 0.1, 'ax-z', 5)),
+h('div', { class: 'xform-row' }, h('span', {}, 'Поворот °'), mk('r', 'X', 1, 'ax-x', 3), mk('r', 'Y', 1, 'ax-y', 3), mk('r', 'Z', 1, 'ax-z', 3)),
+h('div', { class: 'xform-row' }, h('span', {}, 'Масштаб'), mk('s', 'X', 0.05, 'ax-x', 4, 1e-6), mk('s', 'Y', 0.05, 'ax-y', 4, 1e-6), mk('s', 'Z', 0.05, 'ax-z', 4, 1e-6))
 );
 const dims = h('div', { class: 'dims' }, h('span', {}, 'Размер'), h('b', { id: 'dimsVal' }, ''));
 const noSel = empty('Ничего не выбрано', 'Кликните по модели в сцене или выберите её в списке');
@@ -173,23 +170,24 @@ noSel.hidden = !!o;
 objBody.hidden = !o;
 if (!o) return;
 nameInput.value = o.name || '';
-const pos = o.position.toArray();
-const e = o.rotation;
-const rot = [e.x, e.y, e.z];
-const sc = o.scale.toArray();
-for (let i = 0; i < 3; i++) {
-tf.p[i].set(pos[PERM[i]]);
-tf.r[i].set(deg(rot[PERM[i]]));
-tf.s[i].set(sc[PERM[i]]);
+for (const kind of Object.keys(tf)) {
+const now = TRANSFORM_READ[kind](o);
+tf[kind].forEach((f, i) => f.set(now[PERM[i]]));
 }
 const b = app.viewport.getBounds(o);
 const s = b.getSize(new THREE.Vector3());
 root.querySelector('#dimsVal').textContent = b.isEmpty() ? 'нет геометрии' : `${fmt(s.z, 3)} × ${fmt(s.x, 3)} × ${fmt(s.y, 3)}`;
 }
 const need = [];
-const tbtn = (label, iconName, fn, title, variant = 'secondary') => {
-const b = button({ label, icon: iconName, variant, onClick: fn, title, size: 16 });
+const meshOnly = [];
+const tbtn = (label, iconName, fn, title, cls = '') => {
+const b = button({ label, icon: iconName, onClick: fn, title, size: 16, cls });
 need.push(b);
+return b;
+};
+const meshBtn = (...args) => {
+const b = tbtn(...args);
+meshOnly.push(b);
 return b;
 };
 const smooth = { angle: 60 };
@@ -217,24 +215,23 @@ h(
 'div',
 { class: 'tool-grid' },
 tbtn('Ось в центр', 'crosshair-simple', () => ops.centerOrigin(), 'Перенести ось объекта в центр его геометрии'),
-tbtn('На пол', 'align-bottom-simple', () => ops.toGround(), 'Опустить объект так, чтобы он стоял на плоскости Y = 0'),
+tbtn('На пол', 'align-bottom-simple', () => ops.toGround(), 'Опустить объект так, чтобы он стоял на плоскости Z = 0'),
 tbtn('Применить масштаб', 'check', () => ops.applyTransform(), 'Запечь трансформацию в вершины, масштаб станет 1'),
-tbtn('Склеить вершины', 'arrows-merge', () => ops.weld(), 'Объединить одинаковые вершины: меньше размер файла'),
-tbtn('Вывернуть нормали', 'arrows-vertical', () => ops.flipNormals(), 'Вывернуть грани и нормали наизнанку'),
-tbtn('Плоское затенение', 'square-half', () => ops.flat(), 'Пересчитать нормали по граням'),
-tbtn('Перевернуть UV', 'repeat', () => ops.flipUV(), 'Отразить UV по вертикали (V → 1 − V)'),
+meshBtn('Склеить вершины', 'arrows-merge', () => ops.weld(), 'Объединить одинаковые вершины: меньше размер файла'),
+meshBtn('Вывернуть нормали', 'arrows-vertical', () => ops.flipNormals(), 'Вывернуть грани и нормали наизнанку'),
+meshBtn('Плоское затенение', 'square-half', () => ops.flat(), 'Пересчитать нормали по граням'),
+meshBtn('Перевернуть UV', 'repeat', () => ops.flipUV(), 'Отразить UV по вертикали (V → 1 − V)'),
 tbtn('Дублировать', 'copy', () => ops.duplicateSelected(), 'Создать копию (Shift+D)')
 )
 );
 const meshBody = h('div', { class: 'sec-body', style: { padding: 0 } },
 field('Сглаживание', angleSlider.el, {}),
-tbtn('Сгладить нормали', 'circle-half', () => ops.smooth(smooth.angle), 'Авто-сглаживание нормалей по углу', 'secondary'),
+tbtn('Сгладить нормали', 'circle-half', () => ops.smooth(smooth.angle), 'Авто-сглаживание нормалей по углу', 'btn-block'),
 field('Оставить граней', simplifySlider.el),
 simplifyHint,
-tbtn('Упростить сетку', 'arrows-in-simple', () => ops.simplify(simplify.keep), 'Уменьшить число граней (децимация) с сохранением формы и UV', 'secondary'),
+tbtn('Упростить сетку', 'arrows-in-simple', () => ops.simplify(simplify.keep), 'Уменьшить число граней (децимация) с сохранением формы и UV', 'btn-block'),
 field('Отразить', mirrorRow)
 );
-for (const b of need.slice(-3)) b.classList.add('btn-block');
 const splatCtl = createSplatControls(app);
 const secSplat = section('Сплаты', { key: 'splat' }, splatCtl.el);
 function refreshSplat() {
@@ -243,16 +240,12 @@ secSplat.el.hidden = !splatCtl.refresh();
 const secTools = section('Правка', { key: 'tools' }, toolsBody);
 const secMesh = section('Сетка и нормали', { key: 'mesh', open: false }, meshBody);
 root.append(secObjects.el, secObject.el, secSplat.el, secTools.el, secMesh.el);
-const MESH_ONLY = ['Склеить вершины', 'Вывернуть нормали', 'Плоское затенение', 'Перевернуть UV'];
 const syncEnabled = () => {
 const sel = model.selected;
 const has = !!sel;
 for (const b of need) b.disabled = !has;
 const hasMesh = !!sel && (sel.isMesh || model.meshesOf(sel).length > 0);
-for (const b of need) {
-const label = b.querySelector('.btn-label')?.textContent;
-if (MESH_ONLY.includes(label)) b.hidden = has && !hasMesh;
-}
+for (const b of meshOnly) b.hidden = has && !hasMesh;
 secMesh.el.hidden = has && !hasMesh;
 };
 const refreshAll = () => {

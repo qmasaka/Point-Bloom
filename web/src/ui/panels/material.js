@@ -17,6 +17,7 @@ app.viewport.invalidate();
 const commit = () => {
 touch();
 app.display.apply();
+app.recordMaterials();
 app.bus.emit('geometry');
 };
 const matSelect = select({ options: [{ value: '', label: '' }], value: '', onChange: (v) => model.setActiveMaterial(model.materials()[parseInt(v, 10)]) });
@@ -26,10 +27,12 @@ const slotsBox = h('div', { class: 'sec-body', style: { padding: 0 } });
 const slotRefs = new Map();
 const pickFor = (slotKey) => {
 const input = h('input', { type: 'file', accept: 'image/*,.tga', hidden: true });
+const target = mat();
+input.addEventListener('cancel', () => input.remove());
 input.addEventListener('change', async () => {
 const f = input.files && input.files[0];
 input.remove();
-if (f) await assignTextureFiles(app, [f], mat(), { forceSlot: slotKey });
+if (f) await assignTextureFiles(app, [f], target, { forceSlot: slotKey });
 });
 document.body.append(input);
 input.click();
@@ -40,7 +43,6 @@ e.stopPropagation();
 pickFor(s.key);
 } });
 const mainLabel = s.label.replace(/\s*\(.*\)$/, '');
-const techLabel = (s.label.match(/\((.*)\)/) || [])[1] || '';
 const nameEl = h('div', { class: 'slot-name' }, mainLabel);
 const fileEl = h('div', { class: 'slot-file' });
 const clear = iconButton({
@@ -51,26 +53,9 @@ onClick: (e) => {
 e.stopPropagation();
 const m = mat();
 if (!m || !m[s.key]) return;
-const old = m[s.key];
 m[s.key] = null;
 m.needsUpdate = true;
-app.history.push(
-{
-label: 'Убрать текстуру',
-redo: () => {
-m[s.key] = null;
-m.needsUpdate = true;
-app.afterMaterialChange();
-},
-undo: () => {
-m[s.key] = old;
-m.needsUpdate = true;
-app.afterMaterialChange();
-},
-},
-false
-);
-app.afterMaterialChange();
+app.afterMaterialChange({ label: 'Убрать текстуру' });
 },
 });
 const el = h('div', { class: 'slot', dataset: { slot: s.key } }, thumb, h('div', { class: 'slot-info' }, nameEl, fileEl), h('div', { class: 'slot-actions' }, clear));
@@ -130,11 +115,11 @@ t.matrixAutoUpdate = true;
 commit();
 }
 const color = colorField({ value: '#ffffff', onInput: (v) => { const m = mat(); if (m) { m.color.set(v); touch(); } }, onChange: commit });
-const rough = slider({ value: 0.8, onInput: (v) => { const m = mat(); if (m) { m.roughness = v; touch(); } } });
-const metal = slider({ value: 0, onInput: (v) => { const m = mat(); if (m) { m.metalness = v; touch(); } } });
+const rough = slider({ value: 0.8, onInput: (v) => { const m = mat(); if (m) { m.roughness = v; touch(); } }, onChange: commit });
+const metal = slider({ value: 0, onInput: (v) => { const m = mat(); if (m) { m.metalness = v; touch(); } }, onChange: commit });
 const emissive = colorField({ value: '#000000', onInput: (v) => { const m = mat(); if (m) { m.emissive.set(v); touch(); } }, onChange: commit });
-const emissiveI = slider({ min: 0, max: 5, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { m.emissiveIntensity = v; touch(); } } });
-const alphaMode = segmented({ options: [{ value: 'opaque', label: 'Нет' }, { value: 'mask', label: 'Вырез' }, { value: 'blend', label: 'Плавная' }], value: 'opaque', onChange: (v) => {
+const emissiveI = slider({ min: 0, max: 5, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { m.emissiveIntensity = v; touch(); } }, onChange: commit });
+const alphaMode = segmented({ cls: 'seg-tight', options: [{ value: 'opaque', label: 'Нет' }, { value: 'mask', label: 'Вырез' }, { value: 'blend', label: 'Плавная' }], value: 'opaque', onChange: (v) => {
 const m = mat();
 if (!m) return;
 const op = m.opacity;
@@ -143,10 +128,10 @@ if (v === 'blend' && op >= 1) m.opacity = 0.7;
 commit();
 refresh();
 } });
-const opacity = slider({ value: 1, onInput: (v) => { const m = mat(); if (m) { m.opacity = v; touch(); } }, onChange: refreshSoft });
-const cutoff = slider({ value: 0.5, onInput: (v) => { const m = mat(); if (m) { m.alphaTest = Math.max(v, 0.001); touch(); } } });
-const normalStr = slider({ min: 0, max: 3, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { const s = m.normalScale.y < 0 ? -1 : 1; m.normalScale.set(v, v * s); touch(); } } });
-const aoStr = slider({ min: 0, max: 2, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { m.aoMapIntensity = v; touch(); } } });
+const opacity = slider({ value: 1, onInput: (v) => { const m = mat(); if (m) { m.opacity = v; touch(); } }, onChange: commit });
+const cutoff = slider({ value: 0.5, onInput: (v) => { const m = mat(); if (m) { m.alphaTest = Math.max(v, 0.001); touch(); } }, onChange: commit });
+const normalStr = slider({ min: 0, max: 3, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { const s = m.normalScale.y < 0 ? -1 : 1; m.normalScale.set(v, v * s); touch(); } }, onChange: commit });
+const aoStr = slider({ min: 0, max: 2, step: 0.05, value: 1, onInput: (v) => { const m = mat(); if (m) { m.aoMapIntensity = v; touch(); } }, onChange: commit });
 const doubleSide = switchRow('Двусторонний', { onChange: (v) => { const m = mat(); if (m) { m.side = v ? THREE.DoubleSide : THREE.FrontSide; commit(); } } }, 'Рисовать и обратную сторону граней');
 const rowOpacity = field('Непрозрачность', opacity.el);
 const rowCutoff = field('Порог выреза', cutoff.el);
@@ -181,7 +166,10 @@ drawUVLayout(uvCanvas, mesh ? mesh.geometry : null, m);
 const noMat = empty('Нет материалов', 'Откройте модель или перетащите её сюда');
 const wrap = h('div', {}, secPick.el, secSlots.el, secTex.el, secParams.el, secUV.el);
 root.append(noMat, wrap);
-function refreshSoft() {
+function countUsers() {
+const users = new Map();
+for (const mesh of model.meshes()) for (const x of new Set([].concat(app.display.getOriginal(mesh)))) users.set(x, (users.get(x) || 0) + 1);
+return users;
 }
 function refresh() {
 const mats = model.materials();
@@ -193,12 +181,15 @@ if (!m || !mats.includes(m)) {
 m = mats[0];
 model.activeMaterial = m;
 }
+if (root.hidden) return;
 const idx = mats.indexOf(m);
+const users = countUsers();
 matSelect.setOptions(
-mats.map((x, i) => ({ value: i, label: x.name || 'Материал ' + (i + 1), sub: `Объектов: ${model.usersOf(x).length}` })),
+mats.map((x, i) => ({ value: i, label: x.name || 'Материал ' + (i + 1), sub: `Объектов: ${users.get(x) || 0}` })),
 idx
 );
-usage.textContent = `Используется у объектов: ${model.usersOf(m).length}. Изменения затронут все они.`;
+usage.textContent = `Используется у объектов: ${users.get(m) || 0}. Изменения затронут все они.`;
+const shown = m.userData._fade || m;
 for (const s of SLOTS) {
 const r = slotRefs.get(s.key);
 const t = m[s.key];
@@ -237,9 +228,9 @@ rough.set(m.roughness);
 metal.set(m.metalness);
 emissive.set('#' + m.emissive.getHexString());
 emissiveI.set(m.emissiveIntensity);
-const am = getAlphaMode(m);
+const am = getAlphaMode({ alphaTest: m.alphaTest, transparent: shown.transparent, opacity: shown.opacity });
 alphaMode.set(am);
-opacity.set(m.opacity);
+opacity.set(shown.opacity);
 cutoff.set(m.alphaTest || 0.5);
 rowOpacity.hidden = am !== 'blend';
 rowCutoff.hidden = am !== 'mask';

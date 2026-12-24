@@ -12,6 +12,7 @@ export const DEFAULTS = {
 	nav: { leftOrbit: true, trackpad: false, zoomToCursor: true, invertZoom: false, autoPersp: true, ortho: false },
 	snap: { on: false, move: 0.1, rotate: 15, scale: 0.1 },
 	space: 'world',
+	text: { text: 'Привет', family: 'Geist', weight: 700, italic: false, count: 40000, depth: 0.15, fill: 'fill', color: '#ffffff', colorMode: 'solid' },
 	importOpts: { weld: true, centerOrigin: true },
 	exportOpts: {
 		format: 'glb',

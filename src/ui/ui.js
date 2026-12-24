@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { h, $, $$, extOf, formatInt, downloadBlob, placeAbove, screenRect } from '../core/util.js';
+import { h, $, $$, extOf, formatInt, placeAbove, screenRect } from '../core/util.js';
 import { icon, hydrateIcons, iconsReady } from './icons.js';
 import { initFloatingPanels } from '../effects/ui/fx-float.js';
 import { segmented, switchRow, button } from './ui-kit.js';
@@ -16,9 +16,10 @@ import { createMediaBar } from './media-bar.js';
 import { EffectsEngine } from '../effects/engine/index.js';
 import { createEffectsPanel, makeModelProvider } from '../effects/ui/panel-effects.js';
 import { importFiles, assignTextureFiles, ACCEPT_ALL, MODEL_FORMATS, IMAGE_EXT } from '../io/importers.js';
-import { BACKGROUNDS } from '../scene/viewport.js';
 import { pickBackendKind, prewarmEffects } from '../effects/render/select.js';
+import { readyText } from '../i18n/index.js';
 
+const CUT_LABELS = '.field-label, .seg-label, .btn-label, .fx-layer-title, .slot-name, .slot-file';
 const TOAST_ICON = { ok: 'check-circle', warn: 'warning', error: 'warning-circle', info: 'info' };
 
 const uiZoom = () => parseFloat(document.documentElement.style.zoom) || 1;
@@ -279,7 +280,10 @@ export class UI {
 		const open = force !== undefined ? force : pop.hidden;
 		const wasOpen = !pop.hidden;
 		pop.hidden = !open;
-		if (open && !wasOpen) this.holdPlayback('export');
+		if (open && !wasOpen) {
+			this.exportPanel.refresh();
+			this.holdPlayback('export');
+		}
 		else if (!open && wasOpen) this.releasePlayback('export');
 		$('#btnExport').setAttribute('aria-expanded', String(open));
 	}
@@ -309,14 +313,6 @@ export class UI {
 		if (was.anim) this.app.anim.play();
 		if (was.fx) this.effectsEngine.animPlay();
 		if (was.media) this.app.media.pm.play();
-	}
-
-	exportNow() {
-		if (!this.app.viewport.root.children.some((c) => !c.userData.helper)) {
-			this.toast('Сцена пуста: сначала откройте модель', 'warn');
-			return;
-		}
-		this.exportPanel.run();
 	}
 
 	refreshHistory() {
@@ -376,7 +372,7 @@ export class UI {
 		const pop = $('#overlayPop');
 		const rows = [
 			['grid', 'Сетка', 'Плоскость пола и шаг сетки'],
-			['axes', 'Оси координат', 'Красная линия X, синяя Z'],
+			['axes', 'Оси координат', 'Красная линия X, зелёная Y'],
 			['wire', 'Каркас поверх', 'Рёбра поверх любого режима'],
 			['faces', 'Ориентация граней', 'Синий: лицо, красный: изнанка'],
 			['bbox', 'Рамка выделения', 'Габаритный бокс выбранного объекта'],
@@ -396,8 +392,10 @@ export class UI {
 			for (const k of Object.keys(this._ovRows)) this._ovRows[k].set(s.overlays[k]);
 		});
 		const close = () => {
+			const wasOpen = !pop.hidden;
 			pop.hidden = true;
 			btn.setAttribute('aria-expanded', 'false');
+			return wasOpen;
 		};
 		$('#viewport').append(pop);
 		btn.addEventListener('click', (e) => {
@@ -435,12 +433,11 @@ export class UI {
 		$('#btnOrtho').dataset.tip = app.nav.ortho ? 'Сейчас: ортогональная. Включить перспективу (5)' : 'Сейчас: перспектива. Включить ортогональную (5)';
 	}
 
-	rebuildSettingsPanels() {
-		const app = this.app;
-		for (const [name, make, prop] of [['view', createViewPanel, 'viewPanel'], ['points', createPointsPanel, 'pointsPanel'], ['media', createMediaPanel, 'mediaPanel']]) {
-			this.tabs[name].replaceChildren();
-			this[prop] = make(app, this.tabs[name]);
-		}
+	syncSettingsPanels() {
+		this.viewPanel.sync();
+		this.pointsPanel.refresh();
+		this.mediaPanel.sync();
+		this.refreshFps();
 	}
 
 	buildSidebar() {
@@ -558,9 +555,26 @@ export class UI {
 		if (ws.classList.contains('sidebar-hidden')) this.toggleSidebar(false);
 	}
 
-	async setWorkspace(ws) {
-		if (this._locked && ws !== 'edit') return;
-		if (ws === this.workspace) return;
+	setWorkspace(ws) {
+		if (this._locked && ws !== 'edit') return Promise.resolve();
+		this._wantedWorkspace = ws;
+		if (!this._switching) {
+			this._switching = this.followWantedWorkspace().finally(() => {
+				this._switching = null;
+			});
+		}
+		return this._switching;
+	}
+
+	async followWantedWorkspace() {
+		while (this._wantedWorkspace !== this.workspace) {
+			const ws = this._wantedWorkspace;
+			await this.switchWorkspace(ws);
+			if (this.workspace !== ws && this._wantedWorkspace === ws) this._wantedWorkspace = this.workspace;
+		}
+	}
+
+	async switchWorkspace(ws) {
 		if (ws !== 'edit') this.app.pointEdit && this.app.pointEdit.setActive(false);
 		const fxPanel = $('#panel-effects');
 		const vpEl = $('#viewport');
@@ -757,15 +771,18 @@ export class UI {
 			tip.classList.remove('is-on');
 			tip.hidden = true;
 		};
-		const show = (el) => {
-			const text = el.dataset.tip;
+		const cutLabel = (target) => {
+			const label = target.closest(CUT_LABELS) || target.closest('.field-cap, .seg-btn, .btn, .slot-info')?.querySelector(CUT_LABELS);
+			return label && label.scrollWidth > label.clientWidth + 1 ? label : null;
+		};
+		const show = (el, text) => {
 			if (!text) return;
 			tip.textContent = '';
 			const m = text.match(/^(.*?)\s*\(([^()]{1,18})\)\s*$/);
 			const looksKey = m && /^(Ctrl|Cmd|Shift|Alt|Esc|Home|Пробел|Space|Enter|Tab|[A-Za-zА-Яа-я0-9?]\b)/.test(m[2]);
 			if (looksKey) {
-				tip.append(h('span', { class: 'tip-text' }, m[1]), ...m[2].split('+').map((k) => h('kbd', { class: 'tip-key' }, k.trim())));
-			} else tip.append(h('span', { class: 'tip-text' }, text));
+				tip.append(h('span', { class: 'tip-text' }, readyText(m[1])), ...m[2].split('+').map((k) => h('kbd', { class: 'tip-key' }, readyText(k.trim()))));
+			} else tip.append(h('span', { class: 'tip-text' }, readyText(text)));
 			tip.hidden = false;
 			const z = uiZoom();
 			const br = screenRect(el);
@@ -801,16 +818,17 @@ export class UI {
 			requestAnimationFrame(() => tip.classList.add('is-on'));
 		};
 		document.addEventListener('pointerover', (e) => {
-			const el = e.target.closest && e.target.closest('[data-tip]');
+			if (!e.target.closest) return;
+			const tipped = e.target.closest('[data-tip]');
+			const quiet = tipped && this.workspace !== 'fx' && !tipped.matches('.btn-tool, .dock-btn, .btn-icon, .sw, .shape-tile') && (tipped.textContent || '').trim().length > 0;
+			const el = tipped && !quiet ? tipped : cutLabel(e.target);
 			if (!el || el === current) return;
-			const iconOnly = el.matches('.btn-tool, .dock-btn, .btn-icon, .sw, .shape-tile');
-			if (this.workspace !== 'fx' && !iconOnly && (el.textContent || '').trim().length > 0) return;
 			hide();
 			current = el;
-			timer = setTimeout(() => show(el), Number(el.dataset.tipDelay) || (this.workspace === 'fx' ? 450 : 750));
+			timer = setTimeout(() => show(el, el === tipped ? el.dataset.tip : el.textContent.trim()), Number(el.dataset.tipDelay) || (this.workspace === 'fx' ? 450 : 750));
 		});
 		document.addEventListener('pointerout', (e) => {
-			if (current && !current.contains(e.relatedTarget)) hide();
+			if (current && !current.contains(e.relatedTarget) && !(e.relatedTarget && cutLabel(e.relatedTarget) === current)) hide();
 		});
 		document.addEventListener('pointerdown', hide, true);
 		document.addEventListener('scroll', hide, true);
@@ -868,19 +886,34 @@ export class UI {
 		}, 260);
 	}
 
+	openDialog(onClosed, build) {
+		const dlg = this.dialog;
+		this._dialogClosed?.();
+		if (dlg.open) dlg.close();
+		dlg.textContent = '';
+		dlg.onclick = null;
+		this._dialogClosed = () => {
+			this._dialogClosed = null;
+			onClosed();
+		};
+		dlg.onclose = () => {
+			if (!dlg.open) this._dialogClosed?.();
+		};
+		build(dlg);
+		dlg.showModal();
+	}
+
 	choose({ title, text, buttons }) {
 		return new Promise((resolve) => {
-			const dlg = this.dialog;
-			dlg.textContent = '';
 			const done = (v) => {
-				dlg.close();
 				resolve(v);
+				this.dialog.close();
 			};
 			const actions = h('div', { class: 'dlg-actions' }, ...buttons.map((b) => button({ label: b.label, variant: b.variant || 'secondary', icon: b.icon, onClick: () => done(b.value) })));
-			dlg.append(h('div', { class: 'dlg-inner' }, h('h2', {}, title), h('p', {}, text), actions));
-			this.releasePlayback('help');
-			dlg.onclose = () => resolve(null);
-			dlg.showModal();
+			this.openDialog(
+				() => resolve(null),
+				(dlg) => dlg.append(h('div', { class: 'dlg-inner' }, h('h2', {}, title), h('p', {}, text), actions))
+			);
 		});
 	}
 
@@ -888,13 +921,8 @@ export class UI {
 		const combo = (s) => h('span', { class: 'kd-combo' }, ...s.split(/\+(?=.)/).flatMap((k, i) => (i ? [h('i', {}, '+'), h('kbd', {}, k)] : [h('kbd', {}, k)])));
 		const row = (label, ...variants) => h('div', { class: 'kd-row' }, h('span', { class: 'kd-label' }, label), h('span', { class: 'kd-keys' }, ...variants.flatMap((v, i) => (i ? [h('em', {}, 'или'), combo(v)] : [combo(v)]))));
 		const group = (title, icn, ...rows) => h('section', { class: 'kd-group' + (title === 'Таймлайн анимации' ? ' kd-wide' : '') }, h('h3', {}, h('span', { class: 'kd-ic', html: icon(icn, 15) }), title), ...rows);
-		const dlg = this.dialog;
-		dlg.textContent = '';
-		const xBtn = h('button', { type: 'button', class: 'kd-x btn btn-icon', 'aria-label': 'Закрыть', 'data-tip': 'Закрыть (Esc)', onclick: () => dlg.close(), html: icon('x', 18) });
-		dlg.onclick = (e) => {
-			if (e.target === dlg) dlg.close();
-		};
-		dlg.append(
+		const xBtn = h('button', { type: 'button', class: 'kd-x btn btn-icon', 'aria-label': 'Закрыть', 'data-tip': 'Закрыть (Esc)', onclick: () => this.dialog.close(), html: icon('x', 18) });
+		const content = (
 			h('div', { class: 'dlg-inner kd-inner' },
 				h('header', { class: 'kd-head' }, h('h2', {}, 'Горячие клавиши'), xBtn),
 				h('div', { class: 'kd-grid' },
@@ -959,12 +987,16 @@ export class UI {
 				)
 			)
 		);
-		this.holdPlayback('help');
-		dlg.onclose = () => {
-			dlg.onclick = null;
-			this.releasePlayback('help');
-		};
-		dlg.showModal();
+		this.openDialog(
+			() => this.releasePlayback('help'),
+			(dlg) => {
+				dlg.onclick = (e) => {
+					if (e.target === dlg) dlg.close();
+				};
+				dlg.append(content);
+				this.holdPlayback('help');
+			}
+		);
 	}
 
 	buildDragDrop() {
@@ -1001,6 +1033,7 @@ export class UI {
 
 	async openMedia(file, { add = false } = {}) {
 		this.busy('Читаю файл', 0.3);
+		const job = (this._mediaJob = {});
 		try {
 			const mc = this.app.media;
 			if (this.workspace === 'fx' && mc.pm.ready) {
@@ -1009,16 +1042,16 @@ export class UI {
 					return;
 				}
 				const id = await mc.addExtra(file);
+				if (!id) return;
 				await this.effectsEngine.addMediaForm(id, { go: !add });
 				if (add) this.toast('Добавлено в список форм: перейти к нему можно во вкладке «Форма»', 'ok');
 				return;
 			}
-			await mc.load(file);
-			this.showTab('media');
+			if (await mc.load(file)) this.showTab('media');
 		} catch (e) {
 			this.toast(e.message || 'Не удалось открыть файл', 'error');
 		} finally {
-			this.idle();
+			if (this._mediaJob === job) this.idle();
 		}
 	}
 
@@ -1087,6 +1120,7 @@ export class UI {
 			} catch (e) {
 				for (const o of app.model.holdNew || []) o.visible = true;
 				app.model.holdNew = null;
+				app.model.changed({ display: false });
 				throw e;
 			}
 			const held = app.model.holdNew || [];
@@ -1094,6 +1128,7 @@ export class UI {
 			const fresh = app.viewport.root.children.filter((c) => !before.has(c) && !c.userData.helper);
 			this.fadePrepare(fresh);
 			for (const o of held) o.visible = true;
+			if (held.length) app.model.changed({ display: false });
 			await this.warmUp();
 			this.idle();
 			this._importing = false;
@@ -1173,6 +1208,7 @@ export class UI {
 					m.needsUpdate = true;
 					delete m.userData._fade;
 				}
+				this.materialPanel.refresh();
 			}
 			vp.invalidate();
 			if (t < 1) requestAnimationFrame(step);
@@ -1189,7 +1225,7 @@ export class UI {
 				const ab = app.anim.animatedBounds();
 				if (!ab.isEmpty()) app.nav.frameBox(ab, true, true);
 			}
-			const st = app.model.stats();
+			const st = app.model.stats(true, r.objects);
 			this.toast(st.tris ? `Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris)}` : `Загружено: ${r.models.join(', ')}. Точек: ${formatInt(st.points || 0)}`, 'ok');
 			const hasTex = app.model.materials().some((m) => m.map);
 			if (!hasTex && st.tris) {
@@ -1223,7 +1259,8 @@ export class UI {
 				const animOn = $('#app').classList.contains('fx-anim-active');
 				const bar = this.mediaBar;
 				const videoOn = bar && !bar.el.hidden;
-				if (!(videoOn || fx)) return;
+				const rigged = !fx && app.anim.has;
+				if (!(videoOn || fx || rigged)) return;
 				if (t && t !== document.body && t.blur) t.blur();
 				e.preventDefault();
 				e.stopImmediatePropagation();
@@ -1232,6 +1269,7 @@ export class UI {
 					if (eng.animPlaying) eng.animPause();
 					else if (!eng.animPlay()) this.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
 				} else if (videoOn) bar.toggle();
+				else if (rigged) app.anim.toggle();
 				else eng.toggle().catch(() => {});
 			},
 			true
@@ -1263,9 +1301,10 @@ export class UI {
 				this.toggleExportPop();
 				return;
 			}
+			const editing = this.workspace !== 'fx';
 			if (mod && code === 'KeyD') {
 				e.preventDefault();
-				app.ops.duplicateSelected();
+				if (editing) app.ops.duplicateSelected();
 				return;
 			}
 			if (mod && (code === 'Equal' || code === 'NumpadAdd' || e.key === '+' || e.key === '=')) {
@@ -1283,22 +1322,19 @@ export class UI {
 				this.resetUiScale?.();
 				return;
 			}
-			if (mod) return;
 
 			const numView = { Numpad1: 'front', Numpad3: 'right', Numpad7: 'top' };
 			const altView = { Digit1: 'front', Digit3: 'right', Digit7: 'top' };
-			const view = numView[code] || (e.altKey && altView[code]);
+			const view = numView[code] || (e.altKey && !mod && altView[code]);
 			if (view) {
 				e.preventDefault();
-				nav.setView(view, e.ctrlKey || e.shiftKey && code.startsWith('Numpad'));
+				nav.setView(view, mod || e.shiftKey);
 				return;
 			}
-			if (e.altKey && code === 'KeyH') {
+			if (mod) return;
+			if (e.altKey && code === 'KeyH' && editing) {
 				e.preventDefault();
-				app.model.root.traverse((o) => {
-					if (!o.userData.helper && !o.visible && o !== app.model.root) o.visible = true;
-				});
-				app.model.changed({ display: false });
+				app.ops.showAll();
 				return;
 			}
 			if (e.altKey) return;
@@ -1321,9 +1357,26 @@ export class UI {
 					return nav.orbitStep(0, Math.PI / 12);
 				case 'NumpadDecimal':
 				case 'KeyF':
-					return nav.frameSelected();
+					return editing ? nav.frameSelected() : nav.frameAll();
 				case 'Home':
 					return nav.frameAll();
+				case 'KeyO':
+					return this.openFiles('auto');
+				case 'KeyE':
+					return this.setWorkspace(editing ? 'fx' : 'edit');
+				case 'Escape':
+					return editing ? this.escapeEditor() : this.escapeEffects();
+				case 'F1':
+					e.preventDefault();
+					return this.showHelp();
+				default:
+			}
+			if (e.key === '?' || (e.shiftKey && code === 'Slash')) {
+				e.preventDefault();
+				return this.showHelp();
+			}
+			if (!editing) return;
+			switch (code) {
 				case 'KeyQ':
 					return app.model.setTool('select');
 				case 'KeyB':
@@ -1340,21 +1393,6 @@ export class UI {
 					return this.toggleSnap();
 				case 'KeyL':
 					return this.toggleSpace();
-				case 'KeyO':
-					return this.openFiles('auto');
-				case 'KeyE':
-					if (!mod) {
-						this.setWorkspace(this.workspace === 'fx' ? 'edit' : 'fx');
-						return;
-					}
-					break;
-				case 'Space':
-					if (this.workspace === 'fx' && !$('#app').classList.contains('fx-anim-active')) {
-						e.preventDefault();
-						this.effectsEngine.toggle().catch(() => {});
-						return;
-					}
-					break;
 				case 'KeyH':
 					if (app.model.selected) app.ops.setVisible(app.model.selected, !app.model.selected.visible);
 					return;
@@ -1380,34 +1418,28 @@ export class UI {
 					app.setDisplay(modeKeys[(i + 1) % modeKeys.length]);
 					return;
 				}
-				case 'Escape':
-					if (this.workspace === 'fx' && this.exitFxFocus && document.getElementById('app').classList.contains('fx-focus')) {
-						this.exitFxFocus();
-						return;
-					}
-					if (this.workspace === 'fx') {
-						this.setWorkspace('edit');
-						return;
-					}
-					if (this.exportPop && !this.exportPop.hidden) {
-						this.toggleExportPop(false);
-						return;
-					}
-					this.closeOverlayPop && this.closeOverlayPop();
-					if (app.model.selected) app.model.select(null);
-					return;
-				case 'F1':
-					e.preventDefault();
-					return this.showHelp();
 				default:
-			}
-			if (e.key === '?' || (e.shiftKey && code === 'Slash')) {
-				e.preventDefault();
-				return this.showHelp();
 			}
 			const dm = /^Digit([1-6])$/.exec(code);
 			if (dm) app.setDisplay(modeKeys[parseInt(dm[1], 10) - 1]);
 		});
+	}
+
+	closeExportPop() {
+		if (this.exportPop.hidden) return false;
+		this.toggleExportPop(false);
+		return true;
+	}
+
+	escapeEditor() {
+		if (this.closeExportPop() || this.closeOverlayPop()) return;
+		if (this.app.model.selected) this.app.model.select(null);
+	}
+
+	escapeEffects() {
+		if ($('#app').classList.contains('fx-focus')) return this.exitFxFocus();
+		if (this.closeExportPop() || this.effectsPanel.dismissTop()) return;
+		this.setWorkspace('edit');
 	}
 }
 

@@ -6,6 +6,7 @@ constructor(renderer) {
 this.renderer = renderer;
 this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 this.quadGeo = new THREE.PlaneGeometry(2, 2);
+this.bufferSize = new THREE.Vector2();
 this.width = 0;
 this.height = 0;
 const gl = renderer.getContext();
@@ -55,6 +56,7 @@ uAberration: { value: 0.0 },
 uSat: { value: 1.0 },
 uMerge: { value: 0.0 },
 uMergeR: { value: 0.4 },
+uSplatAlpha: { value: 0 },
 uRes: { value: new THREE.Vector2(1, 1) },
 },
 vertexShader: `
@@ -72,17 +74,23 @@ transparent: true,
 this.outMesh = new THREE.Mesh(this.quadGeo, this.outMat);
 this.quadScene = new THREE.Scene();
 this.hasHistory = false;
+this.rewarm = () => {
+this.hasHistory = this.moshHist = false;
+this.warm();
+};
 }
 warm() {
 const r = this.renderer;
+r.domElement.addEventListener('webglcontextrestored', this.rewarm);
 const prev = r.getRenderTarget();
 const mats = new Set();
 try {
-for (const [mat, rt] of [[this.fbMat, this.rtPong], [this.outMat, null]]) {
+for (const [mat, rt] of [[this.fbMat, this.rtPong], [this.outMat, null], [this.mvMat, this.rtPong], [this.moshMat, this.rtPong]]) {
 const sc = new THREE.Scene();
 sc.add(new THREE.Mesh(this.quadGeo, mat));
 r.setRenderTarget(rt);
-r.compile(sc, this.quadCam).forEach((m) => mats.add(m));
+const compiled = r.compile(sc, this.quadCam);
+if (mat === this.fbMat || mat === this.outMat) compiled.forEach((m) => mats.add(m));
 }
 } catch (e) {
 return Promise.resolve();
@@ -260,9 +268,9 @@ this.rtSceneB = t;
 this.moshHist = true;
 return this.rtMoshA.texture;
 }
-setSize(w, h, dpr = 1) {
-const rw = Math.max(1, Math.round(w * dpr));
-const rh = Math.max(1, Math.round(h * dpr));
+setSize(w, h) {
+const rw = Math.max(1, w);
+const rh = Math.max(1, h);
 if (rw === this.width && rh === this.height) return;
 this.width = rw;
 this.height = rh;
@@ -278,19 +286,19 @@ this.moshHist = false;
 this.outMat.uniforms.uRes.value.set(rw, rh);
 this.hasHistory = false;
 }
-render(scene, camera, feedbackCfg, bloomVal, abVal, mosh, forceBuffer, grade = null) {
+render(scene, camera, feedbackCfg, bloomVal, abVal, mosh, forceBuffer, grade = null, splatAlpha = false) {
 const r = this.renderer;
-const dom = r.domElement;
-const dpr = r.getPixelRatio();
-this.setSize(dom.clientWidth, dom.clientHeight, dpr);
+r.getDrawingBufferSize(this.bufferSize);
+this.setSize(this.bufferSize.x, this.bufferSize.y);
 const useFb = feedbackCfg && feedbackCfg.on && feedbackCfg.amount > 0.01;
 const useBloom = bloomVal > 0.01;
 const useAb = abVal > 0.01;
-const useMosh = !!(mosh && mosh.on);
+const useMosh = !!(mosh?.on && r.properties.get(this.mvMat).currentProgram?.isReady() && r.properties.get(this.moshMat).currentProgram?.isReady());
 if ((!forceBuffer && !useFb && !useBloom && !useAb && !useMosh) || this._disabled) {
 r.setRenderTarget(null);
 r.render(scene, camera);
 this.hasHistory = false;
+this.moshHist = false;
 return;
 }
 try {
@@ -342,6 +350,7 @@ this.outMat.uniforms.uAberration.value = abVal;
 this.outMat.uniforms.uSat.value = grade?.sat ?? 1;
 this.outMat.uniforms.uMerge.value = grade?.merge || 0;
 this.outMat.uniforms.uMergeR.value = grade?.mergeR ?? 0.4;
+this.outMat.uniforms.uSplatAlpha.value = splatAlpha ? 1 : 0;
 this.quadScene.clear();
 this.quadScene.add(this.outMesh);
 r.setRenderTarget(null);
@@ -359,6 +368,7 @@ r.render(scene, camera);
 }
 }
 dispose() {
+this.renderer.domElement.removeEventListener('webglcontextrestored', this.rewarm);
 for (const k of ['rtScene', 'rtSceneB', 'rtPing', 'rtPong', 'rtMoshA', 'rtMoshB', 'rtMvA', 'rtMvB']) if (this[k]) this[k].dispose();
 this.mvMat.dispose();
 this.moshMat.dispose();

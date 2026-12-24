@@ -32,6 +32,11 @@ d[p * 4 + 3] = 1;
 }
 this.pieceTex.needsUpdate = true;
 }
+_releaseCharSync() {
+if (!this._charSync) return;
+this._charSync = false;
+this.app.anim.playing = this._charWas;
+}
 _loop() {
 const tick = (now) => {
 if (!this.active) return;
@@ -58,8 +63,7 @@ if (this.animPlaying) {
 try {
 this._animStep(dt);
 } catch (e) {
-this.animPlaying = false;
-this.animRec = false;
+this.animPause();
 this.app.toast('Анимация остановлена: ' + (e.message || e), 'error');
 }
 }
@@ -83,6 +87,7 @@ this.points.updateMatrixWorld();
 }
 const u = this.shared;
 const L = st.layers;
+if (this._handActionsOn && !L.camTrack.on) this._releaseHandActions();
 const look = st.look;
 const pal = FX_PALETTES.find((p) => p.id === look.palette) || FX_PALETTES[0];
 if (this.backend) this.backend.setTint(new THREE.Color(pal.c[0]));
@@ -100,12 +105,14 @@ u.uSettle.value = p >= 1 ? -1 : p;
 if (p >= 1) this._settleOn = false;
 }
 }
+if (this._mtActive && !(this.timelineOpen && this._morphChain(st.anim.clips || []).length)) this._releaseMorphTrack();
+else if (this.timelineOpen && !this.animPlaying && !this.morphing && this._morphChain(st.anim.clips || []).length) this._morphTrackApply(st.anim.clips, this.animT);
 u.uMorph.value = this.morph;
 {
 const ms = this._mtStyle;
 const mcf = ms ? { ...st.morphCfg, style: MORPH_STYLES[ms.idx].id, scatter: ms.scatter, stagger: ms.stagger, turns: ms.turns, sort: ms.sort, ease: ms.ease, glow: ms.glow } : st.morphCfg;
 u.uMorphS.value.set(Math.max(0, MORPH_STYLES.findIndex((x) => x.id === mcf.style)), mcf.scatter, mcf.stagger, mcf.turns);
-u.uMorphO.value.set(Math.max(0, MORPH_SORTS.findIndex((x) => x[0] === mcf.sort)), Math.max(0, MORPH_EASES.findIndex((x) => x[0] === mcf.ease)), mcf.glow, (this.playlist?.length || 0) > 1 || this.morphing ? 1 : 0);
+u.uMorphO.value.set(Math.max(0, MORPH_SORTS.findIndex((x) => x[0] === mcf.sort)), Math.max(0, MORPH_EASES.findIndex((x) => x[0] === mcf.ease)), mcf.glow, (this.playlist?.length || 0) > 1 || this.morphing || this._mtTransition ? 1 : 0);
 u.uMorphD.value.set(this._mm?.out ? 1 : 0, this._mm?.in ? 1 : 0, Math.round(mcf.spin || 0), mcf.fsize ?? 1);
 }
 const pset = this.app.settings.point;
@@ -327,7 +334,6 @@ u.uPhysP.value.set(P.burst, P.peel, P.swirl, 0);
 u.uAsm.value = this.asm;
 u.uCollapseTime.value = this.collapseTime;
 }
-const brE = Math.max(L.brush ? this._eff(L.brush) : 0, this.camTracker?.running && this._time - (this._brushHand ?? -9) < 0.4 ? 1 : 0);
 const brArr = u.uBrushHits.value;
 for (let i = 0; i < 20; i++) {
 const hit = this.brushHits[i];
@@ -393,17 +399,13 @@ u.uLookP5.value.set(1, this._splatEq ?? 0, this._splatK ?? 1, this._splatMed ?? 
 u.uLookP4.value.set(look.spec || 0, look.rim || 0, look.pearl || 0, look.twinkle || 0);
 u.uShade.value = look.shade || 0;
 const gm = GLYPH_SETS[look.glyph] ? look.glyph : 'off';
-if (gm !== this._glyphMode) {
-this._glyphMode = gm;
-if (gm !== 'off') {
+if (gm !== 'off' && gm !== (u.uAtlas.value.userData.mode || 'ascii')) {
 u.uAtlas.value.dispose();
 u.uAtlas.value = glyphAtlas(gm);
-}
+u.uAtlas.value.userData.mode = gm;
 }
 u.uGlyph.value.set(gm === 'off' ? 0 : 1, gm === 'off' ? 1 : 2.3, u.uAtlas.value.userData?.n || 8);
 u.uDof.value.set(look.dofOn ? 1 : 0, look.dofDist || 5.2, look.dofRange || 1.4, 0);
-if (this._mtActive && !(this.timelineOpen && this._morphChain(this.state.anim.clips || []).length)) this._releaseMorphTrack();
-else if (this.timelineOpen && !this.animPlaying && !this.morphing && this._morphChain(this.state.anim.clips || []).length) this._morphTrackApply(this.state.anim.clips, this.animT);
 if (!this.animPlaying && !this.animRec && (this.state.anim.clips?.length || (this.state.anim.saved && Object.keys(this.state.anim.saved).length))) this._animGate(this.animT);
 {
 const A = this.app.anim;
@@ -414,10 +416,7 @@ this._charWas = A.playing;
 A.playing = false;
 }
 A.syncTime(this.animT);
-} else if (this._charSync) {
-this._charSync = false;
-A.playing = this._charWas;
-}
+} else this._releaseCharSync();
 }
 if (this.morphing && this.geometry && this.app.anim.has && (this._animIn || this._animOut) && this._animVerM !== this.app.anim.version) {
 this._animVerM = this.app.anim.version;
@@ -634,7 +633,7 @@ u.uMouse.value.copy(this.mouse);
 u.uMouseOn.value = this.mouseOn ? 1 : 0;
 {
 const cfg = L.camTrack;
-const running = !!this.camTracker?.running;
+const running = cfg.on && !!this.camTracker?.running;
 const fade = clamp(1 - (this._time - (this._handsT ?? -9)) / 0.35, 0, 1);
 const ptrs = running ? this._handPtrs || [] : [];
 const n = Math.min(12, ptrs.length);

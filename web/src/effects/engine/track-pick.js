@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 const SLOTS = 16;
-const pickFrag = `
+export const pickFrag = `
 precision highp float;
 varying vec3 vColor;
 void main() {

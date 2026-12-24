@@ -18,6 +18,7 @@ varying float vCoc;
 varying float vGl;
 varying vec4 vSp;
 void main() {
+	if (vSp.w < 0.0) discard;
 	vec2 c = gl_PointCoord - 0.5;
 	if (vSp.w > 0.0) {
 		vec2 q = vec2(c.x, -c.y);

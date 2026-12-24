@@ -1,6 +1,11 @@
 import { makeLayout, packLayout } from './frame-layout.js';
 import { POST_PASSES } from '../../shaders/wgsl/generated/post-passes.js';
 export const RT_FORMAT = 'rgba16float';
+const PASSES = { ...POST_PASSES, outSplat: POST_PASSES.out };
+const SPLAT_OUT_BLEND = {
+color: { srcFactor: 'src-alpha', dstFactor: 'zero', operation: 'add' },
+alpha: { srcFactor: 'one', dstFactor: 'zero', operation: 'add' },
+};
 const MIP_WGSL = `
 @group(0) @binding(0) var src: texture_2d<f32>;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -25,7 +30,7 @@ this.pipelines = {};
 this.layouts = {};
 this.ubufs = {};
 this.data = {};
-for (const [name, p] of Object.entries(POST_PASSES)) {
+for (const [name, p] of Object.entries(PASSES)) {
 this.layouts[name] = makeLayout(p.spec);
 this.ubufs[name] = device.createBuffer({ size: Math.max(16, this.layouts[name].bytes), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 this.data[name] = new Float32Array(Math.max(16, this.layouts[name].bytes) / 4);
@@ -38,14 +43,16 @@ async prepare() {
 const D = this.device;
 const t0 = performance.now();
 const jobs = [];
-for (const [name, p] of Object.entries(POST_PASSES)) {
+for (const [name, p] of Object.entries(PASSES)) {
 if (this.pipelines[name]) continue;
 const module = D.createShaderModule({ code: p.wgsl });
+const format = name === 'out' || name === 'outSplat' ? this.canvasFormat : RT_FORMAT;
+const blend = name === 'outSplat' ? SPLAT_OUT_BLEND : undefined;
 jobs.push(
 D.createRenderPipelineAsync({
 layout: 'auto',
 vertex: { module, entryPoint: 'vs' },
-fragment: { module, entryPoint: 'fs', targets: [{ format: name === 'out' ? this.canvasFormat : RT_FORMAT }] },
+fragment: { module, entryPoint: 'fs', targets: [{ format, blend }] },
 primitive: { topology: 'triangle-list' },
 }).then((pl) => {
 this.pipelines[name] = pl;
@@ -101,7 +108,7 @@ rp.end();
 return true;
 }
 run(enc, name, target, targetSize, values, textures, clear = true) {
-const pass = POST_PASSES[name];
+const pass = PASSES[name];
 const pipeline = this.pipelines[name];
 if (!pipeline) return false;
 packLayout(this.layouts[name], null, { uTarget: targetSize, uExposure: 1, ...values }, this.data[name]);

@@ -109,9 +109,9 @@ const ka = keys[a];
 const kb = keys[Math.min(n - 1, a + 1)];
 const m = kb === ka || (kb.ease || 'smooth') === 'hold' ? 0 : u * u * (3 - 2 * u);
 const mix = (x, y) => x + (y - x) * m;
-if (ka.size !== undefined && kb.size !== undefined) this.app.settings.point.size = mix(ka.size, kb.size);
-if (ka.bright !== undefined && kb.bright !== undefined) this.state.look.bright = mix(ka.bright, kb.bright);
-if (ka.glow !== undefined && kb.glow !== undefined) this.state.look.glow = mix(ka.glow, kb.glow);
+if (ka.size !== undefined && kb.size !== undefined) this._drive(this.app.settings.point, 'size', mix(ka.size, kb.size));
+if (ka.bright !== undefined && kb.bright !== undefined) this._drive(this.state.look, 'bright', mix(ka.bright, kb.bright));
+if (ka.glow !== undefined && kb.glow !== undefined) this._drive(this.state.look, 'glow', mix(ka.glow, kb.glow));
 return { a: ka, b: kb, m };
 }
 get animKeys() {
@@ -364,7 +364,7 @@ clip.dur = Math.round(left * 100) / 100;
 clip.fadeIn = Math.min(clip.fadeIn, clip.dur * 0.45);
 clip.fadeOut = Math.min(0.15, clip.dur * 0.3);
 this._batch = true;
-const right = this.animAddClip(clip.layerId, { start: t, dur: end - t, fadeIn: Math.min(0.15, (end - t) * 0.3), fadeOut: Math.min(outFade, (end - t) * 0.45), amount: clip.amount, shape: clip.shape, ease: clip.ease, repeat: clip.repeat, rev: clip.rev });
+const right = this.animAddClip(clip.layerId, { start: t, dur: end - t, fadeIn: Math.min(0.15, (end - t) * 0.3), fadeOut: Math.min(outFade, (end - t) * 0.45), amount: clip.amount, shape: clip.shape, ease: clip.ease, repeat: clip.repeat, rev: clip.rev, form: clip.form, style: clip.style, off: clip.off });
 this._batch = false;
 this.touch();
 this.emit();
@@ -407,6 +407,7 @@ const ck = key + ':' + n;
 if (M.clouds.has(ck)) return M.clouds.get(ck);
 if (!M.loading.has(ck) && !M.bad.has(ck)) {
 M.loading.add(ck);
+const session = this._saved;
 this._cloudFor(key)
 .then((c) => {
 if (!c || !c.count) return M.bad.add(ck);
@@ -417,7 +418,7 @@ M.clouds.set(ck, { pos: f.positions, nrm: f.normals, col: !shape && f.colors && 
 .catch(() => M.bad.add(ck))
 .finally(() => {
 M.loading.delete(ck);
-if (this.timelineOpen) this.animApply(this.animT);
+if (this.active && this._saved === session && this.timelineOpen) this.animApply(this.animT);
 });
 }
 return null;
@@ -440,7 +441,9 @@ const base = this._mtBase();
 let i = -1;
 for (let k = 0; k < chain.length; k++) if (chain[k].start <= t + 1e-4) i = k;
 const formOf = (k) => (k < 0 ? base : chain[k].form ? this._mtCloud(chain[k].form) : null);
-let from = i < 0 ? -1 : i - 1;
+let from = i - 1;
+while (from >= 0 && chain[from].rev) from--;
+from = Math.max(-1, from);
 let to = i;
 let p = 1;
 const c = chain[i];
@@ -448,7 +451,7 @@ if (c && t < c.start + c.dur) {
 let u = Math.min(1, Math.max(0, (t - c.start) / Math.max(0.05, c.dur)));
 if (c.rev) u = 1 - u;
 p = c.ease === 'linear' ? u : c.ease === 'sharp' ? Math.pow(u, 0.35) : u * u * (3 - 2 * u);
-} else from = to;
+} else from = to = c?.rev ? from : to;
 let A = formOf(from);
 let B = formOf(to);
 if (!B) {
@@ -477,7 +480,8 @@ at.aColorB.array.set(colOf(to));
 at.aOrigin.needsUpdate = at.aTarget.needsUpdate = at.aNormal.needsUpdate = at.aNormalB.needsUpdate = at.aColor.needsUpdate = at.aColorB.needsUpdate = true;
 this._mtActive = true;
 }
-const sty = c && from !== to && c.style ? MORPH_STYLES.find((s) => s.id === c.style) : null;
+this._mtTransition = from !== to;
+const sty = c && this._mtTransition && c.style ? MORPH_STYLES.find((s) => s.id === c.style) : null;
 this._mtStyle = sty ? { idx: MORPH_STYLES.indexOf(sty), ...sty.v } : null;
 this.morph = from === to ? 1 : p;
 if (this.shared?.uMorph) this.shared.uMorph.value = this.morph;
@@ -498,6 +502,7 @@ at.aOrigin.needsUpdate = at.aTarget.needsUpdate = at.aNormal.needsUpdate = at.aN
 this._mtB = null;
 this._mtPair = '';
 this._mtActive = false;
+this._mtTransition = false;
 this._mtStyle = null;
 if (!this.morphing) {
 this.morph = 1;
@@ -561,6 +566,7 @@ this.app.bus.emit('fxanim');
 animSetDuration(d) {
 const A = this.state.anim;
 A.dur = Math.max(1, Math.min(120, d));
+A.work = this._animWorkRange();
 if (A.keys) {
 for (const k of A.keys) k.t = Math.min(k.t, A.dur);
 }
@@ -657,13 +663,25 @@ return v;
 }
 _trackArea(clips, layerId, t) {
 if (this._laneOff(layerId)) return 0;
+const cache = (this._clipAreas ||= new WeakMap());
 let s = 0;
 for (const c of clips) {
-if (c.layerId !== layerId || c.off || t <= c.start) continue;
-const b = Math.min(t, c.start + c.dur);
-const n = Math.max(8, Math.ceil((b - c.start) * 30));
-const h = (b - c.start) / n;
-for (let i = 0; i < n; i++) s += (c.amount ?? 1.0) * this._clipEnv(c, c.start + (i + 0.5) * h) * h;
+if (c.layerId !== layerId || c.off || t <= c.start || !(c.dur > 0)) continue;
+const key = [c.start, c.dur, c.fadeIn, c.fadeOut, c.shape, c.ease, c.repeat, c.rev].join('|');
+let record = cache.get(c);
+if (record?.key !== key) {
+const n = Math.max(8, Math.ceil(c.dur * 30));
+const h = c.dur / n;
+const area = new Float64Array(n + 1);
+for (let i = 0; i < n; i++) area[i + 1] = area[i] + this._clipEnv(c, c.start + (i + 0.5) * h) * h;
+record = { key, area };
+cache.set(c, record);
+}
+const area = record.area;
+const n = area.length - 1;
+const x = Math.min(1, (t - c.start) / c.dur) * n;
+const i = Math.floor(x);
+s += (c.amount ?? 1) * (area[i] + (area[Math.min(i + 1, n)] - area[i]) * (x - i));
 }
 return s;
 }
@@ -684,17 +702,12 @@ for (const id of this._animLayers()) {
 if (!L[id]) continue;
 if (EXPERIMENT_IDS.includes(id) && !(id in a.layers) && !(id in b.layers)) continue;
 const v = mix(a.layers[id] ?? 0, b.layers[id] ?? 0);
-if (v > 0.003) {
-L[id].on = true;
-L[id].amount = v;
-} else {
-L[id].on = false;
-}
+this._drive(L[id], 'on', v > 0.003);
+if (L[id].on) this._drive(L[id], 'amount', v);
 }
 }
 }
 if (clips.length > 0) {
-const L = this.state.layers;
 const clipLayerIds = new Set(clips.map((c) => c.layerId));
 this._animGate(t);
 if (clipLayerIds.has('morph') && this.timelineOpen && !this.morphing && this._morphChain(clips).length) this._morphTrackApply(clips, t);
@@ -718,6 +731,10 @@ this.animApply(this.animT);
 this.app.bus.emit('fxanim');
 }
 animPlay() {
+if (this.animRec) {
+this.animPause();
+return true;
+}
 const hasKeys = this.state.anim.keys && this.state.anim.keys.length >= 2;
 const hasClips = this.state.anim.clips && this.state.anim.clips.length >= 1;
 if (!hasKeys && !hasClips) return false;
@@ -728,9 +745,11 @@ this.app.bus.emit('fxanim');
 return true;
 }
 animPause() {
-if (!this.animPlaying) return;
+if (!this.animPlaying && !this.animRec) return;
 this.animPlaying = false;
-this.emit();
+this._releaseCharSync();
+if (this.animRec) this.stopRecording();
+else this.emit();
 this.app.bus.emit('fxanim');
 }
 animRecord() {
@@ -754,11 +773,16 @@ if (!this.recording) this.animRec = false;
 this.app.bus.emit('fxanim');
 return true;
 }
-_animRange() {
+_animWorkRange() {
 const A = this.state.anim;
-const w = A.work;
-if (w && w.b - w.a >= 0.2) return [Math.max(0, w.a), Math.min(A.dur, w.b)];
-return [0, A.dur];
+if (!A.work) return null;
+const a = Math.max(0, Math.min(A.dur, A.work.a));
+const b = Math.max(0, Math.min(A.dur, A.work.b));
+return b - a >= 0.2 - 1e-9 ? { a, b } : null;
+}
+_animRange() {
+const w = this._animWorkRange();
+return w ? [w.a, w.b] : [0, this.state.anim.dur];
 }
 _animStep(dt) {
 const A = this.state.anim;

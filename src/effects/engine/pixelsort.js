@@ -39,9 +39,10 @@ export class PixelSortPart {
 		const { rgb, lum, idx } = S;
 		const n = cols * rows;
 		for (let i = 0, k = 0; i < n; i++, k += 3) lum[i] = Math.pow((0.299 * rgb[k] + 0.587 * rgb[k + 1] + 0.114 * rgb[k + 2]) / 255, 1 / 2.2);
-		const a = Math.min(P.cut ?? 0.35, P.cut2 ?? 0.85), b = Math.max(P.cut ?? 0.35, P.cut2 ?? 0.85);
+		const cut = P.cut ?? 0.35, cut2 = P.cut2 ?? 0.85;
+		const a = Math.min(cut, cut2), b = Math.max(cut, cut2);
 		const rule = P.rule || 'bright';
-		const pass = (l) => (rule === 'bright' ? l >= a : rule === 'dark' ? l <= a : l >= a && l <= b);
+		const pass = (l) => (rule === 'bright' ? l >= cut : rule === 'dark' ? l <= cut : l >= a && l <= b);
 		const vert = P.dir === 'v';
 		const lines = vert ? cols : rows;
 		const len = vert ? rows : cols;

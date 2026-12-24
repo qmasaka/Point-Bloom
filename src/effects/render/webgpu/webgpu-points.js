@@ -93,6 +93,7 @@ export class WebGPUPoints {
 		const D = this.device;
 		this.texVersion = 0;
 		this.insts = [];
+		this._vfc = new Map();
 		this.sampler = D.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 		this.specTex = D.createTexture({ size: [64, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 		this.pieceTex = D.createTexture({ size: [256, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -299,14 +300,8 @@ export class WebGPUPoints {
 		this.device.queue.writeTexture({ texture: this.pieceTex }, floats, { bytesPerRow: 256 * 16 }, [256, 1]);
 	}
 
-	setFrames(data, cols, rows, n) {
-		const cur = this.frTex;
-		if (cur.width !== cols || cur.height !== rows || cur.depthOrArrayLayers !== n) {
-			cur.destroy();
-			this.frTex = this.device.createTexture({ size: [cols, rows, n], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-			this.texVersion++;
-		}
-		this.device.queue.writeTexture({ texture: this.frTex }, data, { bytesPerRow: cols * 4, rowsPerImage: rows }, [cols, rows, n]);
+	setFrames(data, cols, rows, n, layers = null) {
+		this._writeArrayTexture('frTex', data, cols, rows, n, layers);
 	}
 
 	setAtlas(canvas) {
@@ -330,11 +325,15 @@ export class WebGPUPoints {
 	}
 
 	_external(key, source, w, h) {
-		if (!w || !h) return;
-		const tex = this._resize(key, w, h, 'rgba8unorm-srgb', true);
-		const isVideo = typeof source.currentTime === 'number';
 		const sig = (this._extSig ||= {});
 		const prev = sig[key];
+		if (prev && prev.source !== source) {
+			delete sig[key];
+			if (!Object.values(sig).some((s) => s.source === prev.source)) this._stopVideo(prev.source);
+		}
+		if (!source || !w || !h) return;
+		const tex = this._resize(key, w, h, 'rgba8unorm-srgb', true);
+		const isVideo = typeof source.currentTime === 'number';
 		const same = prev && prev.tex === tex && prev.source === source;
 		if (same && !isVideo) return;
 		if (same && isVideo) {
@@ -350,23 +349,30 @@ export class WebGPUPoints {
 
 	_videoFresh(video, key) {
 		if (typeof video.requestVideoFrameCallback !== 'function') return undefined;
-		const W = (this._vfc ||= new WeakMap());
-		let st = W.get(video);
+		let st = this._vfc.get(video);
 		if (!st) {
-			st = { n: 0, seen: {}, at: performance.now() };
-			W.set(video, st);
+			st = { n: 0, seen: {}, at: performance.now(), id: null };
+			this._vfc.set(video, st);
 			const on = () => {
+				if (this._vfc.get(video) !== st) return;
 				st.n++;
 				st.at = performance.now();
-				video.requestVideoFrameCallback(on);
+				st.id = video.requestVideoFrameCallback(on);
 			};
-			video.requestVideoFrameCallback(on);
+			st.id = video.requestVideoFrameCallback(on);
 			return true;
 		}
 		if (!video.paused && performance.now() - st.at > 300) return undefined;
 		if (st.seen[key] === st.n) return false;
 		st.seen[key] = st.n;
 		return true;
+	}
+
+	_stopVideo(video) {
+		const st = this._vfc.get(video);
+		if (!st) return;
+		this._vfc.delete(video);
+		video.cancelVideoFrameCallback?.(st.id);
 	}
 
 	setScreenDepth(data, w, h) {
@@ -383,10 +389,14 @@ export class WebGPUPoints {
 	}
 
 	setSlit(data, cols, rows, M, layers = null) {
-		let tex = this.slitTex;
+		this._writeArrayTexture('slitTex', data, cols, rows, M, layers);
+	}
+
+	_writeArrayTexture(key, data, cols, rows, M, layers) {
+		let tex = this[key];
 		if (tex.width !== cols || tex.height !== rows || tex.depthOrArrayLayers !== M) {
 			tex.destroy();
-			tex = this.slitTex = this.device.createTexture({ size: [cols, rows, M], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+			tex = this[key] = this.device.createTexture({ size: [cols, rows, M], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 			this.texVersion++;
 			layers = null;
 		}
@@ -635,6 +645,8 @@ export class WebGPUPoints {
 	}
 
 	dispose() {
+		for (const video of this._vfc.keys()) this._stopVideo(video);
+		this._extSig = null;
 		for (const L of Object.values(this.layers)) for (const b of Object.values(L.bufs)) b.destroy();
 		this.layers = {};
 		for (const it of this.insts) it.buf.destroy();

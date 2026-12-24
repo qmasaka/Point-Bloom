@@ -70,7 +70,7 @@ export class SourcePart {
 		if (this.geometry.attributes.position.count === this._n()) return;
 		this.app.ui.busy('Готовлю формы к морфингу', 0.2);
 		try {
-			await this._build();
+			await this._build(this._sourceKey());
 		} catch (e) {
 			console.error(e);
 		} finally {
@@ -168,7 +168,12 @@ export class SourcePart {
 		return !!(this.modelProvider && this.modelProvider.available());
 	}
 
-	async _cloudFor(key) {
+	_sourceKey() {
+		const key = this.cloudKey || this.curKey || this.state.source;
+		return key === 'media' ? this.app.media.activeKey() : key;
+	}
+
+	async _cloudFor(key, source = this.state.source) {
 		if (key === 'frames') return this._frameCloud || null;
 		if (key === 'media' || key.startsWith('media:')) {
 			const pm = this.app.media.entry(key)?.pm;
@@ -178,7 +183,7 @@ export class SourcePart {
 			pm.dirty = true;
 			return pm.buildCloud(pm.sample(), m.relief, m.depth);
 		}
-		const n = this._n();
+		const n = this._n(source);
 		const ck = key + ':' + n;
 		if (this.cache.has(ck)) return this.cache.get(ck);
 		const pend = (this._pend ||= new Map());
@@ -187,7 +192,7 @@ export class SourcePart {
 			let c;
 			if (key === 'model') {
 				c = this.modelProvider ? await this.modelProvider.get(n) : null;
-				if (!c) return null;
+				if (!c?.count) return null;
 				c = shuffleCloud(fitCount(normalizeCloud(c), n));
 			} else if (key.startsWith('obj:')) {
 				const o = this.modelProvider?.objects().find((x) => x.id === key.slice(4));
@@ -393,6 +398,7 @@ export class SourcePart {
 	}
 
 	async setSource(key) {
+		if (key === 'media') key = this.app.media.activeKey();
 		const st = this.state;
 		const isMedia = key === 'media' || key.startsWith('media:');
 		const mEntry = isMedia ? this.app.media.entry(key) : null;
@@ -405,19 +411,25 @@ export class SourcePart {
 			return;
 		}
 		const prevKey = this.cloudKey;
-		st.source = key.startsWith('obj:') ? 'model' : isMedia ? 'media' : key;
-		this.touch();
-		if (!this.active || !this.geometry) return this.emit();
+		const source = key.startsWith('obj:') ? 'model' : isMedia ? 'media' : key;
+		if (!this.active || !this.geometry) {
+			st.source = source;
+			this.curKey = key;
+			this.touch();
+			return this.emit();
+		}
 		const version = this._buildVersion = (this._buildVersion || 0) + 1;
 		let target;
 		try {
-			target = await this._cloudFor(key);
+			target = await this._cloudFor(key, source);
 		} finally {
 			this.app.ui.idle();
 		}
 		if (!this.active || version !== this._buildVersion) return;
 		if (!target) return this.emit();
+		st.source = source;
 		this.curKey = key;
+		this.touch();
 		if (isMedia && this.app.media.pm !== mEntry.pm) {
 			const prevHeard = this.app.media.soundEntry()?.pm;
 			this.app.media.pm = mEntry.pm;
@@ -426,7 +438,7 @@ export class SourcePart {
 			this._resyncVideoAudio?.();
 		}
 		this._endMediaMorph();
-		if (!target || target.count !== this.geometry.attributes.position.count) {
+		if (target.count !== this.geometry.attributes.position.count) {
 			const was = prevKey && prevKey !== key && prevKey.startsWith('media') ? this.app.media.entry(prevKey) : null;
 			if (was && was.pm.playing && !this.app.media.keepsSound(was) && !this._keepVideo) was.pm.pause();
 			await this._build(key);
@@ -493,6 +505,8 @@ export class SourcePart {
 	}
 
 	async setCount(n) {
+		const key = this._sourceKey();
+		const session = this._saved;
 		this.state.count = n;
 		this.app.settings.point.surfaceCount = n;
 		this.app.saveSettings();
@@ -502,7 +516,8 @@ export class SourcePart {
 		if (this.active) {
 			this.app.ui.busy('Пересобираю частицы', 0.3);
 			try {
-				await this._build();
+				await this._build(key);
+				if (this.active && this._saved === session) this.curKey = this.cloudKey;
 			} finally {
 				this.app.ui.idle();
 			}
@@ -516,6 +531,7 @@ export class SourcePart {
 		clearTimeout(this._sceneT);
 		this._sceneT = setTimeout(async () => {
 			if (!this.active) return;
+			const session = this._saved;
 			this.cache.clear();
 			if (this.hasModel && !(this.pm.ready && this.state.source === 'media')) {
 				this.state.source = 'model';
@@ -530,6 +546,7 @@ export class SourcePart {
 			} finally {
 				this.app.ui.idle();
 			}
+			if (!this.active || this._saved !== session) return;
 			this.app.nav.animateTo({ target: new THREE.Vector3(0, 0, 0), distance: 5.2 }, 300);
 			this.emit();
 		}, 700);

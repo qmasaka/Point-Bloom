@@ -6,17 +6,24 @@ export function initSplat(pts, src) {
 }
 
 export function translateSplat(pts, dx, dy, dz) {
-	const pos = pts.userData.splat?.src.pos;
-	if (!pos) return;
+	const S = pts.userData.splat;
+	if (S) S.src = shiftedSplatSource(S.src, dx, dy, dz);
+}
+
+export function shiftedSplatSource(src, dx, dy, dz) {
+	const pos = new Float32Array(src.pos);
 	for (let i = 0; i < pos.length; i += 3) {
 		pos[i] += dx;
 		pos[i + 1] += dy;
 		pos[i + 2] += dz;
 	}
+	src.dead ||= new Uint8Array(pos.length / 3);
+	return { ...src, pos };
 }
 
 export function cloneSplatData(S) {
-	return { ...S, cfg: { ...S.cfg } };
+	const src = { ...S.src, col: S.src.col.slice(), dead: S.src.dead ? S.src.dead.slice() : undefined };
+	return { ...S, src, cfg: { ...S.cfg } };
 }
 
 export function buildSplatGeometry(S, count) {
@@ -49,15 +56,26 @@ export function buildSplatGeometry(S, count) {
 	return { g, shown: m, available: keep.length };
 }
 
+export function stretchSplat(pts) {
+	const S = pts.userData.splat;
+	const prev = S.depthApplied || 1;
+	const { depth } = S.cfg;
+	if (depth === prev) return;
+	pts.scale.z = (pts.scale.z / prev) * depth;
+	S.depthApplied = depth;
+}
+
 export function applySplat(pts) {
 	const S = pts.userData.splat;
-	const r = buildSplatGeometry(S, S.cfg.count);
+	const { count, minOp } = S.cfg;
+	stretchSplat(pts);
+	if (S.countApplied === count && S.minOpApplied === minOp) return;
+	const r = buildSplatGeometry(S, count);
 	const old = pts.geometry;
 	pts.geometry = r.g;
 	old.dispose();
-	const prevDepth = S.depthApplied || 1;
-	pts.scale.z = (pts.scale.z / prevDepth) * S.cfg.depth;
-	S.depthApplied = S.cfg.depth;
+	S.countApplied = count;
+	S.minOpApplied = minOp;
 	S.shown = r.shown;
 	S.available = r.available;
 }

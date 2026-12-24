@@ -98,7 +98,7 @@ entries: [e(0, b.frameBuf), ...b.slots.map((buf, s) => e(s + 1, buf)), e(9, b.ou
 });
 this.renderGroup = D.createBindGroup({
 layout: pts.renderBGL,
-entries: [e(0, b.frameBuf), e(1, b.outClip), e(2, b.outV[0] || dummy), e(3, b.outV[1] || dummy), { binding: 4, resource: pts.atlasTex.createView() }, { binding: 5, resource: pts.sampler }],
+entries: [e(0, b.frameBuf), e(1, b.outClip), e(2, b.outV[0] || dummy), e(3, b.outV[1] || dummy), { binding: 4, resource: pts.atlasTex.createView() }, { binding: 5, resource: pts.sampler }, e(6, dummy), e(7, dummy)],
 });
 this.texVer = pts.texVersion;
 this.frameBufUsed = b.frameBuf;

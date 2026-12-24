@@ -12,9 +12,9 @@ const fmt = (t) => {
 export function createMediaBar(app, host) {
 	const mc = app.media;
 	const pm = mc.live;
-	const isOn = () => (pm.kind === 'video' && pm.el ? pm.playing && !pm.el.paused : pm.playing);
+	const isOn = () => (pm.kind === 'video' && pm.el && !pm.isRec ? pm.playing && !pm.el.paused : pm.playing);
 	const eng = () => app.ui.effectsEngine;
-	const videoShown = () => (pm.kind === 'video' || pm.kind === 'rec') && mc.present && (eng()?.curKey || eng()?.state.source) === 'media';
+	const videoShown = () => (pm.kind === 'video' || pm.kind === 'rec') && mc.present && String(eng()?.curKey || eng()?.state.source).startsWith('media');
 	const morphOn = () => app.ui.workspace === 'fx' && eng()?.active && (eng().playlist?.length || 0) >= 2 && !(videoShown() && eng().state.morphCfg.mode !== 'timer');
 	const mcfg = () => eng().state.morphCfg;
 	const slot = () => Math.max(0.5, mcfg().interval || 4);
@@ -97,7 +97,7 @@ export function createMediaBar(app, host) {
 	function switchView(v) {
 		pm.setView(v);
 		const eng = app.ui.effectsEngine;
-		if (app.ui.workspace === 'fx') eng.setSource('media');
+		if (app.ui.workspace === 'fx') eng.setSource(mc.activeKey());
 		else mc.rebuild({ frame: false });
 		sync();
 	}
