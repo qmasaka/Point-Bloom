@@ -37,6 +37,7 @@ uniform float uAberration;
 uniform float uSat;
 uniform float uMerge;
 uniform float uMergeR;
+uniform float uSplatAlpha;
 uniform vec2 uRes;
 varying vec2 vUv;
 void main() {
@@ -107,6 +108,7 @@ void main() {
 
 	float lumP = dot(baseCol.rgb, vec3(0.3, 0.59, 0.11));
 	if (abs(uSat - 1.0) > 0.001) baseCol.rgb = mix(vec3(lumP), baseCol.rgb, uSat);
+	if (uSplatAlpha > 0.5 && baseCol.a > 0.0 && baseCol.a < 1.0) baseCol.rgb /= baseCol.a;
 	gl_FragColor = baseCol;
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>

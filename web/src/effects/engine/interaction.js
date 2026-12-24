@@ -7,24 +7,22 @@ this.shocks.unshift({ pos: pos.clone(), t0: this._time });
 this.shocks.length = Math.min(this.shocks.length, 4);
 }
 _onDown(e) {
-this._pointerDown = true;
+this._brushPointer = e.button === 0 && e.isPrimary && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey ? e.pointerId : null;
 const brush = this.state.layers.brush;
 if (e.button === 0 && !e.altKey && brush.on && brush.tool === 'scars') this._experimentPointer(e, 'wound');
-this._down = { x: e.clientX, y: e.clientY, t: performance.now(), b: e.button };
-if (this.mouseOn && this.state.layers.brush.on) {
+this._down = { x: e.clientX, y: e.clientY, b: e.button, id: e.pointerId };
+if (this._brushPointer !== null && this.mouseOn && brush.on) {
 this.addBrushHit(this.mouse);
 }
 }
 _onUp(e) {
-this._pointerDown = false;
 const d = this._down;
-this._down = null;
-if (d?.b === 0 && !e.altKey && this.state.layers.reactionSkin.on && Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 6) this._experimentPointer(e, 'seed');
-if (!d || d.b !== 0) return;
-return;
-if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || performance.now() - d.t > 450) return;
-this._onMove(e);
-if (this.mouseOn) this.addShock(this.mouse);
+this._onPointerCancel(e);
+if (d?.id === e.pointerId && d.b === 0 && !e.altKey && this.state.layers.reactionSkin.on && Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 6) this._experimentPointer(e, 'seed');
+}
+_onPointerCancel(e) {
+if (e.pointerId === this._brushPointer) this._brushPointer = null;
+if (e.pointerId === this._down?.id) this._down = null;
 }
 _onMove(e) {
 if (!this.points) return;
@@ -47,7 +45,7 @@ if (this._ray.ray.intersectPlane(this._plane, hit)) {
 this.mouse.copy(this.points.worldToLocal(hit));
 this.mouseOn = true;
 this._moveT = this._time;
-if (this.state.layers.brush.on && (e.buttons === 1 || this._pointerDown)) {
+if (brush.on && e.pointerId === this._brushPointer && e.buttons === 1 && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
 this.addBrushHit(this.mouse);
 }
 }

@@ -15,6 +15,7 @@ uniform vec2 uYRange;
 attribute float aHide;
 attribute float aSel;
 varying vec3 vColor;
+#include <skinning_pars_vertex>
 
 vec3 ramp(float t) {
 
@@ -34,7 +35,10 @@ void main() {
 		vColor = vec3(0.0);
 		return;
 	}
-	vec4 mv = modelViewMatrix * vec4(position, 1.0);
+	vec3 transformed = position;
+	#include <skinbase_vertex>
+	#include <skinning_vertex>
+	vec4 mv = modelViewMatrix * vec4(transformed, 1.0);
 	gl_Position = projectionMatrix * mv;
 	float s = uSize * uPR;
 	if (uAttenuate > 0.5) {
@@ -47,11 +51,13 @@ void main() {
 	} else if (uMode < 1.5) {
 		vColor = uColor;
 	} else if (uMode < 2.5) {
-		vec3 wn = mat3(modelMatrix) * normal;
+		vec3 objectNormal = normal;
+		#include <skinnormal_vertex>
+		vec3 wn = mat3(modelMatrix) * objectNormal;
 		wn = length(wn) > 0.0 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 		vColor = pow(wn * 0.5 + 0.5, vec3(2.2));
 	} else {
-		float wy = (modelMatrix * vec4(position, 1.0)).y;
+		float wy = (modelMatrix * vec4(transformed, 1.0)).y;
 		vColor = ramp(clamp((wy - uYRange.x) / max(uYRange.y - uYRange.x, 1e-9), 0.0, 1.0));
 	}
 
@@ -332,6 +338,15 @@ export class Display {
 		const pg = pointsGeometryFrom(mesh.geometry);
 		pg.setAttribute('color', new THREE.BufferAttribute(bakeVertexColors(mesh.geometry, mats), 3));
 		const pts = new THREE.Points(pg, this.pointMat);
+		const { skinIndex, skinWeight } = mesh.geometry.attributes;
+		if (mesh.isSkinnedMesh && mesh.skeleton && skinIndex && skinWeight) {
+			pg.setAttribute('skinIndex', skinIndex);
+			pg.setAttribute('skinWeight', skinWeight);
+			pts.isSkinnedMesh = true;
+			pts.skeleton = mesh.skeleton;
+			pts.bindMatrix = mesh.bindMatrix;
+			pts.bindMatrixInverse = mesh.bindMatrixInverse;
+		}
 		pts.userData.helper = true;
 		pts.name = '__points';
 		pts.raycast = () => {};

@@ -56,6 +56,7 @@ export function initMobile(app) {
 			drag = false;
 			ws.classList.remove('dragging');
 			const H = heights();
+			if (!moved && e.type === 'pointercancel') return setState(state);
 			if (!moved) return setState(state === 'min' ? 'mid' : state === 'mid' ? 'full' : 'min');
 			const cur = parseFloat(getComputedStyle(root).getPropertyValue('--sheet-h'));
 			setState(Object.entries(H).sort((a, b) => Math.abs(a[1] - cur) - Math.abs(b[1] - cur))[0][0]);

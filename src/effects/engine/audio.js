@@ -46,7 +46,11 @@ export class AudioPart {
 		return (SYNTH_STYLES.find((s) => s.id === this.state.audio.style) || SYNTH_STYLES[0]).name;
 	}
 
-	async play() {
+	async play(request = (this._audioRequest = {})) {
+		if (this.sourceType === 'mic') {
+			if (!this.playing) await this.useMic();
+			return;
+		}
 		this._ensureCtx();
 		if (this.ctx.state === 'suspended') {
 			try {
@@ -54,6 +58,7 @@ export class AudioPart {
 			} catch (e) {
 			}
 		}
+		if (this._audioRequest !== request) return;
 		if (this.sourceType === 'synth') {
 			this.synth.start(this.state.audio.style);
 			this.playing = true;
@@ -73,12 +78,17 @@ export class AudioPart {
 	}
 
 	pause() {
+		this._audioRequest = null;
+		this._stopAudio();
+		this.emit();
+	}
+
+	_stopAudio() {
 		this.synth?.stop();
 		this._stopFile();
-		if (this.sourceType === 'mic') this._stopMic();
+		this._stopMic();
 		this._disconnectVideo();
 		this.playing = false;
-		this.emit();
 	}
 
 	_audioVideo() {
@@ -188,7 +198,7 @@ export class AudioPart {
 		await this.play();
 	}
 
-	toggle() {
+	async toggle() {
 		return this.playing ? this.pause() : this.play();
 	}
 
@@ -208,6 +218,7 @@ export class AudioPart {
 			this.micStream.getTracks().forEach((t) => t.stop());
 			this.micStream = null;
 			this.micNode?.disconnect();
+			this.micNode = null;
 			if (this.out) this.out.gain.value = this.state.audio.volume;
 		}
 	}
@@ -224,43 +235,50 @@ export class AudioPart {
 	}
 
 	async loadFile(file) {
+		const request = this._audioRequest = {};
 		this._ensureCtx();
-		this._disconnectVideo();
-		this.synth.stop();
-		this._stopFile();
-		this._stopMic();
+		this._stopAudio();
 		try {
-			this.audioBuffer = await this.ctx.decodeAudioData(await file.arrayBuffer());
+			const bytes = await file.arrayBuffer();
+			if (this._audioRequest !== request) return;
+			const buffer = await this.ctx.decodeAudioData(bytes);
+			if (this._audioRequest !== request) return;
+			this.audioBuffer = buffer;
 		} catch (e) {
-			this.playing = false;
+			if (this._audioRequest !== request) return;
 			this.emit();
 			throw e;
 		}
 		this.sourceType = 'file';
 		this.audioName = file.name.replace(/\.[^.]+$/, '');
-		await this.play();
+		await this.play(request);
 	}
 
 	async useMic() {
+		const request = this._audioRequest = {};
 		this._ensureCtx();
-		this._disconnectVideo();
-		this.synth.stop();
-		this._stopFile();
-		this._stopMic();
+		this._stopAudio();
 		try {
-			this.micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } });
+			const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } });
+			if (this._audioRequest !== request) {
+				stream.getTracks().forEach((t) => t.stop());
+				return;
+			}
+			this.micStream = stream;
+			if (this.ctx.state === 'suspended') await this.ctx.resume();
+			if (this._audioRequest !== request) return;
+			this.micNode = this.ctx.createMediaStreamSource(stream);
+			this.micNode.connect(this.bus);
+			this.out.gain.value = 0;
+			this.sourceType = 'mic';
+			this.playing = true;
+			this.emit();
 		} catch (e) {
-			this.playing = false;
+			if (this._audioRequest !== request) return;
+			this._stopMic();
 			this.emit();
 			throw e;
 		}
-		this.micNode = this.ctx.createMediaStreamSource(this.micStream);
-		this.micNode.connect(this.bus);
-		this.out.gain.value = 0;
-		this.sourceType = 'mic';
-		this.playing = true;
-		if (this.ctx.state === 'suspended') await this.ctx.resume();
-		this.emit();
 	}
 
 	_analyse(dt) {
@@ -342,9 +360,16 @@ export class AudioPart {
 		}
 		const beat = this.levels.beat * Math.pow(0.0008, dt);
 		this.levels = { bass, mid, high, beat };
+		if (!this.specTex) return;
 		const d = this.specTex.image.data;
-		for (let i = 0; i < 64; i++) d[i] = Math.round(clamp(this.spec[i], 0, 1) * 255);
-		this.specTex.needsUpdate = true;
+		let changed = false;
+		for (let i = 0; i < 64; i++) {
+			const v = Math.round(clamp(this.spec[i], 0, 1) * 255);
+			if (d[i] === v) continue;
+			d[i] = v;
+			changed = true;
+		}
+		if (changed) this.specTex.needsUpdate = true;
 	}
 
 	_follow(store, key, raw, dt, floor) {

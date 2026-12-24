@@ -49,6 +49,7 @@ Object.assign(brush, { on: true, tool: 'scars', radius: causalWounds.radius, sca
 }
 causalWounds.on = false;
 this.state.layers.links.on = false;
+this.state.layers.camTrack.on = false;
 if (!['growth', 'network', 'skeleton'].includes(this.state.layers.inners.mode)) this.state.layers.inners.mode = 'growth';
 phaseInterference.on = false;
 if (reactionSkin.trigger !== 'beat') reactionSkin.trigger = 'manual';
@@ -156,6 +157,7 @@ this._move = (e) => this._onMove(e);
 this._leave = () => (this.mouseOn = false);
 this._dn = (e) => this._onDown(e);
 this._up = (e) => this._onUp(e);
+this._cancelPointer = (e) => this._onPointerCancel(e);
 this.isCollapsed = false;
 this.collapseProgress = 0;
 this.asm = 0;
@@ -166,7 +168,7 @@ this.animRec = false;
 this.brushHits = [];
 this.backend = null;
 this.camTracker = null;
-this._pointerDown = false;
+this._brushPointer = null;
 }
 toggleCollapse() {
 this.setCollapse(!this.isCollapsed);
@@ -203,11 +205,11 @@ this.app.bus.emit('fx');
 get pm() {
 return this.app.media.pm;
 }
-_n() {
+_n(source = this.state.source) {
 const mc = this.app.media;
 const inList = (this.playlist || []).map((k) => mc.entry(k)).find((e) => e && e.pm.ready);
-if (this.state.source === 'media' || inList) {
-const pm = this.state.source === 'media' && this.pm.ready ? this.pm : inList?.pm;
+if (source === 'media' || inList) {
+const pm = source === 'media' && this.pm.ready ? this.pm : inList?.pm;
 if (pm && pm.ready) {
 mc.applyGrid(pm);
 return pm.count;
@@ -220,10 +222,21 @@ return this.state.count;
 async enter() {
 if (this.active) return;
 const app = this.app;
+const vp = app.viewport;
+const nav = app.nav;
+const st = this.state;
+const appEl = document.getElementById('app');
+const saved = this._saved = {
+rootVisible: vp.root.visible, fxHide: vp.fxHide, fxGrid: vp.fxGrid, fxFloorY: vp.fxFloorY,
+hadContent: !vp.getBounds(vp.root).isEmpty(),
+camera: { target: nav.target.clone(), yaw: nav.yaw, pitch: nav.pitch, distance: nav.distance, refDistance: nav.refDistance, roll: nav.roll, fovOverride: nav.fovOverride, ortho: nav.ortho, autoOrtho: nav.autoOrtho },
+entry: { selection: [...app.model.selection], source: st.source, curKey: this.curKey, cloudKey: this.cloudKey, count: st.count, autoRotate: st.look.autoRotate, colorBy: st.look.colorBy, frames: st.layers.frames.on, chrono: st.layers.chrono?.on, media: this.pm, mediaPlaying: this.pm.playing, sourceType: this.sourceType, vidEl: this._vidEl, focus: appEl.classList.contains('fx-focus') },
+};
 this.active = true;
-this.state.look.autoRotate = false;
-this.state.layers.frames.on = false;
-if (this.state.layers.chrono) this.state.layers.chrono.on = false;
+try {
+st.look.autoRotate = false;
+st.layers.frames.on = false;
+if (st.layers.chrono) st.layers.chrono.on = false;
 this._fxCur = new Set();
 this._fxSeen = new Map();
 this._fxBusy = false;
@@ -232,102 +245,157 @@ this._tgtWarm = {};
 this._tgtRT = this._postOn();
 this._framesOn = false;
 const maxFxCount = perf.isApple ? 2000000 : perf.windows ? (perf.tier === 'high' ? 450000 : perf.tier === 'mid' ? 160000 : 100000) : perf.tier === 'high' ? 1000000 : 250000;
-this.state.count = Math.max(20000, Math.min(maxFxCount, app.settings.point.surfaceCount));
-const vp = app.viewport;
-this._saved = { rootVisible: vp.root.visible, ortho: app.nav.ortho };
+st.count = Math.max(20000, Math.min(maxFxCount, app.settings.point.surfaceCount));
 app.model.select(null);
 vp.root.visible = false;
 vp.fxHide = true;
-if (app.nav.ortho) app.nav.setOrtho(false);
-document.getElementById('app').classList.add('fx-mode');
-this.state.source = this.pm.ready ? 'media' : this.hasModel ? 'model' : this.state.source === 'model' ? 'sphere' : this.state.source;
-try {
-await this._build();
-} catch (e) {
-console.error(e);
-app.ui.idle();
-this.active = false;
-vp.root.visible = this._saved.rootVisible;
-vp.fxHide = false;
-document.getElementById('app').classList.remove('fx-mode', 'fx-focus');
-throw e;
+nav.cancelTween();
+if (nav.ortho) nav.setOrtho(false);
+appEl.classList.add('fx-mode');
+st.source = this.pm.ready ? 'media' : this.hasModel ? 'model' : st.source === 'model' ? 'sphere' : st.source;
+this.curKey = st.source === 'media' ? app.media.activeKey() || 'media' : st.source;
+await this._build(this.curKey);
+if (this._saved !== saved) return;
+this.curKey = this.cloudKey;
+const backend = await createBackend(pickBackendKind(app.settings.render.backend), this);
+if (this._saved !== saved) {
+backend.warm?.pts.dispose();
+backend.warm?.post.dispose();
+return;
 }
-this.backend = await createBackend(pickBackendKind(app.settings.render.backend), this);
-this.backend.create();
+this.backend = backend;
+backend.create();
 const buildPts = this.points;
 if (buildPts) buildPts.visible = false;
 try {
 const kinds = [this._vertKind()];
-if (this.linkObj && this.state.layers.links.on) kinds.push('line');
-await this.backend.prepare(kinds);
+if (this.linkObj && st.layers.links.on) kinds.push('line');
+await backend.prepare(kinds);
 } catch (e) {
 }
+if (this._saved !== saved) return;
 if (buildPts && this.points === buildPts) buildPts.visible = true;
 app.ui.idle();
-setTimeout(() => this._prefetch(this.playlist), 400);
+this._prefetchT = setTimeout(() => this._prefetch(this.playlist), 400);
 const stage = document.querySelector('.stage');
 stage.addEventListener('pointermove', this._move);
 stage.addEventListener('pointerleave', this._leave);
 stage.addEventListener('pointerdown', this._dn);
-stage.addEventListener('pointerup', this._up);
+window.addEventListener('pointerup', this._up, true);
+window.addEventListener('pointercancel', this._cancelPointer, true);
 this._offScene = app.bus.on('scene', () => this._onScene());
 this.hud = new TrackerHud(document.getElementById('viewport'));
-this.app.viewport.fxGrid = !!this.state.look.grid;
+vp.fxGrid = !!st.look.grid;
 this.applyBg();
-this.backend.install();
+backend.install();
 this._offExperimentFrame = app.bus.on('rendered', () => this._experimentRendered());
-app.nav.animateTo({ target: new THREE.Vector3(0, 0, 0), distance: 5.2 }, 0);
+nav.animateTo({ target: new THREE.Vector3(0, 0, 0), distance: 5.2 }, 0);
 this.syncLookFromPoints();
 if (this.pm.ready) {
-this.state.look.colorBy = 'model';
+st.look.colorBy = 'model';
 this.pm.play();
 if (this.pm.kind === 'video') this.useVideoAudio().catch(() => {});
 }
-this._hist = { undo: [], redo: [], last: null };
-this._histT = setTimeout(() => this._histCommit(), 600);
-if (this.pm.playing && this.state.source === 'media') this.pm.play();
+clearTimeout(this._histT);
+this._histT = null;
+this._hist = { undo: [], redo: [], last: this._snap() };
 this._lastT = performance.now();
 this._loop();
 this.emit();
+saved.entry = null;
+} catch (e) {
+if (this._saved !== saved) return;
+console.error(e);
+this.exit();
+app.ui.idle();
+throw e;
+}
 }
 exit() {
 if (!this.active) return;
+const saved = this._saved;
+const app = this.app;
+const vp = app.viewport;
+const nav = app.nav;
 this.active = false;
+this._saved = null;
+this._buildVersion = (this._buildVersion || 0) + 1;
+this._pfT = (this._pfT || 0) + 1;
 this.animPlaying = false;
-this.animRec = false;
+this._releaseCharSync();
 this.stopRecording();
+this.animRec = false;
 this.pause();
 this._videoToEditor();
 cancelAnimationFrame(this._raf);
 this._syncPaintLock(true);
+this._brushPointer = this._down = null;
+this.mouseOn = false;
 clearTimeout(this._sceneT);
-this._offScene && this._offScene();
+clearTimeout(this._prefetchT);
+clearTimeout(this._histT);
+this._histT = null;
+this._histBusy = false;
+this._hist = null;
+this._cancelScreenLoad();
+this._D.request = null;
+this._D.busy = false;
+this._offScene?.();
+this._offScene = null;
 this._offExperimentFrame?.();
 this._offExperimentFrame = null;
 this.hud?.dispose();
 this.hud = null;
 this.backend?.dispose();
 this.backend = null;
-if (this.camTracker) {
-this._stopCam();
-this.camTracker = null;
-}
-this.app.viewport.applyRenderSettings();
-const vp = this.app.viewport;
+if (this.camTracker || this._camRequest || this.camBox) this._stopCam();
+this._clearFrames();
+this._mtTransition = false;
+this._mtStyle = null;
 this._disposePoints();
+this.shared = null;
 this._experimentMotion = null;
 this._experimentGains = null;
 this._materialVideo = this._materialScreen = null;
-vp.root.visible = this._saved?.rootVisible !== false;
-vp.fxHide = false;
+vp.root.visible = saved.rootVisible;
+vp.fxHide = saved.fxHide;
+vp.fxGrid = saved.fxGrid;
+vp.fxFloorY = saved.fxFloorY;
 const stage = document.querySelector('.stage');
 stage.removeEventListener('pointermove', this._move);
 stage.removeEventListener('pointerleave', this._leave);
 stage.removeEventListener('pointerdown', this._dn);
-stage.removeEventListener('pointerup', this._up);
-document.getElementById('app').classList.remove('fx-mode', 'fx-focus');
-this.app.display.apply();
-this.app.nav.frameAll(false);
+window.removeEventListener('pointerup', this._up, true);
+window.removeEventListener('pointercancel', this._cancelPointer, true);
+const appEl = document.getElementById('app');
+appEl.classList.remove('fx-mode', 'fx-focus');
+const entry = saved.entry;
+if (entry) {
+const st = this.state;
+st.source = entry.source;
+st.count = entry.count;
+st.look.autoRotate = entry.autoRotate;
+st.look.colorBy = entry.colorBy;
+st.layers.frames.on = entry.frames;
+if (st.layers.chrono) st.layers.chrono.on = entry.chrono;
+this.curKey = entry.curKey;
+this.cloudKey = entry.cloudKey;
+this.sourceType = entry.sourceType;
+this._vidEl = entry.vidEl;
+if (!entry.mediaPlaying && entry.media.playing) entry.media.pause();
+for (const obj of entry.selection) if (app.model.isDescendant(obj, vp.root)) app.model.select(obj, { add: true });
+if (entry.focus) appEl.classList.add('fx-focus');
+}
+vp.applyRenderSettings();
+app.display.apply();
+const { target, ortho, autoOrtho, ...camera } = saved.camera;
+nav.cancelTween();
+nav.target.copy(target);
+Object.assign(nav, camera);
+const projectionChanged = nav.ortho !== ortho;
+nav.setOrtho(ortho, autoOrtho);
+if (!entry && !saved.hadContent && !vp.getBounds(vp.root).isEmpty()) nav.frameAll(false);
+else if (!projectionChanged) nav.applyCamera();
 vp.invalidate();
 this.emit();
 }

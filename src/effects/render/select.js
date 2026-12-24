@@ -55,8 +55,11 @@ export async function createBackend(kind, engine) {
 		if (gpu) {
 			if (!gpu.watched) {
 				gpu.watched = true;
-				gpu.device.lost.then(() => {
+				gpu.device.lost.then((info) => {
 					gpuPromise = null;
+					gpu.lost = true;
+					if (gpu.backend) gpu.backend.lost = true;
+					if (info && info.reason !== 'destroyed') markGpuBad('устройство потеряно: ' + (info.message || info.reason));
 				});
 			}
 			const b = new WebGPUBackend(engine, gpu);

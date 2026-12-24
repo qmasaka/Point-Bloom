@@ -57,10 +57,8 @@ export class WebGPUBackend extends RenderBackend {
 		this.surface = new WebGPUSurface(this.gpu.device, this.gpu.format);
 		this.meshes = { links: new WebGPUMesh(this.pts, 'links'), scope: new WebGPUMesh(this.pts, 'scope') };
 		this.hasHistory = false;
-		this.gpu.device.lost.then((info) => {
-			this.lost = true;
-			if (info && info.reason !== 'destroyed') markGpuBad('устройство потеряно: ' + (info.message || info.reason));
-		});
+		this.gpu.backend = this;
+		this.lost = this.gpu.lost;
 		e._glDormant = true;
 	}
 
@@ -68,11 +66,13 @@ export class WebGPUBackend extends RenderBackend {
 		try {
 			await Promise.all([this.pts.prepare(), this.post.prepare()]);
 		} catch (e) {
+			if (this.lost || this.gpu.backend !== this) return;
 			this.lost = true;
 			markGpuBad('не собрались шейдеры: ' + (e && e.message ? e.message : e), true);
 			return;
 		}
-		setTimeout(() => {
+		if (this.lost || this.gpu.backend !== this) return;
+		this.goodTimer = setTimeout(() => {
 			if (!this.lost) markGpuGood();
 		}, 60000);
 		this._syncCloud();
@@ -211,16 +211,17 @@ export class WebGPUBackend extends RenderBackend {
 		}
 		const fr = sh.uFrTex.value;
 		if (fr && fr.isDataArrayTexture && fr.image.data && (S.fr !== fr || S.frVer !== fr.version)) {
+			const { data, width, height, depth } = fr.image;
+			const layers = S.fr === fr && fr.layerUpdates?.size ? fr.layerUpdates : null;
+			pts.setFrames(data, width, height, depth, layers);
 			S.fr = fr;
 			S.frVer = fr.version;
-			pts.setFrames(fr.image.data, fr.image.width, fr.image.height, fr.image.depth);
+			fr.clearLayerUpdates?.();
 		}
 		const hero = e.hero;
-		if (hero && hero.visible) {
-			const ht = sh.uHeroTex.value;
-			const v = ht && ht.image;
-			if (v && v.videoWidth && v.readyState >= 2) pts.setHeroSource(v, v.videoWidth, v.videoHeight);
-		}
+		const v = hero?.visible ? sh.uHeroTex.value?.image : null;
+		if (v?.videoWidth && v.readyState >= 2) pts.setHeroSource(v, v.videoWidth, v.videoHeight);
+		else pts.setHeroSource(null);
 		this._syncScreen();
 	}
 
@@ -232,6 +233,7 @@ export class WebGPUBackend extends RenderBackend {
 			const img = sh.uScrTex.value?.image;
 			if (img && img.videoWidth && img.readyState >= 2) pts.setScreenSource(img, img.videoWidth, img.videoHeight);
 			else if (img && img.complete && img.naturalWidth) pts.setScreenSource(img, img.naturalWidth, img.naturalHeight);
+			else pts.setScreenSource(null);
 			const dep = sh.uScrDep.value;
 			if (sh.uScrD.value.x > 1.5 && dep?.image?.data && (S.scrDep !== dep || S.scrDepVer !== dep.version)) {
 				S.scrDep = dep;
@@ -247,11 +249,12 @@ export class WebGPUBackend extends RenderBackend {
 				pts.setScreenMemory(mem.image.data, W, mem.image.height, d ? [Math.floor(d[0] / W), Math.ceil(d[1] / W)] : null);
 				mem.userData.dirty = null;
 			}
-		}
+		} else pts.setScreenSource(null);
 		const slit = sh.uSlitTex.value;
-		if (sh.uSlit.value.x > 0.001 && slit?.isDataArrayTexture && slit.image.data && (S.slit !== slit || S.slitVer !== slit.version)) {
+		const useHistory = sh.uSlit.value.x > 0.001 || sh.uTsplit.value.x > 0.001 || sh.uMrel.value.x > 0.001;
+		if (useHistory && slit?.isDataArrayTexture && slit.image.data && (S.slit !== slit || S.slitVer !== slit.version)) {
 			const im = slit.image;
-			const layers = S.slit === slit && slit.layerUpdates?.size ? [...slit.layerUpdates] : null;
+			const layers = S.slit === slit && slit.version === S.slitVer + 1 && slit.layerUpdates?.size ? slit.layerUpdates : null;
 			S.slit = slit;
 			S.slitVer = slit.version;
 			pts.setSlit(im.data, im.width, im.height, im.depth, layers);
@@ -335,10 +338,21 @@ export class WebGPUBackend extends RenderBackend {
 		const gpuReady = !this.lost && this.pts.ready(true) && this.post.ready('out');
 		const wantGl = !gpuReady || this._glOnly();
 		if (wantGl) this.wakeGl();
+		const wasGl = this.useGl;
 		this.useGl = wantGl && this.glWarm && e._fxCovered();
 		if (this.useGl) {
 			this.stats.gl++;
-			this.sync.slit = null;
+			if (!wasGl) {
+				for (const [key, tex] of [['fr', e.shared.uFrTex.value], ['slit', e.shared.uSlitTex.value]]) {
+					if (tex?.isDataArrayTexture) {
+						for (let k = 0; k < tex.image.depth; k++) tex.addLayerUpdate(k);
+						tex.needsUpdate = true;
+					}
+					this.sync[key] = null;
+				}
+				this.pts.setScreenSource(null);
+				this.pts.setHeroSource(null);
+			}
 			this.canvas.style.visibility = 'hidden';
 			e.points.visible = true;
 			this.gl.hook(renderer, scene, camera);
@@ -460,7 +474,8 @@ export class WebGPUBackend extends RenderBackend {
 		} else {
 			this.hasHistory = false;
 		}
-		post.run(enc, 'out', pts.ctx.getCurrentTexture().createView(), size, { uBloom: bloom, uAberration: ab, uSat: e.state.look.sat ?? 1, uMerge: e.state.look.merge || 0, uMergeR: e.state.look.mergeR ?? 0.4, uRes: size, uExposure: common.uExposure, uTone: common.uTone }, { uTex: src });
+		const splatAlpha = !add && shared.uSplat.value.x > 0.5;
+		post.run(enc, splatAlpha ? 'outSplat' : 'out', pts.ctx.getCurrentTexture().createView(), size, { uBloom: bloom, uAberration: ab, uSat: e.state.look.sat ?? 1, uMerge: e.state.look.merge || 0, uMergeR: e.state.look.mergeR ?? 0.4, uRes: size, uSplatAlpha: splatAlpha ? 1 : 0, uExposure: common.uExposure, uTone: common.uTone }, { uTex: src });
 		D.queue.submit([enc.finish()]);
 		pts.pickMap();
 	}
@@ -494,6 +509,8 @@ export class WebGPUBackend extends RenderBackend {
 	}
 
 	dispose() {
+		if (this.gpu.backend === this) this.gpu.backend = null;
+		clearTimeout(this.goodTimer);
 		const e = this.engine;
 		const vp = e.app.viewport;
 		vp.renderHook = null;

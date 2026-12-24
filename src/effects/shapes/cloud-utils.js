@@ -25,7 +25,7 @@ export function reorderSplat(s, src) {
 }
 
 export function fitCount(c, n) {
-	if (c.count === n) return c;
+	if (!c.count || c.count === n) return c;
 	const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Float32Array(n * 3);
 	const src = new Int32Array(n);
 	for (let i = 0; i < n; i++) {
@@ -41,6 +41,7 @@ export function fitCount(c, n) {
 }
 
 export function normalizeCloud(c) {
+	if (!c.count) return c;
 	const p = c.positions;
 	let minx = Infinity, miny = Infinity, minz = Infinity, maxx = -Infinity, maxy = -Infinity, maxz = -Infinity;
 	for (let i = 0; i < p.length; i += 3) {

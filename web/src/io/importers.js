@@ -41,35 +41,72 @@ export const IMAGE_EXT = ['png', 'apng', 'jpg', 'jpeg', 'jpe', 'jfif', 'pjpeg', 
 const isModelFile = (f) => extOf(f.name) in MODEL_FORMATS;
 const isImageFile = (f) => IMAGE_EXT.includes(extOf(f.name));
 export const ACCEPT_ALL = ['.zip', '.mtl', '.bin', ...Object.keys(MODEL_FORMATS).map((e) => '.' + e), ...IMAGE_EXT.map((e) => '.' + e), '.mp4', '.webm', '.mov', '.pcv'].join(',');
+function resourcePath(path) {
+const parts = [];
+for (const part of path.replace(/\\/g, '/').split('/')) {
+if (part === '..') parts.pop();
+else if (part && part !== '.') parts.push(part);
+}
+return parts.join('/');
+}
 class ResourceMap {
-constructor(files) {
+constructor(files, archiveEntries) {
 this.files = files;
+this.archiveEntries = archiveEntries;
+this.byPath = new Map();
 this.byName = new Map();
 this.byStem = new Map();
 this.urls = new Map();
+this.usedImages = new Set();
 for (const f of files) {
-const n = baseName(f.name).toLowerCase();
-this.byName.set(n, f);
-this.byStem.set(stripExt(n), f);
+const archive = this.archiveOf(f);
+const path = this.pathOf(f);
+const name = baseName(path).toLowerCase();
+if (!this.byPath.has(archive)) this.byPath.set(archive, new Map());
+this.byPath.get(archive).set(path, f);
+for (const [index, key] of [[this.byName, name], [this.byStem, stripExt(name)]]) {
+if (!index.has(key)) index.set(key, []);
+index.get(key).push(f);
 }
 }
-clean(p) {
-let s = String(p || '');
+}
+archiveOf(file) {
+return this.archiveEntries.get(file)?.archive || null;
+}
+pathOf(file) {
+return resourcePath(this.archiveEntries.get(file)?.path || file.webkitRelativePath || file.name);
+}
+find(path, source) {
+if (!path) return null;
 try {
-s = decodeURIComponent(s);
+path = decodeURIComponent(path);
 } catch (e) {
 }
-return baseName(s.replace(/^\.\//, '')).toLowerCase();
+const archive = this.archiveOf(source);
+const index = this.byPath.get(archive);
+const sourcePath = this.pathOf(source);
+const dir = sourcePath.slice(0, sourcePath.lastIndexOf('/') + 1);
+const relative = resourcePath(dir + path);
+const absolute = resourcePath(path);
+const name = baseName(absolute).toLowerCase();
+const sameName = this.byName.get(name);
+const local = sameName?.filter((f) => this.archiveOf(f) === archive);
+const folded = (path) => local?.find((f) => this.pathOf(f).toLowerCase() === path.toLowerCase());
+const exact = index.get(relative) || folded(relative) || index.get(absolute) || folded(absolute);
+if (exact) return exact;
+for (const matches of [sameName, this.byStem.get(stripExt(name))]) {
+if (!matches) continue;
+const scoped = matches === sameName ? local : matches.filter((f) => this.archiveOf(f) === archive);
+if (scoped.length === 1) return scoped[0];
+if (matches.length === 1) return matches[0];
 }
-find(path) {
-const n = this.clean(path);
-if (!n) return null;
-return this.byName.get(n) || this.byStem.get(stripExt(n)) || null;
+return null;
 }
-urlFor(path) {
+urlFor(path, source) {
 if (/^(data|blob|https?):/i.test(path)) return path;
-const f = this.find(path);
+const f = this.find(path, source);
 if (!f) return null;
+if (isImageFile(f)) this.usedImages.add(f);
 if (!this.urls.has(f)) this.urls.set(f, URL.createObjectURL(f));
 return this.urls.get(f);
 }
@@ -77,10 +114,10 @@ dispose() {
 for (const u of this.urls.values()) URL.revokeObjectURL(u);
 }
 }
-function makeManager(res, ctx) {
+function makeManager(res, ctx, file) {
 const m = new THREE.LoadingManager();
 m.setURLModifier((url) => {
-const u = res.urlFor(url);
+const u = res.urlFor(url, file);
 if (u) return u;
 if (!/^(data|blob|https?):/i.test(url)) {
 ctx.missing.add(baseName(url));
@@ -126,7 +163,7 @@ let materials = null;
 const wanted = [...text.matchAll(/^mtllib\s+(.+)$/gm)].map((m) => m[1].trim());
 let mtlFile = null;
 for (const w of wanted) {
-mtlFile = res.find(w);
+mtlFile = res.find(w, file);
 if (mtlFile && extOf(mtlFile.name) === 'mtl') break;
 mtlFile = null;
 }
@@ -138,8 +175,9 @@ if (mtlFile) {
 const creator = new MTLLoader().parse(await readTextSmart(mtlFile), '');
 creator.loadTexture = (url) => {
 const tex = new THREE.Texture();
-const f = res.find(url);
-if (f && IMAGE_EXT.includes(extOf(f.name))) {
+const f = res.find(url, mtlFile);
+if (f && isImageFile(f)) {
+res.usedImages.add(f);
 ctx.pending.push(
 fillTextureFromFile(tex, f).catch((e) => ctx.warnings.push(`Текстура «${baseName(url)}»: ${e.message}`))
 );
@@ -158,7 +196,7 @@ if (materials) loader.setMaterials(materials);
 return loader.parse(text);
 }
 async function loadGLTF(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const loader = new GLTFLoader(manager);
 loader.setMeshoptDecoder(MeshoptDecoder);
 const ext = extOf(file.name);
@@ -170,7 +208,7 @@ gltf.scene.userData.clips = gltf.animations || [];
 return gltf.scene;
 }
 async function loadFBX(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new FBXLoader(manager).parse(await file.arrayBuffer(), '');
 await wait;
@@ -178,45 +216,36 @@ obj.userData.clips = obj.animations || [];
 return obj;
 }
 async function loadDAE(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const dae = new ColladaLoader(manager).parse(await file.text(), '');
 await wait;
 return dae.scene;
 }
 async function load3DS(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new TDSLoader(manager).parse(await file.arrayBuffer(), '');
 await wait;
 return obj;
 }
 async function load3MF(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new ThreeMFLoader(manager).parse(await file.arrayBuffer());
 await wait;
 return obj;
 }
 async function loadAMF(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 return new AMFLoader(manager).parse(await file.arrayBuffer());
 }
 async function loadUSDZ(file, res, ctx) {
-const manager = makeManager(res, ctx);
+const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager, 8000);
 const obj = new USDZLoader(manager).parse(await file.arrayBuffer());
 await wait;
 return obj;
-}
-function geometryToObject(geometry, name) {
-if (geometry.index || (geometry.attributes.position && geometry.attributes.normal && !geometry.userData.pointsOnly)) {
-const hasColor = !!geometry.attributes.color;
-const mat = new THREE.MeshStandardMaterial({ name: name || 'Material', color: hasColor ? 0xffffff : 0xb9bec7, roughness: 0.65, metalness: 0.05, vertexColors: hasColor });
-return new THREE.Mesh(geometry, mat);
-}
-const hasColor = !!geometry.attributes.color;
-return new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.01, vertexColors: hasColor, color: hasColor ? 0xffffff : 0xdddddd, sizeAttenuation: true }));
 }
 async function loadSTL(file) {
 const g = new STLLoader().parse(await file.arrayBuffer());
@@ -307,19 +336,47 @@ pcd: loadPCD,
 xyz: loadXYZ,
 off: loadOFF,
 };
+function localBounds(obj) {
+const bounds = new THREE.Box3();
+const box = new THREE.Box3();
+const collect = (node, matrix) => {
+const g = node.geometry;
+if (g) {
+if (!g.boundingBox) g.computeBoundingBox();
+bounds.union(box.copy(g.boundingBox).applyMatrix4(matrix));
+}
+for (const child of node.children) collect(child, new THREE.Matrix4().multiplyMatrices(matrix, child.matrix));
+};
+collect(obj, new THREE.Matrix4());
+return bounds;
+}
 function centerObject(obj) {
+obj.updateWorldMatrix(true, true);
 const box = new THREE.Box3().setFromObject(obj);
 if (box.isEmpty()) return;
-const c = box.getCenter(new THREE.Vector3());
-if (c.lengthSq() < 1e-18) return;
+const c = new THREE.Vector3();
+if (obj.matrixWorld.determinant()) obj.worldToLocal(box.getCenter(c));
+else localBounds(obj).getCenter(c);
+if (!c.lengthSq()) return;
 if (obj.isMesh || obj.isPoints) {
+const geometry = obj.geometry;
+obj.traverse((child) => {
+if (child !== obj && child.geometry === geometry && obj.geometry === geometry) obj.geometry = geometry.clone();
+});
 obj.geometry.translate(-c.x, -c.y, -c.z);
-if (obj.userData.splat) translateSplat(obj, -c.x, -c.y, -c.z);
-obj.position.add(c);
-} else {
-for (const k of obj.children) k.position.sub(c);
-obj.position.add(c);
+if (!obj.geometry.morphTargetsRelative && obj.geometry.morphAttributes.position) {
+const shift = new THREE.Matrix4().makeTranslation(-c.x, -c.y, -c.z);
+for (const morph of obj.geometry.morphAttributes.position) morph.applyMatrix4(shift);
 }
+if (obj.userData.splat) translateSplat(obj, -c.x, -c.y, -c.z);
+}
+for (const child of obj.children) {
+if (!child.matrixAutoUpdate) child.position.setFromMatrixPosition(child.matrix);
+child.position.sub(c);
+if (!child.matrixAutoUpdate) child.matrix.setPosition(child.position);
+}
+obj.position.copy(c.applyMatrix4(obj.matrix));
+if (!obj.matrixAutoUpdate) obj.matrix.setPosition(obj.position);
 obj.updateMatrixWorld(true);
 }
 function processImported(root, fileName, ctx, opts) {
@@ -352,11 +409,12 @@ for (const m of matCache.values()) finalizeMaterial(m);
 let top = root;
 if (!(root.isMesh || root.isPoints)) {
 const kids = root.children.filter((c) => !c.userData.helper);
-if (kids.length === 1 && (root.type === 'Group' || root.type === 'Scene') && root.position.lengthSq() === 0 && root.scale.x === 1 && root.rotation.x === 0 && root.rotation.y === 0 && root.rotation.z === 0) {
+if (root.matrixAutoUpdate) root.updateMatrix();
+if (kids.length === 1 && (root.type === 'Group' || root.type === 'Scene') && root.matrix.equals(new THREE.Matrix4())) {
 top = kids[0];
 top.removeFromParent();
 } else if (root.isScene) {
-const grp = new THREE.Group();
+const grp = new THREE.Group().copy(root, false);
 for (const k of [...root.children]) grp.add(k);
 top = grp;
 }
@@ -368,7 +426,6 @@ top.traverse((o) => {
 if (o.isSkinnedMesh) rigged = true;
 });
 if (opts.centerOrigin && !rigged) {
-top.updateMatrixWorld(true);
 centerObject(top);
 }
 return top;
@@ -386,7 +443,9 @@ let n = 0;
 for (const [rawPath, bytes] of Object.entries(entries)) {
 const path = rawPath.replace(/\\/g, '/');
 if (path.endsWith('/') || !baseName(path) || path.includes('__MACOSX') || baseName(path).startsWith('.')) continue;
-out.push(new File([bytes], baseName(path), { type: '' }));
+const file = new File([bytes], baseName(path), { type: '' });
+ctx.archiveEntries.set(file, { archive: f, path });
+out.push(file);
 n++;
 }
 ctx.notes.push(`Архив «${f.name}»: ${n} файл(ов)`);
@@ -397,9 +456,9 @@ ctx.warnings.push(`Не удалось распаковать «${f.name}»: ${e
 return out;
 }
 export async function importFiles(app, fileList, { mode = 'auto', opts } = {}) {
-const ctx = { pending: [], warnings: [], missing: new Set(), notes: [], report: {} };
+const ctx = { pending: [], warnings: [], missing: new Set(), notes: [], report: {}, archiveEntries: new WeakMap() };
 const options = opts || app.settings.importOpts;
-let files = await expandZips(Array.from(fileList), ctx);
+const files = await expandZips(Array.from(fileList), ctx);
 const models = files.filter(isModelFile);
 const images = files.filter(isImageFile);
 const result = { models: [], warnings: ctx.warnings, assigned: [] };
@@ -411,7 +470,7 @@ ctx.warnings.push('Не нашёл поддерживаемых файлов. Н
 }
 return result;
 }
-const res = new ResourceMap(files);
+const res = new ResourceMap(files, ctx.archiveEntries);
 const loaded = [];
 for (let i = 0; i < models.length; i++) {
 const f = models[i];
@@ -434,8 +493,7 @@ ctx.warnings.push(`Не удалось открыть «${f.name}»: ${msg}`);
 }
 res.dispose();
 if (!loaded.length) return result;
-let replace = mode === 'replace';
-if (mode === 'auto') replace = app.model.renderables().length === 0;
+const replace = mode === 'replace' || (mode === 'auto' && app.model.renderables().length === 0);
 if (replace) app.model.clear();
 app.display.apply();
 const placed = replace ? new THREE.Box3() : app.viewport.getBounds(app.viewport.root);
@@ -453,11 +511,26 @@ placed.union(app.viewport.getBounds(object));
 }
 app.model.changed();
 result.models = loaded.map((l) => l.file.name);
+result.objects = loaded.map((l) => l.object);
 app.model.select(loaded.length === 1 ? loaded[0].object : null);
-if (images.length) {
+if (mode === 'add') {
+const added = loaded.map((l) => l.object);
+app.history.push({
+label: 'Добавить модель',
+undo: () => {
+for (const object of added) app.model.remove(object);
+},
+redo: () => {
+for (const object of added) app.model.add(object, app.viewport.root);
+app.model.select(added.length === 1 ? added[0] : null);
+},
+}, false);
+}
+const unusedImages = images.filter((f) => !res.usedImages.has(f));
+if (unusedImages.length) {
 const hasTextures = app.model.materials().some((m) => SLOTS.some((s) => m[s.key]));
 if (!hasTextures || !models.some((f) => extOf(f.name) === 'obj')) {
-result.assigned = await assignTextureFiles(app, images, null, { quiet: true });
+result.assigned = await assignTextureFiles(app, unusedImages, null, { quiet: true });
 }
 }
 if (ctx.missing.size) ctx.warnings.push('Не найдены текстуры: ' + [...ctx.missing].slice(0, 6).join(', ') + (ctx.missing.size > 6 ? '…' : '') + '. Перетащите их вместе с моделью или добавьте на вкладке «Материал».');
@@ -486,32 +559,30 @@ slotKey = 'map';
 try {
 app.ui.busy('Загружаю текстуру ' + f.name);
 const tex = await loadTextureFile(f);
-const old = target[slotKey];
-const placed = assignTexture(target, slotKey, tex);
-const m = target;
+const before = app.captureMaterial(target);
+assignTexture(target, slotKey, tex);
+const after = app.captureMaterial(target);
 app.history.push(
 {
 label: 'Текстура: ' + f.name,
 redo: () => {
-m[slotKey] = placed;
-m.needsUpdate = true;
-app.afterMaterialChange();
+app.applyMaterialState(target, after);
+app.afterMaterialChange({ record: false });
 },
 undo: () => {
-m[slotKey] = old || null;
-m.needsUpdate = true;
-app.afterMaterialChange();
+app.applyMaterialState(target, before);
+app.afterMaterialChange({ record: false });
 },
 },
 false
 );
-assigned.push({ file: f.name, slot: slotKey, material: m.name || 'Материал' });
+assigned.push({ file: f.name, slot: slotKey, material: target.name || 'Материал' });
 } catch (e) {
 console.error(e);
 app.toast(`Не удалось загрузить «${f.name}»: ${e.message}`, 'error');
 }
 }
-app.afterMaterialChange();
+app.afterMaterialChange({ record: false });
 if (assigned.length && !quiet) {
 const label = assigned.map((a) => `${slotByKey(a.slot).short}`).join(', ');
 app.toast(`Текстура применена (${label}) к «${assigned[0].material}»`, 'ok');

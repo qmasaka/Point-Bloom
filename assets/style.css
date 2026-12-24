@@ -351,6 +351,7 @@ button {
 }
 .btn-block {
 	width: 100%;
+	min-width: 0;
 }
 .btn-sm {
 	height: 28px;
@@ -359,6 +360,9 @@ button {
 }
 .btn-label {
 	line-height: 1;
+	min-width: 0;
+	overflow-x: clip;
+	text-overflow: ellipsis;
 }
 
 .toolrail {
@@ -2829,6 +2833,7 @@ body {
 }
 .fx-layer-body {
 	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	gap: 10px;
 }
 .fx-palettes {
@@ -3686,16 +3691,6 @@ body.is-resizing-h * {
 	color: #14161b !important;
 	box-shadow: 0 0 12px rgba(255, 255, 255, 0.4);
 }
-.fx-anim-rew {
-	width: 28px !important;
-	height: 28px !important;
-	border-radius: 50% !important;
-	color: var(--text-dim) !important;
-}
-.fx-anim-rew:hover {
-	color: var(--text) !important;
-	background: rgba(255, 255, 255, 0.08) !important;
-}
 .fx-anim-timecode {
 	display: inline-flex;
 	align-items: baseline;
@@ -3786,16 +3781,6 @@ body.is-resizing-h * {
 	font-size: 12px;
 	padding: 0 10px;
 	gap: 5px;
-}
-.fx-anim-close {
-	width: 28px !important;
-	height: 28px !important;
-	border-radius: 50% !important;
-	color: var(--text-dim) !important;
-}
-.fx-anim-close:hover {
-	color: var(--text) !important;
-	background: rgba(255, 255, 255, 0.08) !important;
 }
 
 .fx-anim-menu {
@@ -5006,7 +4991,7 @@ body.is-resizing-h * {
 }
 .slot {
 	grid-template-columns: 40px minmax(0, 1fr) auto;
-	gap: 10px;
+	gap: 8px;
 }
 .slot-thumb {
 	width: 40px;
@@ -5014,7 +4999,7 @@ body.is-resizing-h * {
 }
 .slot.is-empty .slot-info {
 	grid-template-columns: minmax(0, 1fr) auto;
-	gap: 8px;
+	gap: 4px;
 }
 .slot.is-empty .slot-file {
 	font-size: 11px;
@@ -5587,6 +5572,9 @@ html.perf-lite #app.no-model .stage canvas.gl { filter: brightness(0.8); transfo
 @container app (min-width: 901px) {
 	.fx-focus .fx-cam { left: 18px; bottom: 18px; }
 	.fx-mode .fx-anim { bottom: 12px; left: 14px; right: 14px; width: auto; max-width: none; }
+}
+@container app (min-width: 901px) and (max-width: 1560px) {
+	.fx-mode:not(.fx-focus) .fx-cam { top: 66px; bottom: auto; }
 }
 .fx-anim { container-type: inline-size; }
 @container (max-width: 470px) { .fx-anim-hint { display: none; } }

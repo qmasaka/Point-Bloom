@@ -107,5 +107,8 @@ export function makeCamMovable(box, appEl, viewport) {
 	const mo = new MutationObserver(apply);
 	mo.observe(appEl, { attributes: true, attributeFilter: ['class'] });
 	window.addEventListener('resize', clamp);
-	box._camCleanup = () => mo.disconnect();
+	box._camCleanup = () => {
+		mo.disconnect();
+		window.removeEventListener('resize', clamp);
+	};
 }

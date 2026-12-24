@@ -50,7 +50,14 @@ box.querySelector('code').textContent = String(e && e.message ? e.message : e);
 }
 import { iconsReady } from './ui/icons.js';
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+const warmCache = (reg) => {
+const urls = [new URL('./', location.href).href, ...performance.getEntriesByType('resource').map((r) => r.name)].filter((u) => u.startsWith('https:'));
+reg.active?.postMessage({ type: 'warm', urls: [...new Set(urls)] });
+};
+window.addEventListener('load', () => {
+navigator.serviceWorker.register('sw.js').catch(() => {});
+navigator.serviceWorker.ready.then((reg) => setTimeout(() => warmCache(reg), 4000));
+});
 }
 let installEvent = null;
 window.addEventListener('beforeinstallprompt', (e) => {

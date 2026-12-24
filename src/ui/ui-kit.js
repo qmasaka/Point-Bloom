@@ -389,7 +389,7 @@ export function select({ options = [], value, onChange, placeholder = 'Выбр�
 
 export function parseHuman(s) {
 	const t = String(s).toLowerCase().replace(/\s/g, '').replace(',', '.');
-	const m = /^(-?[\d.]+)(млн|м|m|тыс\.?|к|k)?/.exec(t);
+	const m = /^(-?[\d.]+)(?:(млн|м|m|тыс\.?|к|k)(?![a-zа-яё/]))?/.exec(t);
 	if (!m) return NaN;
 	const mult = !m[2] ? 1 : /^(млн|м|m)$/.test(m[2]) ? 1e6 : 1e3;
 	return parseFloat(m[1]) * mult;
@@ -410,7 +410,6 @@ export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onCh
 	const range = h('input', { type: 'range', class: 'range', min: scaled ? 0 : min, max: scaled ? 1000 : max, step: scaled ? 1 : step, value: toPos(value) });
 	const out = h('input', { type: 'text', class: 'num-out', inputmode: 'decimal', 'aria-label': 'Значение' });
 	const cur = () => fromPos(parseFloat(range.value));
-	const frac = (v) => clamp(log ? Math.log(Math.max(v, lo) / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo), 0, 1);
 	const unfrac = (f) => {
 		const v = log ? lo * Math.pow(hi / lo, f) : lo + f * (hi - lo);
 		return clamp(Math.round(v / step) * step, lo, hi);
@@ -758,7 +757,11 @@ export function colorField({ value = '#ffffff', onInput, onChange }) {
 		if (pop && !pop.contains(e.target) && !dot.contains(e.target)) close();
 	};
 	const esc = (e) => {
-		if (e.key === 'Escape') close();
+		if (e.key !== 'Escape') return;
+		e.preventDefault();
+		e.stopPropagation();
+		close();
+		dot.focus();
 	};
 	const open = () => {
 		if (openPicker) openPicker();
@@ -828,10 +831,12 @@ export function colorField({ value = '#ffffff', onInput, onChange }) {
 				const up = () => {
 					el.removeEventListener('pointermove', move);
 					el.removeEventListener('pointerup', up);
+					el.removeEventListener('pointercancel', up);
 					onChange && onChange(cur);
 				};
 				el.addEventListener('pointermove', move);
 				el.addEventListener('pointerup', up);
+				el.addEventListener('pointercancel', up);
 				move(e);
 			});
 		};

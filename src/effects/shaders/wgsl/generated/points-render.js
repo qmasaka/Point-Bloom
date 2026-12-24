@@ -190,6 +190,9 @@ var<private> gl_FragColor: vec4f;
 var<private> gl_PointCoord: vec2f;
 
 fn frag_main_() {
+	if ((vSp.w < 0.0)) {
+		discard;
+	}
 	var c: vec2f = (gl_PointCoord - 0.5);
 	if ((vSp.w > 0.0)) {
 		var q: vec2f = vec2f(c.x, -c.y);

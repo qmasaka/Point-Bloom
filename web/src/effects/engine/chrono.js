@@ -49,7 +49,7 @@ if (C.on && !p.c) {
 this.state.look.autoRotate = false;
 if (this.points) this.points.rotation.set(0, 0, 0);
 this._chronoX = 0;
-if (C.mask === 'person') this._segInit();
+if (C.mask === 'person' && this.videoLoaded) this._segInit();
 this.emit();
 }
 p.c = !!C.on;

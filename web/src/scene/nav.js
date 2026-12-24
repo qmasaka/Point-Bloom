@@ -11,7 +11,6 @@ bottom: { yaw: 0, pitch: HALF_PI, label: 'Снизу' },
 };
 const easeOut = (t) => 1 - Math.pow(1 - t, 3);
 const tmpV = new THREE.Vector3();
-const tmpQ = new THREE.Quaternion();
 const qYaw = new THREE.Quaternion();
 const qPitch = new THREE.Quaternion();
 const qRoll = new THREE.Quaternion();
@@ -119,6 +118,7 @@ const TAU = Math.PI * 2;
 const dyaw = ((((dest.yaw - from.yaw + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
 dest.yaw = from.yaw + dyaw;
 if (ms <= 0) {
+this.tween = null;
 this.target.copy(dest.target);
 this.yaw = dest.yaw;
 this.pitch = dest.pitch;
@@ -154,7 +154,7 @@ this.app.bus.emit('viewmode');
 resetView() {
 this.setOrtho(false);
 this.animateTo({ yaw: 0.7, pitch: -0.45 });
-this.frameAll(false);
+this.frameAll();
 }
 fitDistance(radius) {
 const half = THREE.MathUtils.degToRad(this.app.settings.render.fov) / 2;
@@ -232,7 +232,8 @@ this.distance = d1;
 this.applyCamera();
 }
 orbitStep(dYaw, dPitch) {
-this.animateTo({ yaw: this.yaw + dYaw, pitch: clamp(this.pitch + dPitch, -HALF_PI, HALF_PI) }, 160);
+const from = this.tween ? this.tween.to : this;
+this.animateTo({ yaw: from.yaw + dYaw, pitch: clamp(from.pitch + dPitch, -HALF_PI, HALF_PI) }, 160);
 if (this.ortho && this.autoOrtho && this.settings.autoPersp) this.setOrtho(false);
 }
 axisView() {
@@ -340,9 +341,9 @@ try {
 this.dom.releasePointerCapture(e.pointerId);
 } catch (err) {
 }
+if (this.pointers.size === 0) this.vp.container.classList.remove('nav-orbit', 'nav-pan', 'nav-zoom');
 if (!d) return;
 if (this.pointers.size === 0) {
-this.vp.container.classList.remove('nav-orbit', 'nav-pan', 'nav-zoom');
 if ((d.mode === 'pending' || d.mode === 'click') && !d.moved && d.button === 0 && e.type === 'pointerup') {
 this.app.bus.emit('click', e);
 }

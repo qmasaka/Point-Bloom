@@ -107,8 +107,9 @@ ctx.globalAlpha = 1;
 }
 hit(e) {
 const rect = screenRect(this.canvas);
-const x = e.clientX - rect.left;
-const y = e.clientY - rect.top;
+if (!rect.width || !rect.height) return null;
+const x = (e.clientX - rect.left) * this.size / rect.width;
+const y = (e.clientY - rect.top) * this.size / rect.height;
 for (let i = this.items.length - 1; i >= 0; i--) {
 const it = this.items[i];
 const r = it.positive ? 12 : 9.5;

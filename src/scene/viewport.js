@@ -106,9 +106,8 @@ export class Viewport {
 			this.invalidate();
 			app.toast && app.toast('Графика восстановлена, сцена обновлена', 'ok', 2500);
 		});
-		this._basePR = Math.min(window.devicePixelRatio || 1, perf.maxPR);
 		this._qs = 1;
-		this.renderer.setPixelRatio(this._basePR);
+		this.renderer.setPixelRatio(this._pr());
 		this.renderer.setClearColor(0x000000, 0);
 		this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 		this.maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
@@ -208,12 +207,14 @@ export class Viewport {
 		this.app.nav?.applyCamera();
 	}
 
-	getBounds(obj, target = new THREE.Box3()) {
+	getBounds(obj, target = new THREE.Box3(), preciseSkin = true) {
 		target.makeEmpty();
 		obj.updateWorldMatrix(true, true);
 		obj.traverse((o) => {
 			if (o.userData.helper || !o.geometry || !(o.isMesh || o.isPoints || o.isLine)) return;
-			if (o.isSkinnedMesh && o.skeleton) o.computeBoundingBox();
+			if (o.isSkinnedMesh && o.skeleton) {
+				if (preciseSkin || !o.boundingBox) o.computeBoundingBox();
+			}
 			else if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
 			const b = o.isSkinnedMesh && o.boundingBox ? o.boundingBox : o.geometry.boundingBox;
 			if (!b || b.isEmpty()) return;
@@ -229,7 +230,7 @@ export class Viewport {
 		this.updateSelectionBox();
 	}
 
-	updateSelectionBox() {
+	updateSelectionBox(preciseSkin = true) {
 		const list = this.app.model?.selection || [];
 		if (!list.length || !this.app.settings.overlays.bbox || this.fxHide) {
 			this.selBox.visible = false;
@@ -237,7 +238,7 @@ export class Viewport {
 			const box = this.selBox.box;
 			box.makeEmpty();
 			const tmp = new THREE.Box3();
-			for (const o of list) box.union(this.getBounds(o, tmp));
+			for (const o of list) box.union(this.getBounds(o, tmp, preciseSkin));
 			this.selBox.visible = !box.isEmpty();
 		}
 		this.invalidate();
@@ -292,9 +293,11 @@ export class Viewport {
 		else this.renderer.render(this.scene, this.camera);
 		const now = performance.now();
 		const dt = now - (this._lastT || 0);
+		const steady = !this._gap;
+		this._gap = false;
 		if (dt < 150) this.fps = (this.fps || 60) * 0.85 + (1000 / Math.max(dt, 1)) * 0.15;
 		this._lastT = now;
-		this._autoQuality(dt, now);
+		if (steady) this._autoQuality(dt, now);
 		app.bus.emit('rendered');
 	}
 
@@ -303,6 +306,7 @@ export class Viewport {
 		const fx = this.app.ui?.effectsEngine;
 		if (!s.autoQuality) {
 			if (this._qs !== 1) this.setScale(1);
+			document.documentElement.classList.remove('perf-flat');
 			return;
 		}
 		if (fx?.recording || fx?.animBusy) return;
@@ -314,20 +318,21 @@ export class Viewport {
 		if (now - (this._qT || 0) < 1500) return;
 		this._qT = now;
 		const fps = 1000 / this._qEma;
-		this._qLow = fps < 30 ? (this._qLow || 0) + 1 : 0;
+		const cap = s.fpsCap || perf.maxFps || 60;
+		this._qLow = fps < Math.min(30, cap * 0.85) ? (this._qLow || 0) + 1 : 0;
 		if (this._qLow >= 3 && this._qs > 0.6) {
 			this._qLow = 0;
 			this._qDown = now;
 			this.setScale(Math.max(0.6, this._qs * 0.85));
 			document.documentElement.classList.add('perf-flat');
-		} else if (fps > 56 && this._qs < 1 && now - (this._qDown || 0) > 20000) {
+		} else if (fps > Math.min(56, cap * 0.93) && this._qs < 1 && now - (this._qDown || 0) > 20000) {
 			this.setScale(Math.min(1, this._qs * 1.15));
 			if (this._qs >= 0.999) document.documentElement.classList.remove('perf-flat');
 		}
 	}
 
 	_pr() {
-		return this._basePR * this._qs;
+		return Math.min(window.devicePixelRatio || 1, perf.maxPR) * this._qs;
 	}
 
 	setScale(v) {
@@ -352,7 +357,7 @@ export class Viewport {
 		if (this.dirty || animating) {
 			this.dirty = false;
 			this.render();
-		}
+		} else this._gap = true;
 	}
 
 	start() {

@@ -22,11 +22,11 @@ export function createPointsPanel(app, root) {
 	const model = app.model;
 	const pt = app.settings.point;
 	const save = () => app.saveSettings();
-	const dev = getDevice(app);
 	const cap = () => Math.max(100000, getDevice(app).limits.cap);
 	pt.surfaceCount = Math.min(pt.surfaceCount, cap());
-	let current = null;
+	const clouds = [];
 	let busy = false;
+	let queued = false;
 
 	const hint = h('div', { class: 'field-hint hint' });
 	const showHint = () => {
@@ -47,7 +47,8 @@ export function createPointsPanel(app, root) {
 		value: pt.source,
 		onChange: (v) => {
 			pt.source = v;
-			save();
+			if (liveCurrent()) build({ auto: true });
+			else save();
 			sync();
 		},
 	});
@@ -64,8 +65,8 @@ export function createPointsPanel(app, root) {
 			showHint();
 		},
 		onChange: () => {
-			save();
-			build({ auto: true });
+			if (liveCurrent()) build({ auto: true });
+			else save();
 		},
 	});
 	const rowCount = field('Точек', count.el);
@@ -74,18 +75,62 @@ export function createPointsPanel(app, root) {
 	const status = h('div', { class: 'field-hint' });
 
 	function liveCurrent() {
-		if (current && !current.obj.parent) current = null;
-		return current;
+		const alive = clouds.filter((c) => c.obj.parent);
+		return alive.find((c) => c.obj === model.selected) || alive[alive.length - 1] || null;
 	}
 
 	function sources() {
 		const sel = model.selected;
 		const base = sel && !sel.isPoints ? model.meshesOf(sel) : model.meshes();
-		return base.filter((m) => app.viewport.isVisibleInTree(m));
+		const shown = base.filter((m) => app.viewport.isVisibleInTree(m));
+		return shown.length ? shown : base;
+	}
+
+	const cloudState = (c) => ({ geometry: c.obj.geometry, anim: c.obj.userData.animPts || null, name: c.obj.name, kind: c.kind, count: c.count });
+
+	function applyCloudState(c, st) {
+		const old = c.obj.geometry;
+		c.obj.geometry = st.geometry;
+		c.obj.userData.animPts = st.anim;
+		c.obj.name = st.name;
+		c.kind = st.kind;
+		c.count = st.count;
+		pt.source = st.kind;
+		pt.surfaceCount = st.count;
+		if (old !== st.geometry) old.dispose();
+		app.saveSettings({ record: false });
+		model.changed();
+		app.bus.emit('geometry');
+	}
+
+	function pushRebuild(c, before, after) {
+		const top = app.history.mergeTarget((x) => x.kind === 'cloud' && x.cloud === c, 1500);
+		if (top) {
+			top.after = after;
+			top.t = performance.now();
+			return;
+		}
+		app.history.push({
+			kind: 'cloud',
+			cloud: c,
+			label: 'Плотность облака',
+			before,
+			after,
+			t: performance.now(),
+			undo() {
+				applyCloudState(c, this.before);
+			},
+			redo() {
+				applyCloudState(c, this.after);
+			},
+		});
 	}
 
 	async function build({ auto = false } = {}) {
-		if (busy) return;
+		if (busy) {
+			queued = queued || auto;
+			return;
+		}
 		const cur = liveCurrent();
 		const meshes = cur ? cur.meshes : sources();
 		if (!meshes.length) {
@@ -98,22 +143,20 @@ export function createPointsPanel(app, root) {
 			await new Promise((r) => setTimeout(r, 30));
 			const entries = meshes.map((m) => ({ mesh: m, mats: overrideMats(app.pointTexture, app.display.getOriginal(m)) }));
 			const kind = pt.source;
-			const cloud = kind === 'vertices' ? verticesToCloud(entries, { anim: app.anim.has }) : await sampleSurface(entries, pt.surfaceCount, { anim: app.anim.has, onProgress: (p) => app.ui.busy('Строю облако точек', 0.1 + p * 0.85) });
+			const wanted = pt.surfaceCount;
+			const cloud = kind === 'vertices' ? verticesToCloud(entries, { anim: app.anim.has }) : await sampleSurface(entries, wanted, { anim: app.anim.has, onProgress: (p) => app.ui.busy('Строю облако точек', 0.1 + p * 0.85) });
 			if (!cloud.count) throw new Error('получилось 0 точек');
 			const pts = cloudToPoints(cloud, `Облако точек (${compact(cloud.count)})`);
 			if (cloud.anim) pts.userData.animPts = cloud.anim;
 			if (cur) {
-				const old = cur.obj.geometry;
-				cur.obj.geometry = pts.geometry;
-				cur.obj.userData.animPts = cloud.anim || null;
-				cur.obj.name = pts.name;
-				cur.kind = kind;
-				old.dispose();
-				model.changed();
-				app.bus.emit('geometry');
+				const before = cloudState(cur);
+				const after = { geometry: pts.geometry, anim: cloud.anim || null, name: pts.name, kind, count: wanted };
+				applyCloudState(cur, after);
+				pushRebuild(cur, before, after);
 			} else {
 				const hide = hideSource.el.querySelector('.switch').getAttribute('aria-checked') === 'true';
 				const was = meshes.map((m) => [m, m.visible]);
+				const modeBefore = app.settings.display;
 				app.history.push(
 					{
 						label: 'Облако точек',
@@ -122,16 +165,18 @@ export function createPointsPanel(app, root) {
 							if (hide) was.forEach(([m]) => (m.visible = false));
 							model.changed({ display: false });
 							model.select(pts);
+							showPoints();
 						},
 						undo: () => {
 							model.remove(pts);
 							was.forEach(([m, v]) => (m.visible = v));
 							model.changed({ display: false });
+							if (app.settings.display !== modeBefore) app.setDisplay(modeBefore);
 						},
 					},
 					true
 				);
-				current = { obj: pts, meshes, kind };
+				clouds.push({ obj: pts, meshes, kind, count: wanted });
 			}
 			if (app.settings.display !== 'points') app.setDisplay('points');
 			else app.display.apply();
@@ -143,6 +188,10 @@ export function createPointsPanel(app, root) {
 			busy = false;
 			app.ui.idle();
 			sync();
+			if (queued) {
+				queued = false;
+				build({ auto: true });
+			}
 		}
 	}
 
@@ -257,8 +306,10 @@ export function createPointsPanel(app, root) {
 		goBtn.querySelector('.btn-label').textContent = cur ? 'Пересоздать облако' : 'Создать облако точек';
 		hideSource.el.hidden = !!cur;
 		status.textContent = cur ? `Сейчас в сцене: ${formatInt(cur.obj.geometry.attributes.position.count)} точек. Ползунок обновляет облако сразу.` : '';
+		count.set(pt.surfaceCount);
 		tileBtns.forEach((x, k) => x.setAttribute('aria-checked', String(k === pt.shape)));
 		size.set(pt.size);
+		colorPick.set(pt.solidColor);
 		att.set(pt.attenuate);
 		colorMode.set(pt.color);
 		colorRow.hidden = pt.color !== 'solid';
@@ -271,12 +322,10 @@ export function createPointsPanel(app, root) {
 		showHint();
 	});
 	app.bus.on('scene', sync);
-	app.bus.on('pointsettings', () => {
-		count.set(pt.surfaceCount);
-		showHint();
-	});
+	app.bus.on('selection', sync);
+	app.bus.on('pointsettings', sync);
 	app.bus.on('newdoc', () => {
-		current = null;
+		clouds.length = 0;
 		sync();
 	});
 	sync();

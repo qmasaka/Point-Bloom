@@ -122,6 +122,7 @@ const tmp = document.createElement('canvas');
 const ctx = tmp.getContext('2d', { willReadFrequently: true, alpha: false });
 const bg = this._recBgSpec();
 const frames = [];
+const stamps = [];
 const total = Math.max(2, Math.round(seconds * fps));
 let last = -1e9;
 let W = 0;
@@ -141,11 +142,13 @@ H = Math.round((W / vp.canvas.width) * vp.canvas.height);
 tmp.width = W;
 tmp.height = H;
 }
-full.width = even(vp.canvas.width);
-full.height = even(vp.canvas.height);
+const width = even(vp.canvas.width), height = even(vp.canvas.height);
+if (full.width !== width) full.width = width;
+if (full.height !== height) full.height = height;
 this._recCompose(full, fctx, bg);
 ctx.drawImage(full, 0, 0, W, H);
 frames.push(ctx.getImageData(0, 0, W, H));
+stamps.push(now);
 this.animProgress = { stage: 'Запись', v: frames.length / total };
 if (frames.length >= total) {
 clearTimeout(guard);
@@ -160,7 +163,7 @@ this.emit();
 const blob = await encodeGIF(frames, W, H, Math.round(100 / fps), (v) => {
 this.animProgress = { stage: 'Кодирую GIF', v };
 this.emit();
-});
+}, stamps);
 downloadBlob(blob, 'effects.gif');
 this.app.toast(`GIF сохранён: effects.gif (${(blob.size / 1048576).toFixed(1)} МБ)`, 'ok');
 } catch (e) {
@@ -194,10 +197,11 @@ this.recOpts = o;
 this._recT0 = performance.now();
 this.emit();
 this._recStart(o).catch((e) => {
-this._recAbort('Не удалось начать запись видео: ' + (e.message || e));
+if (this.recording && this.recOpts === o) this._recAbort('Не удалось начать запись видео: ' + (e.message || e));
 });
 }
 async _recStart(o) {
+if (!this.recording || this.recOpts !== o) return;
 this._ensureCtx();
 const fps = o.fps;
 const q = QUALITY[o.quality];
@@ -219,30 +223,30 @@ rec = await WebCodecsRecorder.create({ width: w, height: h, fps, bitrate, qp: q.
 rec = null;
 }
 }
-if (!this.recording) {
+if (!this.recording || this.recOpts !== o) {
 rec?.cancel();
 return;
 }
+const fallback = o.offline && !rec;
+if (fallback) o.offline = false;
 if (rec) {
 this._recEnc = rec;
 this._recKind = 'mp4';
 } else {
-this._recMediaRecorder(o, cv, bitrate, wantSound);
+this._recMediaRecorder(o, cv, bitrate, o.sound && !o.offline && !!this.bus);
 if (!this._rec) return;
 }
-if (o.offline) this._recOffStart(fps);
+this._recOff = o.offline ? this._recOffStart(fps) : null;
 this._recSlot = -1;
 this._recFirst = 0;
 this._recStarting = false;
-this._recOff = this._recOffPending || null;
-this._recOffPending = null;
 this._recUnsub = this.app.bus.on('rendered', () => this._recFrame());
 if (this._recOff) this._recOff.fresh = true;
 this.app.viewport.invalidate();
 o.onStart?.();
 this.emit();
-const msg = o.offline ? `Покадровая запись началась: ${w}×${h}, без звука` : o.duration > 0 ? `Запись началась: ${o.duration} с, ${fps} к/с, ${w}×${h}` : `Запись началась: ${fps} к/с, ${w}×${h}. Нажмите стоп, чтобы сохранить`;
-this.app.toast(msg, 'info', 2200);
+const msg = fallback ? 'Покадровая запись недоступна, записываю в реальном времени' : o.offline ? `Покадровая запись началась: ${w}×${h}, без звука` : o.duration > 0 ? `Запись началась: ${o.duration} с, ${fps} к/с, ${w}×${h}` : `Запись началась: ${fps} к/с, ${w}×${h}. Нажмите стоп, чтобы сохранить`;
+this.app.toast(msg, fallback ? 'warn' : 'info', 2200);
 }
 _recMediaRecorder(o, cv, bitrate, wantSound) {
 if (!window.MediaRecorder) {
@@ -322,16 +326,17 @@ _recOffStart(fps) {
 const pm = this.pm;
 const vid = pm && pm.kind === 'video' && pm.el ? pm.el : null;
 if (vid) vid.pause();
-this._recOffPending = { fps, frame: 0, fresh: false, busy: false, vid };
+return { fps, frame: 0, fresh: false, busy: false, vid, start: vid?.currentTime || 0 };
 }
 async _recOffNext(off) {
 try {
 await this._recEnc?.drain(2);
+if (this._recOff !== off) return;
 const v = off.vid;
-if (v && v.duration) {
-let t = v.currentTime + 1 / off.fps;
-if (t >= v.duration - 0.01) t = v.loop ? 0 : v.duration - 0.01;
-await this._seekTo(v, t);
+if (v && Number.isFinite(v.duration) && v.duration > 0) {
+const time = off.start + off.frame / off.fps;
+const t = v.loop ? time % v.duration : Math.min(time, v.duration);
+await this._seekTo(v, t, true);
 }
 } catch (e) {
 }
@@ -345,7 +350,12 @@ if (off?.vid && this.pm?.playing) this.pm.play();
 stopRecording() {
 if (!this.recording) return;
 this.recording = false;
+this._recStarting = false;
+if (this.animRec) {
 this.animRec = false;
+this.animPlaying = false;
+this._releaseCharSync();
+}
 clearTimeout(this._recTimer);
 this._recTimer = null;
 this._recUnsub?.();
@@ -388,6 +398,7 @@ this._recStarting = false;
 if (this.animRec) {
 this.animRec = false;
 this.animPlaying = false;
+this._releaseCharSync();
 }
 clearTimeout(this._recTimer);
 this._recUnsub?.();

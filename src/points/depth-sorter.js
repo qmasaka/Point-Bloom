@@ -20,7 +20,7 @@ function makeSorter() {
 			let lo = Infinity;
 			let hi = -Infinity;
 			for (let i = 0; i < n; i++) {
-				const z = a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2] + w;
+				const z = Math.fround(a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2] + w);
 				depth[i] = z;
 				if (z < lo) lo = z;
 				if (z > hi) hi = z;
@@ -28,7 +28,7 @@ function makeSorter() {
 			const scale = 65535 / (hi - lo || 1);
 			counts.fill(0);
 			for (let i = 0; i < n; i++) {
-				const k = ((depth[i] - lo) * scale) | 0;
+				const k = Math.max(0, Math.min(65535, ((depth[i] - lo) * scale) | 0));
 				keys[i] = k;
 				counts[k]++;
 			}

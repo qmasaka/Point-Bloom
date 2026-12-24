@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { killSplats, reviveSplats, splatSrcOf, writeSplatColors } from './splat-tools.js';
 import { h, screenRect } from '../core/util.js';
 
+const BRUSH_CELL = 32;
+const PROJECT_MARGIN = 50;
+
 export class PointEditor {
 	constructor(app) {
 		this.app = app;
@@ -16,6 +19,7 @@ export class PointEditor {
 		this._proj = null;
 		this._drag = null;
 		this._raf = 0;
+		this._selectionChanges = [];
 		this._cursor = h('div', { class: 'pe-cursor', hidden: true });
 		this._rect = h('div', { class: 'pe-rect', hidden: true });
 		this._lasso = h('canvas', { class: 'pe-lasso', hidden: true });
@@ -38,21 +42,31 @@ export class PointEditor {
 
 	target() {
 		const o = this.app.model.selected;
-		if (o && o.isPoints && !o.userData.helper && o.geometry.attributes.position) return o;
+		if (o && o.isPoints && !o.userData.helper && !o.userData.media && o.geometry.attributes.position) return o;
 		if (o) return null;
 		const cand = this.candidates();
 		return cand.length === 1 ? cand[0] : null;
 	}
 
 	retarget() {
+		if (this.active && this.app.model.selected?.userData.media) {
+			this._mediaNotice();
+			this.setActive(false);
+		}
 		const t = this.target();
-		const n = t ? t.geometry.attributes.position.count : 0;
-		if (t === this.obj && this.sel && this.sel.length === n) return;
+		const g = t?.geometry;
+		if (t === this.obj && g === this._geometry) return;
 		this._clearOverlay();
 		this.obj = t;
-		this.sel = t ? new Uint8Array(n) : null;
+		this._geometry = g;
+		this.sel = g ? new Uint8Array(g.attributes.position.count) : null;
 		this.count = 0;
 		this._proj = null;
+		this._drag = null;
+		this._selectionChanges = [];
+		this._fullSelectionUpdate = false;
+		this._rect.hidden = true;
+		this._lassoOff();
 		this._emit();
 	}
 
@@ -84,7 +98,8 @@ export class PointEditor {
 			const found = this.target();
 			if (found && model.selected !== found) model.select(found);
 			if (!this.target()) {
-				this.app.toast('Выберите облако точек в сцене, чтобы править его точки', 'info', 2600);
+				if (model.selected?.userData.media) this._mediaNotice();
+				else this.app.toast('Выберите облако точек в сцене, чтобы править его точки', 'info', 2600);
 				model.setTool(this._back || 'select');
 				return;
 			}
@@ -102,6 +117,10 @@ export class PointEditor {
 		this.app.nav.paintLock = this.active;
 		this.app.viewport.container.classList.toggle('pe-active', this.active);
 		this._emit();
+	}
+
+	_mediaNotice() {
+		this.app.toast('Точки живого фото или видео править нельзя: сохраните кадр в сцену', 'info', 2600);
 	}
 
 	_emit() {
@@ -131,6 +150,7 @@ export class PointEditor {
 			pool.sd = new Float32Array(n);
 			pool.ok = new Uint8Array(n);
 			pool.vis = new Uint8Array(n);
+			pool.next = new Int32Array(n);
 		}
 		const { sx, sy, sd, ok, vis } = pool;
 		ok.fill(0, 0, n);
@@ -154,7 +174,7 @@ export class PointEditor {
 			sx[i] = px;
 			sy[i] = py;
 			sd[i] = d;
-			if (px < -50 || py < -50 || px > W + 50 || py > H + 50) continue;
+			if (px < -PROJECT_MARGIN || py < -PROJECT_MARGIN || px > W + PROJECT_MARGIN || py > H + PROJECT_MARGIN) continue;
 			ok[i] = 1;
 			if (d < dmin) dmin = d;
 			if (d > dmax) dmax = d;
@@ -162,12 +182,20 @@ export class PointEditor {
 			if (d < grid[gi]) grid[gi] = d;
 		}
 		const tol = (dmax - dmin) * 0.025 + 1e-6;
+		const cols = Math.ceil((W + PROJECT_MARGIN * 2) / BRUSH_CELL) + 1;
+		const rows = Math.ceil((H + PROJECT_MARGIN * 2) / BRUSH_CELL) + 1;
+		if (!pool.head || pool.head.length < cols * rows) pool.head = new Int32Array(cols * rows);
+		const { head, next } = pool;
+		head.fill(-1, 0, cols * rows);
 		for (let i = 0; i < n; i++) {
 			if (!ok[i]) continue;
 			const gi = Math.max(0, Math.min(gh - 1, (sy[i] / cell) | 0)) * gw + Math.max(0, Math.min(gw - 1, (sx[i] / cell) | 0));
 			if (sd[i] <= grid[gi] + tol) vis[i] = 1;
+			const bin = Math.floor((sy[i] + PROJECT_MARGIN) / BRUSH_CELL) * cols + Math.floor((sx[i] + PROJECT_MARGIN) / BRUSH_CELL);
+			next[i] = head[bin];
+			head[bin] = i;
 		}
-		this._proj = { sx, sy, ok, vis, left: r.left, top: r.top, n };
+		this._proj = { sx, sy, ok, vis, head, next, cols, rows, left: r.left, top: r.top, n };
 	}
 
 	_down(e) {
@@ -284,24 +312,40 @@ export class PointEditor {
 		const scale = this._scale();
 		const r = this.radius * scale;
 		const r2 = r * r;
-		this._apply((x, y) => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r2, remove);
+		this._apply((x, y) => (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r2, remove, [cx - r, cy - r, cx + r, cy + r]);
 	}
 
-	_apply(inside, remove) {
+	_apply(inside, remove, bounds) {
 		const P = this._proj;
 		if (!P || !this.sel) return;
 		const sel = this.sel;
 		const flag = this.through ? P.ok : P.vis;
-		let c = this.count;
+		let changed = 0;
 		const v = remove ? 0 : 1;
-		for (let i = 0; i < P.n; i++) {
-			if (!flag[i] || sel[i] === v) continue;
+		const test = (i) => {
+			if (!flag[i] || sel[i] === v) return;
 			if (inside(P.sx[i] + P.left, P.sy[i] + P.top)) {
 				sel[i] = v;
-				c += remove ? -1 : 1;
+				if (!this._fullSelectionUpdate) this._selectionChanges.push(i);
+				changed++;
 			}
+		};
+		if (bounds) {
+			const cellOf = (x, start) => Math.floor((x - start + PROJECT_MARGIN) / BRUSH_CELL);
+			const x0 = Math.max(0, cellOf(bounds[0], P.left));
+			const y0 = Math.max(0, cellOf(bounds[1], P.top));
+			const x1 = Math.min(P.cols - 1, cellOf(bounds[2], P.left));
+			const y1 = Math.min(P.rows - 1, cellOf(bounds[3], P.top));
+			for (let y = y0; y <= y1; y++) {
+				for (let x = x0; x <= x1; x++) {
+					for (let i = P.head[y * P.cols + x]; i >= 0; i = P.next[i]) test(i);
+				}
+			}
+		} else {
+			for (let i = 0; i < P.n; i++) test(i);
 		}
-		this.count = c;
+		if (!changed) return;
+		this.count += remove ? -changed : changed;
 		this._dirty();
 	}
 
@@ -336,25 +380,29 @@ export class PointEditor {
 	}
 
 	selectAll() {
-		if (!this.sel) return;
+		if (!this.sel || this.count === this.sel.length) return;
 		this.sel.fill(1);
 		this.count = this.sel.length;
-		this._dirty();
+		this._dirty(true);
 	}
 	clear() {
-		if (!this.sel) return;
+		if (!this.sel || !this.count) return;
 		this.sel.fill(0);
 		this.count = 0;
-		this._dirty();
+		this._dirty(true);
 	}
 	invert() {
 		if (!this.sel) return;
 		for (let i = 0; i < this.sel.length; i++) this.sel[i] = this.sel[i] ? 0 : 1;
 		this.count = this.sel.length - this.count;
-		this._dirty();
+		this._dirty(true);
 	}
 
-	_dirty() {
+	_dirty(all = false) {
+		if (all) {
+			this._selectionChanges.length = 0;
+			this._fullSelectionUpdate = true;
+		}
 		if (this._raf) return;
 		this._raf = requestAnimationFrame(() => {
 			this._raf = 0;
@@ -364,26 +412,51 @@ export class PointEditor {
 	}
 
 	_writeOverlay() {
-		const o = this.obj;
-		if (!o || !this.sel) return;
-		const g = o.geometry;
+		const g = this._geometry;
+		const changes = this._selectionChanges;
+		if (!g || !this.sel || (!this._fullSelectionUpdate && !changes.length)) return;
 		let a = g.attributes.aSel;
 		if (!a || a.count !== this.sel.length) {
 			a = new THREE.BufferAttribute(new Float32Array(this.sel.length), 1);
 			a.setUsage(THREE.DynamicDrawUsage);
 			g.setAttribute('aSel', a);
 		}
-		const arr = a.array;
-		const s = this.sel;
-		for (let i = 0; i < s.length; i++) arr[i] = s[i];
+		if (this._fullSelectionUpdate) {
+			a.array.set(this.sel);
+			a.clearUpdateRanges();
+			a.addUpdateRange(0, a.count);
+		} else {
+			changes.sort((a, b) => a - b);
+			let start = changes[0];
+			let end = start;
+			for (const i of changes) {
+				a.array[i] = this.sel[i];
+				if (i - end > 1 && a.updateRanges.length < 128) {
+					a.addUpdateRange(start, end - start + 1);
+					start = i;
+				}
+				end = i;
+			}
+			a.addUpdateRange(start, end - start + 1);
+			if (a.updateRanges.length > 128) {
+				const lo = Math.min(...a.updateRanges.map((r) => r.start));
+				const hi = Math.max(...a.updateRanges.map((r) => r.start + r.count));
+				a.clearUpdateRanges();
+				a.addUpdateRange(lo, hi - lo);
+			}
+		}
+		changes.length = 0;
+		this._fullSelectionUpdate = false;
 		a.needsUpdate = true;
 	}
 
 	_clearOverlay() {
-		const o = this.obj;
-		if (o && o.geometry.attributes.aSel) {
-			o.geometry.attributes.aSel.array.fill(0);
-			o.geometry.attributes.aSel.needsUpdate = true;
+		const a = this._geometry?.attributes.aSel;
+		if (a) {
+			a.array.fill(0);
+			a.clearUpdateRanges();
+			a.addUpdateRange(0, a.count);
+			a.needsUpdate = true;
 		}
 	}
 
@@ -429,11 +502,10 @@ export class PointEditor {
 			g.computeBoundingSphere();
 			if (g.attributes.aSel) {
 				g.attributes.aSel.array.fill(0);
+				g.attributes.aSel.clearUpdateRanges();
+				g.attributes.aSel.addUpdateRange(0, g.attributes.aSel.count);
 				g.attributes.aSel.needsUpdate = true;
 			}
-			this.sel = new Uint8Array(g.attributes.position.count);
-			this.count = 0;
-			this._proj = null;
 			app.model.changed({ display: false });
 			app.bus.emit('geometry');
 			this._emit();
@@ -494,10 +566,23 @@ export class PointEditor {
 		}
 		const srcIds = o.userData.splat ? splatSrcOf(o, ids) : null;
 		const write = (vals) => {
+			const current = o.geometry;
+			const color = current.attributes.color;
 			if (srcIds) writeSplatColors(o, srcIds, vals);
-			const a = o.geometry.attributes.color.array;
-			for (let k = 0; k < ids.length; k++) for (let j = 0; j < 3; j++) a[ids[k] * 3 + j] = vals[k * 3 + j];
-			o.geometry.attributes.color.needsUpdate = true;
+			if (!color || (current !== g && !srcIds)) return;
+			const a = color.array;
+			if (current === g) {
+				for (let k = 0; k < ids.length; k++) for (let j = 0; j < 3; j++) a[ids[k] * 3 + j] = vals[k * 3 + j];
+			} else if (current.attributes.aSplat) {
+				const bySource = new Map();
+				for (let k = 0; k < srcIds.length; k++) bySource.set(srcIds[k], k * 3);
+				const shown = current.attributes.aSplat.array;
+				for (let i = 0; i < shown.length; i++) {
+					const k = bySource.get(shown[i]);
+					if (k !== undefined) for (let j = 0; j < 3; j++) a[i * 3 + j] = vals[k + j];
+				}
+			} else return;
+			color.needsUpdate = true;
 			this._emit();
 		};
 		app.history.push({ label: 'Перекраска точек', redo: () => write(after), undo: () => write(before) }, true);

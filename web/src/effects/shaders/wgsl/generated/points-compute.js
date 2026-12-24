@@ -2639,7 +2639,9 @@ fn main_() {
 			var qmid: f32 = (0.5 * ((qa + qd)));
 			var spw: f32 = min(4.0, (log(max((min(scb.z, 0.99) * 40.0), 1e-4)) / fr.uLookP5.z));
 			var qside: f32 = (2.0 * sqrt(((2.0 * max(spw, 0.2)) * ((qmid + sqrt(max(0.0, ((qmid * qmid) - qdet))))))));
-			if (((qdet > 0.0) && (spw > 0.2))) {
+			if ((spw <= 0.0)) {
+				vSp.w = -1.0;
+			} else if ((qdet > 0.0)) {
 				gl_PointSize = clamp(qside, 1.0, fr.uSplat.z);
 				vSp = vec4f((vec3f(qd, -qb, qa) * (((qside * qside) / qdet))), min(scb.z, 0.99));
 			}

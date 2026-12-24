@@ -8,6 +8,7 @@ import { lineVert } from '../../shaders/glsl/line-vert.js';
 import { scopeFrag } from '../../shaders/glsl/scope-frag.js';
 import { scopeVert } from '../../shaders/glsl/scope-vert.js';
 import { vert } from '../../shaders/glsl/vert.js';
+import { pickFrag } from '../../engine/track-pick.js';
 
 export class ShaderCachePart {
 	_fxSource(kind, on) {
@@ -65,7 +66,11 @@ export class ShaderCachePart {
 		const next = new Set([...(this._fxCur || [])].filter((k) => !(drop && drop.has(k))));
 		for (const k of add) next.add(k);
 		try {
-			await Promise.all(this._warmKinds().map((k) => this._warmKind(k, next)));
+			const done = new Set();
+			for (let kinds = this._warmKinds(); kinds.length; kinds = this._warmKinds().filter((k) => !done.has(k))) {
+				kinds.forEach((k) => done.add(k));
+				await Promise.all(kinds.map((k) => this._warmKind(k, next)));
+			}
 		} catch (e) {
 		}
 		if (gen !== this._fxGen) return;
@@ -115,14 +120,14 @@ export class ShaderCachePart {
 		return this.active ? !!this._tgtRT : this._postOn();
 	}
 
-	async _warmScene(scene, camera, rt = this._curTgt()) {
+	async _warmScene(scene, camera, rt = this._curTgt(), stage = this.app.viewport.scene) {
 		const r = this.app.viewport.renderer;
 		const prev = r.getRenderTarget();
 		const mats = new Set();
 		try {
 			const target = rt ? this._warmRT || (this._warmRT = new THREE.WebGLRenderTarget(4, 4)) : null;
 			r.setRenderTarget(target);
-			r.compile(scene, camera, this.app.viewport.scene).forEach((m) => mats.add(m));
+			r.compile(scene, camera, stage).forEach((m) => mats.add(m));
 		} catch (e) {
 			return;
 		} finally {
@@ -136,14 +141,15 @@ export class ShaderCachePart {
 		const base = { transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: {} };
 		if (kind === 'line') return new THREE.Mesh(g, new THREE.ShaderMaterial({ ...base, side: THREE.DoubleSide, vertexShader: this._fxSource('line', set), fragmentShader: lineFrag }));
 		if (kind === 'scope') return new THREE.Mesh(g, new THREE.ShaderMaterial({ ...base, side: THREE.DoubleSide, vertexShader: this._fxSource('scope', set), fragmentShader: scopeFrag }));
-		if (kind === 'pick') return new THREE.Points(g, new THREE.ShaderMaterial({ uniforms: {}, defines: { TRACKPICK: 1 }, depthTest: false, depthWrite: false, vertexShader: this._fxSource('vert', set), fragmentShader: 'precision highp float; varying vec3 vColor; void main() { gl_FragColor = vec4(vColor, 1.0); }' }));
+		if (kind === 'pick') return new THREE.Points(g, new THREE.ShaderMaterial({ uniforms: {}, defines: { TRACKPICK: 1 }, depthTest: false, depthWrite: false, vertexShader: this._fxSource('vert', set), fragmentShader: pickFrag }));
 		if (kind === 'shadow') {
 			const bl = this._shadow?.pts.material.blending ?? THREE.NormalBlending;
 			return new THREE.Points(g, new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: bl, uniforms: {}, defines: { SHADOW: 1 }, vertexShader: this._fxSource('vert', set), fragmentShader: shadowFrag }));
 		}
 		const hero = kind === 'hero';
-		const add = hero ? !this.hero || this.hero.material.blending === THREE.AdditiveBlending : kind !== 'vert|norm';
-		const par = { transparent: add, depthWrite: !add, blending: add ? THREE.AdditiveBlending : THREE.NormalBlending, uniforms: {}, vertexShader: this._fxSource('vert', set), fragmentShader: frag };
+		const add = kind !== 'vert|norm';
+		const { transparent, depthWrite, blending } = hero && this.hero ? this.hero.material : { transparent: add, depthWrite: !add, blending: add ? THREE.AdditiveBlending : THREE.NormalBlending };
+		const par = { transparent, depthWrite, blending, uniforms: {}, vertexShader: this._fxSource('vert', set), fragmentShader: frag };
 		if (hero) par.defines = { HERO: 1 };
 		return new THREE.Points(g, new THREE.ShaderMaterial(par));
 	}
@@ -172,14 +178,15 @@ export class ShaderCachePart {
 		keep.set(kid, rec);
 		for (const [k, r] of keep) {
 			if (keep.size <= 10) break;
-			if (r.job || k === kid) continue;
+			if (r.job || k === kid || r.sig === this._fxSig()) continue;
 			keep.delete(k);
 			setTimeout(() => r.mat.dispose(), 1500);
 		}
 		rec.job = (async () => {
 			await null;
 			try {
-				await this._warmScene(sc, this.app.viewport.camera, rt);
+				if (kind === 'pick') await this._warmScene(sc, this.app.viewport.camera, true, sc);
+				else await this._warmScene(sc, this.app.viewport.camera, rt);
 			} catch (e) {
 			}
 			if (want[id] === sig) warm.set(id, sig);
@@ -189,10 +196,16 @@ export class ShaderCachePart {
 		await rec.job;
 	}
 
+	_isWarm(id, sig) {
+		if (this._warm?.get(id) === sig) return true;
+		const rec = this._keep?.get(id + '#' + sig);
+		return !!rec && !rec.job;
+	}
+
 	_gate(kind, want) {
 		if (!want) return false;
 		if (this._glDormant) {
-			if (kind.startsWith('vert')) return true;
+			if (kind.startsWith('vert') || kind === 'hero') return true;
 			const g = this.backend?.gpuMesh?.(kind);
 			if (g !== undefined) return g;
 			this.backend?.wakeGl?.();
@@ -200,7 +213,7 @@ export class ShaderCachePart {
 		(this._wantT || (this._wantT = {}))[kind] = performance.now();
 		const sig = this._fxSig();
 		const id = kind + (this._curTgt() ? '@r' : '@s');
-		if (!this._warm || this._warm.get(id) !== sig) {
+		if (!this._isWarm(id, sig)) {
 			const k = this._keep && this._keep.get(id + '#' + sig);
 			if (!(k && k.job)) this._warmKind(kind, this._fxCur);
 			return false;
@@ -223,7 +236,7 @@ export class ShaderCachePart {
 			}
 		}
 		for (const k of this._warmKinds()) {
-			if (!this._warm || this._warm.get(k + (want ? '@r' : '@s')) !== sig) {
+			if (!this._isWarm(k + (want ? '@r' : '@s'), sig)) {
 				ready = false;
 				this._warmKind(k, this._fxCur, want);
 			}

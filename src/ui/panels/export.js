@@ -5,6 +5,8 @@ import { EXPORT_FORMATS, exportModel, defaultExportName, estimateExportSize } fr
 import { exportForWeb, embedSnippet } from '../../io/web-export.js';
 import { getDevice, hintForCount } from '../device-card.js';
 
+const MESH_FORMATS = ['stl', 'usdz', 'web'];
+
 const SCALE_PRESETS = [
 	{ label: 'Как есть', v: 1, tip: 'Масштаб 1' },
 	{ label: 'мм в м', v: 0.001, tip: 'Миллиметры в метры (×0,001)' },
@@ -184,13 +186,14 @@ export function createExportPanel(app, root) {
 	root.append(h('div', { class: 'result-slot' }, resultBox), h('div', { class: 'exp-grid' }, colL, colR), cta);
 
 	function updateEstimate() {
+		if (app.ui.exportPop?.hidden) return;
 		const f = fmtInfo();
 		if (!['glb', 'gltf', 'usdz', 'web'].includes(f.id) || !app.viewport.root.children.some((c) => !c.userData.helper)) {
 			estimate.textContent = '';
 			return;
 		}
 		const web = f.id === 'web';
-		let bytes = estimateExportSize(app, { ...s, cloud: web ? 'mesh' : s.cloud, texFormat: web && w.optimize ? 'jpeg' : s.texFormat, maxTex: web && w.optimize ? Math.min(s.maxTex || 2048, 2048) : s.maxTex });
+		let bytes = estimateExportSize(app, { ...s, cloud: MESH_FORMATS.includes(f.id) ? 'mesh' : s.cloud, texFormat: web && w.optimize ? 'jpeg' : s.texFormat, maxTex: web && w.optimize ? Math.min(s.maxTex || 2048, 2048) : s.maxTex });
 		if (f.id === 'gltf') bytes *= 1.34;
 		estimate.textContent = `Примерный размер файла: около ${formatBytes(bytes)}`;
 	}
@@ -206,7 +209,7 @@ export function createExportPanel(app, root) {
 		rowTexFmt.hidden = !(f.id === 'glb' || f.id === 'gltf' || f.id === 'web');
 		rowMaxTex.hidden = !(f.id === 'glb' || f.id === 'gltf' || f.id === 'usdz' || f.id === 'web');
 		secWeb.el.hidden = f.id !== 'web';
-		secCloud.el.hidden = f.id === 'stl' || f.id === 'usdz' || f.id === 'web' || f.id === 'splatzip';
+		secCloud.el.hidden = MESH_FORMATS.includes(f.id) || f.id === 'splatzip';
 		secWhat.el.hidden = f.id === 'splatzip';
 		secData.el.hidden = f.id === 'splatzip';
 		cloudExtra.hidden = s.cloud !== 'surface' && f.id !== 'splat';
@@ -299,6 +302,7 @@ export function createExportPanel(app, root) {
 		running = true;
 		const o = { ...s, name: nameInput.value.trim() };
 		if (o.only === 'selected' && !app.model.selected) o.only = 'all';
+		if (MESH_FORMATS.includes(o.format)) o.cloud = 'mesh';
 		try {
 			app.ui.busy('Готовлю экспорт', 0.02);
 			const progress = (t, p) => app.ui.busy(t, p);
@@ -317,5 +321,5 @@ export function createExportPanel(app, root) {
 			app.ui.idle();
 		}
 	}
-	return { run };
+	return { run, refresh: updateEstimate };
 }

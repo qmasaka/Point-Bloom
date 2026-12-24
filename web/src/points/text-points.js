@@ -16,6 +16,8 @@ return l - a * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1)));
 return [LUT(f(0)), LUT(f(8)), LUT(f(4))];
 }
 const BASE_FONTS = ['Geist', 'Arial', 'Helvetica', 'Georgia', 'Times New Roman', 'Courier New', 'Verdana', 'Trebuchet MS', 'Impact', 'system-ui', 'serif', 'sans-serif', 'monospace', 'cursive'];
+const textOptions = new WeakMap();
+const textPanels = new WeakMap();
 export async function buildTextCloud(opts) {
 const { text, family, weight = 700, italic = false, count = 40000, depth = 0.15, fill = 'fill', color = '#ffffff' } = opts;
 const lines = (text || ' ').split('\n');
@@ -27,11 +29,27 @@ await document.fonts.load(font, text);
 }
 const meas = document.createElement('canvas').getContext('2d');
 meas.font = font;
+meas.textBaseline = 'middle';
+meas.textAlign = 'center';
 const lh = SIZE * 1.15;
-const widths = lines.map((l) => meas.measureText(l || ' ').width);
 const pad = 16;
-const W = Math.min(4096, Math.ceil(Math.max(...widths)) + pad * 2);
-const H = Math.min(4096, Math.ceil(lines.length * lh) + pad * 2);
+const lineBlock = lines.length * lh;
+let width = 0;
+let overTop = 0;
+let overBottom = 0;
+lines.forEach((line, i) => {
+const m = meas.measureText(line || ' ');
+const baseline = lh * (i + 0.5);
+width = Math.max(width, m.width, 2 * (m.actualBoundingBoxLeft || 0), 2 * (m.actualBoundingBoxRight || 0));
+overTop = Math.max(overTop, (m.actualBoundingBoxAscent || 0) - baseline);
+overBottom = Math.max(overBottom, baseline + (m.actualBoundingBoxDescent || 0) - lineBlock);
+});
+const w = Math.ceil(width) + pad * 2;
+const h = Math.ceil(lineBlock + overTop + overBottom) + pad * 2;
+const fit = Math.min(1, 4092 / Math.max(w, h));
+const guard = fit < 1 ? 4 : 0;
+const W = Math.ceil(w * fit) + guard;
+const H = Math.ceil(h * fit) + guard;
 const cv = document.createElement('canvas');
 cv.width = W;
 cv.height = H;
@@ -40,7 +58,9 @@ c.font = font;
 c.textBaseline = 'middle';
 c.textAlign = 'center';
 c.fillStyle = '#fff';
-lines.forEach((l, i) => c.fillText(l, W / 2, pad + lh * (i + 0.5)));
+c.setTransform(fit, 0, 0, fit, 0, 0);
+const top = (H / fit - h) / 2 + pad + overTop;
+lines.forEach((l, i) => c.fillText(l, W / (2 * fit), top + lh * (i + 0.5)));
 const data = c.getImageData(0, 0, W, H).data;
 const on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && data[(y * W + x) * 4 + 3] > 127;
 const cand = [];
@@ -77,10 +97,17 @@ colors[i * 3 + 2] = rgb[2];
 return { positions, normals, colors, count: n };
 }
 export function createTextSection(app) {
-const cfg = (app.settings.text ||= { text: 'Привет', family: 'Geist', weight: 700, italic: false, count: 40000, depth: 0.15, fill: 'fill', color: '#ffffff', colorMode: 'solid' });
-const save = () => app.saveSettings();
-let current = null;
+textPanels.get(app)?.dispose();
+const cfg = app.settings.text;
+const save = (mode = app.settings.display) => {
+if (mode !== app.settings.display) app.setDisplay(mode);
+else app.saveSettings();
+};
+let current = app.model.selected?.userData.text ? app.model.selected : null;
 let timer = null;
+let editVersion = 0;
+let documentVersion = 0;
+let creations = Promise.resolve();
 const input = h('textarea', { class: 'text-in', rows: 2, spellcheck: 'false', placeholder: 'Введите текст', 'aria-label': 'Текст' });
 input.value = cfg.text;
 let fontNames = [...BASE_FONTS];
@@ -200,50 +227,133 @@ const colorPick = colorField({ value: cfg.color, onInput: (v) => { cfg.color = v
 const colorRow = field('Свой цвет', colorPick.el);
 colorRow.hidden = cfg.colorMode !== 'solid';
 const status = h('div', { class: 'field-hint' });
-async function generate(asNew) {
-cfg.text = input.value;
-cfg.family = fontIn.value.trim() || 'Geist';
-if (!cfg.text.trim()) return;
-const cloud = await buildTextCloud({ ...cfg, color: cfg.colorMode === 'solid' ? cfg.color : cfg.colorMode });
+function options() {
+return { ...cfg, text: input.value, family: fontIn.value.trim() || 'Geist' };
+}
+async function generate(opts, target, original, valid) {
+if (!valid() || !opts.text.trim()) return;
+const cloud = await buildTextCloud({ ...opts, color: opts.colorMode === 'solid' ? opts.color : opts.colorMode });
+if (!valid() || (target && (!target.parent || target.geometry !== original))) return;
 if (!cloud) {
 status.textContent = 'У этого шрифта нет таких символов.';
 return;
 }
-const name = 'Текст: ' + cfg.text.replace(/\s+/g, ' ').slice(0, 24);
+const name = 'Текст: ' + opts.text.replace(/\s+/g, ' ').slice(0, 24);
 const pts = cloudToPoints(cloud, name);
-pts.userData.text = true;
 app.media?._muteFx?.();
-if (current && current.parent && !asNew) {
-const old = current.geometry;
-current.geometry = pts.geometry;
-old.dispose();
-current.name = name;
+const history = app.history;
+const display = app.settings.display;
+if (target) {
+pts.material.dispose();
+const apply = (state) => {
+const old = target.geometry;
+target.geometry = state.geometry;
+if (old !== state.geometry) old.dispose();
+target.name = state.name;
+textOptions.set(target, state.options);
+textPanels.get(app)?.sync(target, state.options);
+save(state.display);
 app.model.changed();
-app.bus.emit('selection');
+app.bus.emit('geometry');
+};
+const after = { geometry: pts.geometry, name, options: opts, display: 'points' };
+const now = performance.now();
+const top = history.mergeTarget((c) => c.textTarget === target, 1200);
+if (top) {
+top.after = after;
+top.t = now;
+history.replay(() => top.redo());
+history.emit();
 } else {
-app.model.add(pts, app.viewport.root);
-current = pts;
+history.push({
+label: 'Обновление текста',
+textTarget: target,
+t: now,
+before: { geometry: original, name: target.name, options: textOptions.get(target) || { ...cfg }, display },
+after,
+undo() { apply(this.before); },
+redo() { apply(this.after); },
+}, true);
 }
-app.model.select(current);
-if (app.settings.display !== 'points') app.setDisplay('points');
+app.model.select(target);
+} else {
+pts.userData.text = true;
+textOptions.set(pts, opts);
+history.push({
+label: 'Создать текст из точек',
+undo() {
+app.model.remove(pts);
+pts.geometry.dispose();
+save(display);
+},
+redo() {
+app.model.add(pts, app.viewport.root);
+app.model.select(pts);
+save('points');
+},
+}, true);
+}
 status.textContent = `Точек: ${cloud.count.toLocaleString('ru-RU')}. Любое изменение настроек обновляет текст.`;
-save();
 }
 function changed() {
+const edit = ++editVersion;
+const opts = options();
+Object.assign(cfg, opts);
 save();
 if (!current || !current.parent) return;
+const target = current;
+const original = target.geometry;
 clearTimeout(timer);
-timer = setTimeout(() => generate(false), 250);
+timer = setTimeout(() => generate(opts, target, original, () => edit === editVersion && current === target), 250);
 }
 input.addEventListener('input', () => {
 cfg.text = input.value;
 changed();
 });
-const add = button({ label: 'Создать текст из точек', icon: 'text-aa', variant: 'primary', cls: 'btn-block', onClick: () => generate(true) });
-app.bus.on('selection', () => {
+const add = button({ label: 'Создать текст из точек', icon: 'text-aa', variant: 'primary', cls: 'btn-block', onClick: () => {
+editVersion++;
+clearTimeout(timer);
+const doc = documentVersion;
+const opts = options();
+const create = () => generate(opts, null, null, () => doc === documentVersion);
+creations = creations.then(create, create);
+} });
+const sync = (target, opts) => {
+if (current !== target || !opts) return;
+Object.assign(cfg, opts);
+input.value = cfg.text;
+fontIn.value = cfg.family;
+weight.set(cfg.weight);
+italic.set(cfg.italic);
+fillSeg.set(cfg.fill);
+count.set(cfg.count);
+depth.set(cfg.depth);
+colorMode.set(cfg.colorMode);
+colorPick.set(cfg.color);
+colorRow.hidden = cfg.colorMode !== 'solid';
+status.textContent = `Точек: ${target.geometry.attributes.position.count.toLocaleString('ru-RU')}. Любое изменение настроек обновляет текст.`;
+};
+const offSelection = app.bus.on('selection', () => {
 const s = app.model.selected;
-if (s && s.userData.text) current = s;
+if (s?.userData.text && s !== current) {
+current = s;
+sync(s, textOptions.get(s));
+}
 });
+const reset = () => {
+editVersion++;
+documentVersion++;
+clearTimeout(timer);
+current = null;
+status.textContent = '';
+};
+const offNewDoc = app.bus.on('newdoc', reset);
+textPanels.set(app, { sync, dispose() {
+offSelection();
+offNewDoc();
+closeMenu();
+reset();
+} });
 const sec = section('Текст в точки', { key: 'p-text', open: false }, input, field('Шрифт', fontBox, { wide: true }), fontHint, field('Начертание', weight.el, { wide: true }), italic.el, field('Вид', fillSeg.el, { wide: true }), field('Точек', count.el), field('Толщина', depth.el), field('Цвет', colorMode.el, { wide: true }), colorRow, add, status);
 return sec;
 }
