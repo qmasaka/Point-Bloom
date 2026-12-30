@@ -16,6 +16,7 @@ if (!p.isReady()) {
 busy = true;
 break;
 }
+p.getUniforms();
 }
 if (busy) break;
 }

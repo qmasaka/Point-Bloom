@@ -16,6 +16,7 @@ export function waitPrograms(renderer, mats) {
 							busy = true;
 							break;
 						}
+						p.getUniforms();
 					}
 					if (busy) break;
 				}

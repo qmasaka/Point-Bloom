@@ -183,8 +183,7 @@ export class WebGPUBackend extends RenderBackend {
 		const S = this.sync;
 		for (const [key, tex] of [['experimentField', sh.uExperimentField.value], ['experimentShapes', sh.uExperimentShapes.value], ['slimeTex', sh.uSlime.value.x > 0 ? sh.uSlimeTex.value : null]]) {
 			if (!tex || (S[key]?.tex === tex && S[key].version === tex.version)) continue;
-			const row = key === 'experimentShapes' && S[key]?.tex === tex ? e._experimentShapes?.dirtyRow ?? null : null;
-			pts.setExperimentTexture(key, tex.image, row);
+			pts.setExperimentTexture(key, tex.image);
 			S[key] = { tex, version: tex.version };
 		}
 		const spec = e.specTex;
@@ -414,7 +413,7 @@ export class WebGPUBackend extends RenderBackend {
 		list.push(this._inst(e.points, camera, { uTOff: e.material.uniforms.uTOff.value, uGhost: e.material.uniforms.uGhost.value, main: true }));
 		for (const g of e.ghosts) {
 			if (!g.visible) continue;
-			list.push(this._inst(g, camera, { uTOff: g.material.uniforms.uTOff.value, uGhost: g.material.uniforms.uGhost.value, uHero: g.material.uniforms.uHero.value }));
+			list.push(this._inst(g, camera, { echo: true, uTOff: g.material.uniforms.uTOff.value, uGhost: g.material.uniforms.uGhost.value, uHero: g.material.uniforms.uHero.value }));
 		}
 		const hero = e.hero;
 		if (hero && hero.visible) {

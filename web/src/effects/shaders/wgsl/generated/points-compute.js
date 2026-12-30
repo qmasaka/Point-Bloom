@@ -1,7 +1,6 @@
 export const pointsComputeWGSL = `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -13,10 +12,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -36,6 +32,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,
@@ -263,6 +260,7 @@ var<private> gScopeG: f32 = 0.0;
 var<private> gScopeT: f32 = 0.0;
 var<private> gScopeD: f32 = 0.0;
 var<private> gDepth: f32 = 0.5;
+var<private> gVoxelLight: f32 = 1.0;
 var<private> gMorphLT: f32 = 1.0;
 var<private> gCrumbleLive: f32 = 0.0;
 var<private> gCrumbleFade: f32 = 0.0;
@@ -673,17 +671,21 @@ fn hueRot(c_in: vec3f, a_in: f32) -> vec3f {
 	return (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));
 }
 
+fn sliceCoord(b_in: vec3f) -> f32 {
+	var b: vec3f = b_in;
+	var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
+	var c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));
+	return clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
+}
+
 fn sliceK(b_in: vec3f) -> f32 {
 	var b: vec3f = b_in;
 	if ((fr.uSlice.x < 0.001)) {
 		return 0.0;
 	}
-	var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
 	var nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));
-	var c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));
-	var v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
-	var coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);
-	return (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);
+	var d: f32 = abs((fract((((sliceCoord(b) * nLines) - fr.uSlice.y) + 0.5)) - 0.5));
+	return (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, d))) * fr.uSlice.x);
 }
 
 fn disK(b_in: vec3f, idx_in: f32) -> f32 {
@@ -963,9 +965,8 @@ fn dzone(x_in: f32) -> f32 {
 
 fn depthShape(b_in: vec3f) -> vec3f {
 	var b: vec3f = b_in;
-	var t: f32 = (fr.uTime - fr.uTOff);
+	var depthT: f32 = (fr.uMotionTime.w - (fr.uTOff * fr.uDepth.z));
 	var A: f32 = fr.uDepth.x;
-	var sp: f32 = fr.uDepth.z;
 	var dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));
 	var fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));
 	var dd: f32 = dzone((dn - fo));
@@ -978,10 +979,10 @@ fn depthShape(b_in: vec3f) -> vec3f {
 		var dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);
 		b.z += ((dzone((dq - fo)) * A) * 1.5);
 	} else {
-		var p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));
+		var p: f32 = (0.5 - (0.5 * cos((depthT * 0.6))));
 		b.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));
 	}
-	var a: f32 = ((t * sp) * 0.8);
+	var a: f32 = (depthT * 0.8);
 	{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }
 	return b;
 }
@@ -1410,24 +1411,25 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uWave.x > 0.001)) {
+		var waveT: f32 = (fr.uWave.z - (fr.uTOff * fr.uWaveP.x));
 		var wv: f32 = 0.0;
 		if ((fr.uWaveP.y < 0.5)) {
-			wv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		} else if ((fr.uWaveP.y < 1.5)) {
 			var age: f32 = (fr.uTime - fr.uWaveP.w);
 			if ((age > 0.0)) {
 				var d: f32 = distance((*base), fr.uWaveSrc.xyz);
-				var ring: f32 = ((age * fr.uWaveP.x) * 1.3);
+				var ring: f32 = (fr.uWave.w * 1.3);
 				wv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));
 			}
 		} else if ((fr.uWaveP.y < 2.5)) {
 			var wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));
-			wv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		} else if ((fr.uWaveP.y < 3.5)) {
 			var yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
-			wv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - (waveT * 3.0)));
 		} else {
-			wv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin(((((*base).y * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		}
 		pos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));
 	}
@@ -1472,10 +1474,11 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uFlow.x > 0.001)) {
-		var fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));
+		var flowT: f32 = (fr.uMotionTime.y - (fr.uTOff * fr.uFlow.z));
+		var fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, (flowT * 0.1), 0.0)));
 		var tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));
 		tg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));
-		var ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));
+		var ph: f32 = (flowT + (hash11((aIdx * 5.3)) * 6.2831));
 		pos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);
 	}
 	if (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {
@@ -1581,6 +1584,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uGrav.x > 0.001)) {
+		var gravT: f32 = (fr.uMotionTime.z - (fr.uTOff * fr.uGrav.z));
 		var gq: vec3f = (pos - fr.uGravP.xyz);
 		var gr: f32 = (length(gq) + 1e-3);
 		var gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));
@@ -1593,21 +1597,21 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		var lh: f32 = dot(gq, up);
 		var lz: f32 = dot(gq, e2);
 		if ((fr.uGrav.y < 0.5)) {
-			var ph0: f32 = ((t * fr.uGrav.z) * 0.45);
+			var ph0: f32 = (gravT * 0.45);
 			var ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));
 			var ca: f32 = cos(ang);
 			var sa: f32 = sin(ang);
 			var nx: f32 = ((lx * ca) - (lz * sa));
 			var nz: f32 = ((lx * sa) + (lz * ca));
 			var az: f32 = atan2(nz, nx);
-			lh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));
-			var arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));
+			lh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (gravT * 0.4)))) * ga));
+			var arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (gravT * 0.25)));
 			var ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));
 			lx = (nx * ar);
 			lz = (nz * ar);
 		} else if ((fr.uGrav.y < 1.5)) {
 			var h1: f32 = hash11((aIdx * 91.7));
-			var ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));
+			var ph: f32 = fract(((gravT * 0.16) + h1));
 			var sg: f32 = select(-1.0, 1.0, (h1 > 0.5));
 			var r0: f32 = max(gr, 0.08);
 			if (((ph < 0.8) || (fr.uGravT.w < 0.01))) {
@@ -1625,7 +1629,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			} else {
 				var u: f32 = (((ph - 0.8)) / 0.2);
 				var len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);
-				var az0: f32 = (atan2(lz, lx) + (t * 2.0));
+				var az0: f32 = (atan2(lz, lx) + (gravT * 2.0));
 				lx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));
 				lz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));
 				lh = (sg * ((0.08 + len)));
@@ -1635,31 +1639,31 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var ringN: f32 = floor((rr0 * 5.0));
 			var rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));
 			var dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));
-			var az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));
+			var az1: f32 = (atan2(lz, lx) + (((dirR * gravT) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));
 			lx = (cos(az1) * rr1);
 			lz = (sin(az1) * rr1);
 			lh = (lh * ((1.0 - (fr.uGrav.w * ga))));
 		} else if ((fr.uGrav.y > 2.5)) {
 			var q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));
 			var ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));
-			var ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));
+			var ang: f32 = (((gravT * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));
 			q = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));
-			q *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));
+			q *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((gravT * 0.8) + (aIdx * 40.0))))));
 			lx = dot(q, e1);
 			lh = dot(q, up);
 			lz = dot(q, e2);
 		} else {
 			var sd: f32 = (aIdx * 61.0);
-			var ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);
+			var ang: f32 = ((0.14 * gravT) * ga);
 			var ca: f32 = cos(ang);
 			var sa: f32 = sin(ang);
 			var nx: f32 = ((lx * ca) - (lz * sa));
 			var nz: f32 = ((lx * sa) + (lz * ca));
 			var amp: f32 = (0.4 + (fr.uGravT.z * 1.2));
-			lx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));
-			lz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));
-			lh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));
-			var br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));
+			lx = (nx + (((ga * 0.12) * amp) * sin(((gravT * 0.55) + (sd * 1.3)))));
+			lz = (nz + (((ga * 0.12) * amp) * cos(((gravT * 0.5) + (sd * 0.8)))));
+			lh += (((ga * 0.2) * amp) * sin(((gravT * 0.7) + sd)));
+			var br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin(((gravT * 0.35) + (sd * 0.4))))))));
 			lx *= br;
 			lz *= br;
 			lh *= br;
@@ -1667,11 +1671,12 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		pos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));
 	}
 	if ((fr.uCurl.x > 0.001)) {
+		var curlT: f32 = (fr.uMotionTime.x - (fr.uTOff * fr.uCurlP.x));
 		if ((fr.uCurlP.z > 1.5)) {
 			var yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
 			var band: f32 = floor(((yc * 8.0) + 0.001));
 			var sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));
-			var ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);
+			var ang: f32 = (((sg * sin(((curlT * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);
 			var q: vec3f = (pos - fr.uCen);
 			var cs: f32 = cos(ang);
 			var sn: f32 = sin(ang);
@@ -1679,12 +1684,12 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			pos = (fr.uCen + q);
 		} else {
 			var ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);
-			var thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);
+			var thr: f32 = ((snoise((((*base) * 1.8) + (curlT * 0.3))) * 0.5) + 0.5);
 			var det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));
-			var cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);
+			var cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f(0.4, 0.3, 0.5) * curlT))) * det) * ca);
 			if ((fr.uCurlP.z > 0.5)) {
 				var fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));
-				var ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));
+				var ph: f32 = (0.5 + (0.5 * sin(((curlT * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));
 				cn += ((((fd * ph) * det) * ca) * 0.9);
 			}
 			pos += cn;
@@ -1692,13 +1697,13 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 	}
 	if ((fr.uGlitch.x > 0.001)) {
 		var yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
-		var spd: f32 = fr.uGlitchP.y;
-		var cyc: f32 = ((t * spd) * 1.1);
+		var glitchT: f32 = (fr.uGlitch.w - (fr.uTOff * fr.uGlitchP.y));
+		var cyc: f32 = (glitchT * 1.1);
 		var bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));
 		gBurst = bst;
 		var I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));
 		var gm: f32 = fr.uGlitchP.z;
-		var tick: f32 = floor(((t * 10.0) * spd));
+		var tick: f32 = floor((glitchT * 10.0));
 		var hit: bool = false;
 		if ((gm < 0.5)) {
 			var band: f32 = floor((yg * fr.uGlitch.y));
@@ -1736,29 +1741,42 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 		gDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));
 	}
-	if ((fr.uVoxel.x > 0.01)) {
+	if ((fr.uVoxel.x > 0.001)) {
+		var voxelT: f32 = (fr.uVoxel.y - (fr.uTOff * fr.uVoxelP.y));
 		var vm: f32 = fr.uVoxelP.x;
 		var amp: f32 = fr.uVoxelP.w;
-		var g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);
-		if (((vm > 1.5) && (vm < 2.5))) {
-			g *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));
-		}
-		var cell: vec3f = floor((pos / g));
-		var q: vec3f = (((cell + 0.5)) * g);
+		var g: f32 = (mix(0.155, 0.17, fr.uFlat) * fr.uVoxelP.z);
+		var fill: f32 = fr.uVoxel.z;
+		var strength: f32 = (1.0 - (((1.0 - fr.uVoxel.x)) * ((1.0 - fr.uVoxel.x))));
+		var cell: vec3f = floor(((((pos - fr.uCen)) / g) + 0.5));
+		var q: vec3f = (fr.uCen + (cell * g));
 		if (((vm > 0.5) && (vm < 1.5))) {
 			var h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));
-			q.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));
+			q.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin(((voxelT * 1.5) + (h2 * 6.2831))));
+		} else if (((vm > 1.5) && (vm < 2.5))) {
+			var breath: f32 = sin(((voxelT * 2.0) - (length(cell) * 0.37)));
+			fill *= (0.78 + (0.22 * breath));
+			q += (((cell * g) * 0.055) * breath);
 		} else if (((vm > 2.5) && (vm < 3.5))) {
-			q.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);
+			q.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - (voxelT * 2.0))) * g) * 1.6) * amp);
 		} else if (((vm > 3.5) && (vm < 4.5))) {
-			var stp: f32 = ((g * 2.0) * max(amp, 0.3));
-			q.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);
+			var stp: f32 = (g * ((1.0 + (1.5 * amp))));
+			q.y = ((floor(((((pos.y - fr.uCen.y)) / stp) + 0.5)) * stp) + fr.uCen.y);
 		} else if ((vm > 4.5)) {
 			var hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);
-			q += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));
+			q += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin(((voxelT * 2.0) + (hv.x * 12.0)))))));
 		}
 		q.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);
-		pos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));
+		var seed: vec3f = genHash3(vec3f((aIdx * 347.0), (aIdx * 19.0), 3.7));
+		var face: f32 = floor((seed.x * 6.0));
+		var side: f32 = ((glsl_mod_f(face, 2.0) * 2.0) - 1.0);
+		var uv: vec2f = clamp((((seed.yz - 0.5)) * 2.32), vec2f(-1.0), vec2f(1.0));
+		var tile: vec3f = select(select(vec3f(uv, side), vec3f(uv.x, side, uv.y), (face < 4.0)), vec3f(side, uv), (face < 2.0));
+		q += (tile * (((0.5 * g) * fill)));
+		var faceLight: f32 = select(select((0.72 + (side * 0.18)), (0.81 + (side * 0.43)), (face < 4.0)), (0.64 - (side * 0.18)), (face < 2.0));
+		var edge: f32 = smoothstep(0.88, 1.0, max(abs(uv.x), abs(uv.y)));
+		gVoxelLight = mix(1.0, (faceLight + (edge * 0.36)), (strength * smoothstep(0.0, 0.4, fill)));
+		pos = mix(pos, q, strength);
 	}
 	if ((fr.uJitter.x > 0.001)) {
 		pos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);
@@ -1806,7 +1824,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			if ((peelMode > 1.5)) {
 				var funnel: f32 = mix(0.35, 1.7, (1.0 - across));
 				{ let _sw24 = (q.xz * vec2f(mix(1.0, funnel, open))); q = vec3f(_sw24.x, q.y, _sw24.y); }
-				swing += ((peelT * open) * ((0.5 + (across * 1.4))));
+				swing += (open * (((across * 5.0) + (1.4 * sin(((peelT * 1.3) - (across * 3.2)))))));
 			}
 			var coil: f32 = (step(0.5, peelMode) * step(peelMode, 1.5));
 			{ let _sw25 = (q.xz * vec2f((1.0 + ((open * fr.uPeelP.z) * mix(0.75, 0.08, coil))))); q = vec3f(_sw25.x, q.y, _sw25.y); }
@@ -1845,10 +1863,11 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			level = (((textureSampleLevel(specTex, linSamp, vec2f(band, 0.5), 0.0).r * ((0.45 + (0.55 * hash11(((row * 3.7) + 1.0)))))) * 1.4) * mix(0.6, 1.0, light));
 		} else if ((source > 1.5)) {
 			var hill: f32 = ((snoise(vec3f((sweepPos * 2.3), (row * 0.21), (ruttT * 0.35))) * 0.6) + (snoise(vec3f((sweepPos * 6.1), (row * 0.37), ((ruttT * 0.5) + 9.0))) * 0.3));
-			var bell: f32 = exp(-pow((sweepPos / ((scanTall * 0.27))), 2.0));
+			var bell: f32 = exp(-pow((abs(sweepPos) / ((scanTall * 0.27))), 2.0));
 			level = ((max(0.0, (hill + 0.28)) * mix(0.08, 1.0, bell)) * 1.25);
 		}
-		var beam: f32 = select(0.0, exp(-pow((((fract((ruttT * 0.16)) - fract((((coord + scanTall)) / ((scanTall * 2.0)))))) * 16.0), 2.0)), (fr.uRuttP.w > 0.001));
+		var beamDist: f32 = (fract(((ruttT * 0.16) - (coord / ((scanTall * 2.0))))) - 0.5);
+		var beam: f32 = select(0.0, exp(((-beamDist * beamDist) * 256.0)), (fr.uRuttP.w > 0.001));
 		var push: vec3f = select(nrm, vec3f(0.0, 1.0, 0.0), (fr.uRuttQ.y > 0.5));
 		pos += ((along3 * snap) * scanK);
 		pos += ((((push * ((level + (beam * 0.25)))) * fr.uRutt.z) * 0.55) * scanK);
@@ -2050,7 +2069,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var seed: vec3f = mix((knot + (((kh - 0.5)) * knotStep)), local, (pow((1.0 - fr.uAttrP.y), 3.0) * 0.5));
 			var q: vec3f = (((vec3f(seed.x, seed.z, seed.y) * space.w) * 0.8) + space.xyz);
 			var phase: f32 = fract(((attrT * 0.085) + hash11((aIdx * 3.7))));
-			var bend: f32 = (sin(((t * 0.23) + (kh.x * 0.6))) * fr.uAttrP.z);
+			var bend: f32 = (sin(((attrT * 0.23) + (kh.x * 0.6))) * fr.uAttrP.z);
 			var dtA: f32 = (((phase * attractorSpan(kind)) * fr.uAttr.z) / 44.0);
 			var v: vec3f = vec3f(0.0);
 			for (var i: i32 = 0; (i < 44); i++) {
@@ -2094,7 +2113,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			heat = max(heat, (sa.w * ((exp((-dot(da, da) * 90.0)) + exp((-dot(db, db) * 90.0))))));
 		}
 		if ((draw < share)) {
-			var slot: i32 = i32(min(floor(((draw / max(share, 1e-4)) * fr.uArcQ.w)), (fr.uArcQ.w - 1.0)));
+			var slot: i32 = i32(floor((hash11(((aIdx * 47.9) + 1.3)) * fr.uArcQ.w)));
 			var sa: vec4f = fr.uArcA[slot];
 			var sb: vec4f = fr.uArcB[slot];
 			if ((sa.w > 0.01)) {
@@ -2116,7 +2135,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 				spot += ((genBall((aIdx * 57.0)) * (((halo * 0.13) + 0.004))) * fr.uArcP.z);
 				var live: f32 = smoothstep(0.0, 0.12, sa.w);
 				pos = mix(pos, spot, live);
-				var flick: f32 = (0.7 + (0.3 * sin(((t * 47.0) + (sb.w * 90.0)))));
+				var flick: f32 = (0.78 + (0.22 * sin(((arcT * 35.0) + (sb.w * 90.0)))));
 				genMark(((fr.uArcP.w + 0.25) + (v * 0.25)), (live * fr.uArcQ.z), (((((sa.w * strand) * flick) * ((1.0 - (halo * 0.7)))) * fr.uArcQ.y) * 2.4));
 				gGenSize *= mix(1.0, (((0.22 + (0.4 * strand))) * ((0.45 + (0.55 * sa.w)))), live);
 				gGenHot += (((((live * strand) * flick) * ((1.0 - halo))) * ((0.35 + (0.65 * sa.w)))) * fr.uArcQ.y);
@@ -2417,11 +2436,6 @@ fn sampleExperimentField(packed__in: i32, page_in: i32) -> vec4f {
 	return vec4f(value.xyz, (((value.w - 2.0)) * step(0.001, total)));
 }
 
-fn experimentColor(value_in: f32) -> vec3f {
-	var value: f32 = value_in;
-	return (vec3f(glsl_mod_f(value, 256.0), glsl_mod_f(floor((value / 256.0)), 256.0), floor((value / 65536.0))) / 255.0);
-}
-
 fn experimentYaw(p_in: vec3f, angle_in: f32) -> vec3f {
 	var p: vec3f = p_in;
 	var angle: f32 = angle_in;
@@ -2442,42 +2456,6 @@ fn experimentPalette(t_in: f32) -> vec3f {
 	var t: f32 = t_in;
 	t = clamp(t, 0.0, 1.0);
 	return select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));
-}
-
-fn viewForm(id__in: i32, p_in: vec3f, n_in: vec3f, pointId_in: i32, yaw_in: f32) -> vec3f {
-	var id_: i32 = id__in;
-	var p: vec3f = p_in;
-	var n: vec3f = n_in;
-	var pointId: i32 = pointId_in;
-	var yaw: f32 = yaw_in;
-	var c: vec3f = fr.uCen;
-	var d: vec3f = (p - c);
-	if ((id_ == 1)) {
-		return experimentYaw(p, ((p.y * 2.4) + (p.x * 0.8)));
-	}
-	if ((id_ == 2)) {
-		return vec3f((p.x + (0.3 * sin((p.y * 7.0)))), ((p.y * 0.85) + (p.z * 0.35)), ((-p.z * 0.35) + (0.47 * sin(((p.x * 6.7) + (p.y * 3.2))))));
-	}
-	if ((id_ == 3)) {
-		return (c + ((d / max(length(d), 0.001)) * 0.95));
-	}
-	if ((id_ == 4)) {
-		var view: vec3f = vec3f(sin(yaw), 0.0, cos(yaw));
-		return (p - ((view * dot(d, view)) * 0.96));
-	}
-	if ((id_ == 5)) {
-		var h: f32 = experimentHash(((pointId * 7) + 3));
-		var dir: vec3f = (vec3f(experimentHash(((pointId * 11) + 5)), experimentHash(((pointId * 13) + 1)), experimentHash(((pointId * 17) + 9))) - 0.5);
-		return ((p + (n * 0.2)) + ((dir * 0.4) * ((0.75 + (0.25 * sin(((fr.uTime * 1.3) + (h * 6.28))))))));
-	}
-	if ((id_ == 6)) {
-		return (floor(((p / 0.14) + 0.5)) * 0.14);
-	}
-	if ((id_ == 7)) {
-		var k: f32 = (0.38 + (0.62 * abs(sin((p.y * 3.2)))));
-		return vec3f((c.x + (d.x * k)), p.y, (c.z + (d.z * k)));
-	}
-	return p;
 }
 
 fn main_() {
@@ -2613,19 +2591,17 @@ fn main_() {
 	}
 	var pos: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &base, &maskV);
 	pos += aSculpt;
-	var experimentTint: f32 = 0.0;
+	var wound: f32 = 0.0;
 	var experimentScale: f32 = 1.0;
-	var sculptMix: f32 = 0.0;
-	var sculptColor: vec3f = vec3f(0.0);
 	var copyShade: f32 = 0.0;
 	var autoLight: f32 = 0.0;
 	var bite: f32 = 0.0;
 	var chemBody: f32 = 0.0;
 	var chemCore: f32 = 0.0;
 	var chemRim: f32 = 0.0;
-	var shiftGlow: f32 = 0.0;
 	if ((fr.uExperimentSim.x > 0.5)) {
-		var field: vec4f = sampleExperimentField(i32(aVis.z), 0);
+		var field: vec4f = mix(sampleExperimentField(i32(aVis.z), 2), sampleExperimentField(i32(aVis.z), 0), fr.uExperimentTint.y);
+		var detail: vec4f = sampleExperimentField(i32(aVis.z), 1);
 		var fieldPush: f32 = length(field.xyz);
 		if ((fieldPush > 0.0005)) {
 			var fieldId: i32 = i32(floor(((aIdx * fr.uExperimentView.w) + 0.5)));
@@ -2633,12 +2609,11 @@ fn main_() {
 			var fieldSpray: vec3f = (vec3f(experimentHash(((fieldId * 23) + 1)), experimentHash(((fieldId * 29) + 2)), experimentHash(((fieldId * 31) + 3))) - 0.5);
 			pos += ((((field.xyz * fieldVary) + ((fieldSpray * min(fieldPush, 0.5)) * 0.45))) * maskV);
 		}
-		experimentTint = (field.w * maskV);
-		if ((fr.uChemistry.x > 0.001)) {
-			var colony: f32 = clamp((max(0.0, field.w) * maskV), 0.0, 1.3);
-			var growth: f32 = clamp(colony, 0.0, 1.0);
-			var spread: vec4f = sampleExperimentField(i32(aVis.z), 1);
-			var pulse: f32 = clamp((spread.z * maskV), 0.0, 1.0);
+		wound = (detail.w * maskV);
+		if ((fr.uExperimentView.x > 0.001)) {
+			var skinGain: f32 = (fr.uExperimentView.x * maskV);
+			var growth: f32 = clamp(field.w, 0.0, 1.0);
+			var pulse: f32 = clamp(detail.z, 0.0, 1.0);
 			var wave: f32 = chemistryWave(base, fr.uChemistry.z, fr.uTime, fr.uChemistryB.y);
 			var cover: f32 = fr.uChemistryB.z;
 			var softness: f32 = mix(0.3, 2.2, fr.uChemistryB.x);
@@ -2655,69 +2630,23 @@ fn main_() {
 				chemCore = smoothstep(0.55, 1.0, chemBody);
 			}
 			var arrival: f32 = smoothstep(0.02, 0.2, growth);
+			chemCore *= arrival;
 			chemBody = max((chemBody * arrival), (pulse * 0.6));
 			dome = max((dome * arrival), (pulse * 0.5));
 			chemRim = ((chemBody * ((1.0 - chemCore))) + (pulse * 0.8));
 			var chemNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
 			chemNormal = select(vec3f(0.0, 1.0, 0.0), normalize(chemNormal), (length(chemNormal) > 0.0));
 			var lift: f32 = (((((dome * 0.7) + (chemCore * 0.3))) * ((0.85 + (0.25 * wave)))) * ((1.0 + (fr.uBeat * 0.3))));
-			pos += ((chemNormal * lift) * fr.uChemistry.x);
+			pos += (((chemNormal * lift) * fr.uChemistry.x) * skinGain);
+			chemBody *= skinGain;
+			chemRim *= skinGain;
 		}
-		var hungerInk: f32 = fr.uExperimentSim.w;
-		if ((hungerInk > 0.001)) {
-			var contact: vec4f = sampleExperimentField(i32(aVis.z), 1);
-			autoLight = ((smoothstep(0.09, 0.75, max(contact.y, length(field.xyz))) * maskV) * hungerInk);
+		autoLight = ((smoothstep(0.09, 0.75, max(detail.y, fieldPush)) * maskV) * fr.uExperimentSim.w);
+		if ((fr.uExperimentView.y > 0.001)) {
+			var erosion: f32 = (detail.x * fr.uExperimentView.y);
 			var grain: f32 = experimentHash((i32(floor(((aIdx * fr.uExperimentView.w) + 0.5))) + 931));
-			bite = ((smoothstep(0.23, 0.66, contact.x) * smoothstep((grain * 0.85), ((grain * 0.85) + 0.12), contact.x)) * maskV);
+			bite = ((smoothstep(0.05, 0.66, erosion) * smoothstep((grain * 0.85), ((grain * 0.85) + 0.12), erosion)) * maskV);
 		}
-	}
-	if ((fr.uImpossible.x > 0.001)) {
-		var turn: f32 = (fract((fr.uExperimentView.x / 6.2831853)) * 3.0);
-		var width: f32 = mix(0.4, 0.9, fr.uImpossible.z);
-		var pointId: i32 = i32(floor(((aIdx * fr.uExperimentView.w) + 0.5)));
-		var lag: f32 = ((1.0 - (fr.uImpossible.y * 0.5)) + (experimentHash(((pointId * 29) + 7)) * fr.uImpossible.y));
-		var first: f32 = (1.0 - smoothstep(0.06, width, (min(turn, (3.0 - turn)) * lag)));
-		var second: f32 = (1.0 - smoothstep(0.06, width, (abs((turn - 1.0)) * lag)));
-		var third: f32 = (1.0 - smoothstep(0.06, width, (abs((turn - 2.0)) * lag)));
-		shiftGlow = (((min(1.0, (4.0 * ((((first * ((1.0 - first))) + (second * ((1.0 - second)))) + (third * ((1.0 - third))))))) * fr.uImpossibleMix.w) * fr.uImpossible.x) * maskV);
-		var formNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
-		formNormal = select(vec3f(0.0, 1.0, 0.0), normalize(formNormal), (length(formNormal) > 0.0));
-		var idA: i32 = i32((fr.uImpossibleStyle.x + 0.5));
-		var idB: i32 = i32((fr.uImpossibleStyle.y + 0.5));
-		var idC: i32 = i32((fr.uImpossibleStyle.z + 0.5));
-		var targetA: vec3f = (base + (((viewForm(idA, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.x));
-		var targetB: vec3f = (base + (((viewForm(idB, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.y));
-		var targetC: vec3f = (base + (((viewForm(idC, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.z));
-		var q: i32 = i32(min(floor(((((f32(pointId) + 0.5)) * fr.uExperimentShapeInfo.x) / max(1.0, fr.uExperimentView.w))), (fr.uExperimentShapeInfo.x - 1.0)));
-		var flags: i32 = i32(fr.uExperimentShapeInfo.z);
-		var rows: i32 = i32(fr.uExperimentShapeInfo.y);
-		if ((((idA == 8) && (first > 0.0001)) && (((flags % 2)) == 1))) {
-			var sampleA: vec4f = textureLoad(experimentShapes, vec2i((q % 256), (q / 256)), 0);
-			targetA = (sampleA.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleA.w) * first);
-			sculptMix += first;
-		}
-		if ((((idB == 8) && (second > 0.0001)) && (((((flags / 2)) % 2)) == 1))) {
-			var sampleB: vec4f = textureLoad(experimentShapes, vec2i((q % 256), ((q / 256) + rows)), 0);
-			targetB = (sampleB.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleB.w) * second);
-			sculptMix += second;
-		}
-		if ((((idC == 8) && (third > 0.0001)) && (flags >= 4))) {
-			var sampleC: vec4f = textureLoad(experimentShapes, vec2i((q % 256), ((q / 256) + (2 * rows))), 0);
-			targetC = (sampleC.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleC.w) * third);
-			sculptMix += third;
-		}
-		sculptColor /= vec3f(max(sculptMix, 0.001));
-		sculptMix = ((min(1.0, sculptMix) * fr.uImpossible.x) * maskV);
-		var toA: vec3f = (targetA - base);
-		var toB: vec3f = (targetB - base);
-		var toC: vec3f = (targetC - base);
-		var axis: vec3f = vec3f(0.28, 0.88, 0.36);
-		var arc: vec3f = cross(axis, ((((toA * first) * ((1.0 - first))) + ((toB * second) * ((1.0 - second)))) - ((toC * third) * ((1.0 - third)))));
-		var weights: f32 = max(1.0, ((first + second) + third));
-		pos += (((((((((toA * first) + (toB * second)) + (toC * third))) / weights) + (arc * fr.uImpossible.w))) * fr.uImpossible.x) * maskV);
 	}
 	if ((fr.uRecursion.x > 0.001)) {
 		var nearLod: f32 = fr.uExperimentView.z;
@@ -2731,7 +2660,6 @@ fn main_() {
 			var thirdGate: f32 = mix(0.04, 0.25, nearLod);
 			var second: f32 = (1.0 - smoothstep((secondGate - 0.06), secondGate, levelDraw));
 			var third: f32 = (1.0 - smoothstep((thirdGate - 0.035), thirdGate, levelDraw));
-			var row: i32 = (i32(fr.uExperimentShapeInfo.y) * 3);
 			var copyCenter: vec3f = fr.uCen;
 			var copyScale: f32 = 1.0;
 			var copyYaw: f32 = 0.0;
@@ -2746,7 +2674,7 @@ fn main_() {
 				}
 				var copies: f32 = max(2.0, floor((fr.uRecursionStyle.x / f32((i + 1)))));
 				var groupId: f32 = floor((experimentHash((((pointId * ((41 + (i * 12)))) + 1279) + (i * 193))) * copies));
-				var anchor: vec3f = (textureLoad(experimentShapes, vec2i(i32(groupId), row), 0).xyz - fr.uCen);
+				var anchor: vec3f = (textureLoad(experimentShapes, vec2i(i32(groupId), 0), 0).xyz - fr.uCen);
 				var turn: f32 = ((((groupId / copies)) * 6.2831853) + (f32(i) * 0.62));
 				if ((copyLayout > 1.5)) {
 					var height: f32 = ((groupId / max(1.0, (copies - 1.0))) - 0.5);
@@ -2788,7 +2716,6 @@ fn main_() {
 	if ((fr.uFr.x > 0.5)) {
 		colM = frCol;
 	}
-	colM = mix(colM, sculptColor, sculptMix);
 	if ((fr.uSlit.x > 0.001)) {
 		var sip: f32 = floor(((aIdx * fr.uSlitG.z) + 0.5));
 		var sci: f32 = glsl_mod_f(sip, fr.uSlitG.x);
@@ -2808,7 +2735,7 @@ fn main_() {
 			sf = ((snoise(vec3f(((suv0 * vec2f((fr.uSlitG.x / fr.uSlitG.y), 1.0)) * 2.5), (fr.uTime * 0.12))) * 0.5) + 0.5);
 		}
 		if ((fr.uSlitP.y > 0.001)) {
-			sf = fract((sf + ((fr.uTime * fr.uSlitP.y) * 0.25)));
+			sf = fract((sf + (fr.uSlitP.y * 0.25)));
 		}
 		if ((fr.uSlitP.w > 1.5)) {
 			sf = (floor((sf * fr.uSlitP.w)) / ((fr.uSlitP.w - 1.0)));
@@ -2833,11 +2760,11 @@ fn main_() {
 		var qm: i32 = i32((fr.uSort.y + 0.5));
 		var qk: f32 = 1.0;
 		if ((qm == 1)) {
-			qk = (0.5 + (0.5 * sin((((fr.uTime * fr.uSort.z) * 1.6) - (qline * 0.07)))));
+			qk = (0.5 + (0.5 * sin(((fr.uSort.z * 1.6) - (qline * 0.07)))));
 		} else if ((qm == 2)) {
 			qk = clamp((fr.uBeat * 1.4), 0.0, 1.0);
 		} else if ((qm == 3)) {
-			qk = (0.5 + (0.5 * sin(((fr.uTime * fr.uSort.z) * 1.2))));
+			qk = (0.5 + (0.5 * sin((fr.uSort.z * 1.2))));
 		}
 		qk = (((qk * qk) * ((3.0 - (2.0 * qk)))) * min(fr.uSort.x, 1.0));
 		{ let _sw31 = (pos.xy + ((qd * qk) * fr.uSortP.z)); pos = vec3f(_sw31.x, _sw31.y, pos.z); }
@@ -2926,21 +2853,20 @@ fn main_() {
 	}
 	var vm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));
 	var vis: f32 = mix(aVis.x, aVis.y, vm);
-	var wound: f32 = max(0.0, -experimentTint);
 	var rim: f32 = (smoothstep(0.05, 0.21, wound) * ((1.0 - smoothstep(0.24, 0.65, wound))));
-	vColor = (((mix(col, sculptColor, sculptMix) * fr.uBright) * ((1.0 + (fr.uBeat * 0.3)))) * vis);
+	vColor = (((col * fr.uBright) * ((1.0 + (fr.uBeat * 0.3)))) * vis);
 	vColor *= vec3f(((((1.0 - (0.32 * wound)) - (0.2 * copyShade))) * ((1.0 - bite))));
 	vColor += (((((((mix(fr.uP1, fr.uP2, 0.65) * rim) * fr.uExperimentSim.z) * 0.65) + ((experimentPalette(fr.uExperimentTint.x) * autoLight) * 0.38))) * fr.uBright) * vis);
-	if ((fr.uChemistry.x > 0.001)) {
+	if ((fr.uExperimentView.x > 0.001)) {
 		var pigment: f32 = (chemBody * fr.uExperimentSim.y);
 		var hue: f32 = fr.uExperimentTint.z;
-		var dye: vec3f = ((mix(experimentPalette((hue + (chemCore * 0.4))), (col * 1.6), fr.uExperimentTint.w) * fr.uBright) * vis);
-		vColor = mix((vColor * ((1.0 - (0.38 * fr.uExperimentSim.y)))), ((vColor * 0.4) + (dye * 1.15)), pigment);
-		vColor += (((((experimentPalette((hue + 0.45)) * chemRim) * fr.uExperimentSim.y) * (((0.4 + (0.9 * fr.uChemistry.w)) + (fr.uBeat * 0.4)))) * fr.uBright) * vis);
+		var dye: vec3f = ((mix(experimentPalette((hue + (chemCore * 0.4))), (col * 1.35), fr.uExperimentTint.w) * fr.uBright) * vis);
+		var edgeColor: vec3f = mix(experimentPalette((hue + 0.4)), col, fr.uExperimentTint.w);
+		vColor = mix((vColor * ((1.0 - (((0.32 * fr.uExperimentSim.y) * fr.uExperimentView.x) * maskV)))), ((vColor * 0.4) + dye), pigment);
+		vColor += (((((edgeColor * chemRim) * fr.uChemistry.w) * ((1.2 + (fr.uBeat * 0.4)))) * fr.uBright) * vis);
 		experimentScale *= ((1.0 + ((chemBody * 0.44) * fr.uChemistryB.w)) + ((chemRim * 0.76) * fr.uChemistryB.w));
 	}
-	vColor += ((((fr.uP2 * shiftGlow) * 0.1) * fr.uBright) * vis);
-	experimentScale *= ((((1.0 + (rim * 0.23)) + (shiftGlow * 0.14))) * ((1.0 - (bite * 0.78))));
+	experimentScale *= (((1.0 + (rim * 0.23))) * ((1.0 - (bite * 0.78))));
 	if (((fr.uPaintP.x > 0.5) && (aPaint.w > 0.002))) {
 		var pa: f32 = aPaint.w;
 		var cov: f32 = (1.0 - exp((-pa * 3.4)));
@@ -2977,7 +2903,7 @@ fn main_() {
 		}
 		experimentScale *= mix(1.0, max(gGenSize, 0.05), maskV);
 	}
-	vColor *= vec3f((1.0 - (0.6 * gHypF)));
+	vColor *= vec3f((((1.0 - (0.6 * gHypF))) * mix(1.0, gVoxelLight, maskV)));
 	if (((fr.uShade > 0.001) && (dot(nrmM, nrmM) > 0.01))) {
 		var nv: vec3f = normalize((fr.normalMatrix * nrmM));
 		var lit: f32 = dot(nv, vec3f(-0.4534135, 0.6549305, 0.6045513));
@@ -3050,18 +2976,16 @@ fn main_() {
 	}
 	var sl: f32 = 0.0;
 	if ((fr.uSlice.x > 0.001)) {
-		var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
-		var nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));
-		var c: f32 = select((select((select((((base.x + base.y)) * 0.707), base.z, (axCode < 2.5))), base.x, (axCode < 1.5))), base.y, (axCode < 0.5));
-		var v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
 		if ((fr.uSliceM.x > 1.5)) {
-			var d: f32 = (fr.uSlice.y - v);
-			sl = (((1.0 - smoothstep(0.0, ((fr.uSlice.z * 0.3) + 0.012), abs(d)))) * fr.uSlice.x);
-			vColor *= vec3f(mix(1.0, smoothstep(-0.012, 0.012, d), min(fr.uSlice.x, 1.0)));
+			var d: f32 = (fr.uSlice.y - sliceCoord(base));
+			sl = ((((1.0 - smoothstep(0.0, ((fr.uSlice.z * 0.3) + 0.012), abs(d)))) * fr.uSlice.x) * maskV);
+			var cut: f32 = ((((1.0 - smoothstep(-0.012, 0.012, d))) * min(fr.uSlice.x, 1.0)) * maskV);
+			dkv = max(dkv, cut);
+			vDk = max(vDk, cut);
+			vColor *= vec3f((1.0 - cut));
 			vColor += (((select(fr.uSliceC, (vColor * 0.25), (fr.uSliceM.z > 0.5))) * sl) * 2.4);
 		} else {
-			var coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);
-			sl = (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);
+			sl = (sliceK(base) * maskV);
 			vColor += (((select(fr.uSliceC, (vColor * 0.25), (fr.uSliceM.z > 0.5))) * sl) * 2.2);
 		}
 	}
@@ -3229,7 +3153,6 @@ fn main_() {
 			var cr: f32 = cos(fr.uScrP.x);
 			var sr: f32 = sin(fr.uScrP.x);
 			suv = (vec2f(((cr * ((suv.x - 0.5))) - (sr * ((suv.y - 0.5)))), ((sr * ((suv.x - 0.5))) + (cr * ((suv.y - 0.5))))) + 0.5);
-			smask = (((step(0.0, suv.x) * step(suv.x, 1.0)) * step(0.0, suv.y)) * step(suv.y, 1.0));
 			if ((dot(nrmM, nrmM) > 0.01)) {
 				smask *= smoothstep(-0.35, 0.25, nrmM.z);
 			}
@@ -3242,8 +3165,9 @@ fn main_() {
 			var cr: f32 = cos(fr.uScrP.x);
 			var sr: f32 = sin(fr.uScrP.x);
 			suv = (vec2f(((cr * ((suv.x - 0.5))) - (sr * ((suv.y - 0.5)))), ((sr * ((suv.x - 0.5))) + (cr * ((suv.y - 0.5))))) + 0.5);
-			smask = (((step(0.0, suv.x) * step(suv.x, 1.0)) * step(0.0, suv.y)) * step(suv.y, 1.0));
 		}
+		var margin: vec2f = min(suv, (1.0 - suv));
+		smask *= select(1.0, smoothstep(0.0, 0.018, min((margin.x * arx), margin.y)), (fr.uScr.y > 0.5));
 		var scr: vec3f = (textureSampleLevel(scrTex, linSamp, clamp(suv, vec2f(0.0), vec2f(1.0)), 0.0).rgb * fr.uScr.w);
 		var slum: f32 = dot(scr, vec3f(0.3, 0.59, 0.11));
 		var sdv: f32 = 0.0;
@@ -3264,9 +3188,9 @@ fn main_() {
 			{ let _sw32 = ((smem.rgb * smem.rgb) * 4.0); smem = vec4f(_sw32.x, _sw32.y, _sw32.z, smem.w); }
 			scr = max(scr, smem.rgb);
 		}
-		vColor = mix(vColor, mix((vColor * 0.35), scr, fr.uScrP.z), (smask * fr.uScr.x));
+		vColor = mix(vColor, scr, ((smask * fr.uScr.x) * fr.uScrP.z));
 		if ((fr.uScrQ.y > 0.5)) {
-			vColor = mix(vColor, mix((vColor * 0.35), smem.rgb, fr.uScrP.z), ((smem.a * ((1.0 - smask))) * fr.uScr.x));
+			vColor = mix(vColor, smem.rgb, (((smem.a * ((1.0 - smask))) * fr.uScr.x) * fr.uScrP.z));
 		}
 		if ((fr.uScrD.x > 0.5)) {
 			var dirn: vec3f = select(normalize((bsx + vec3f(1e-4))), normalize(nrmM), (dot(nrmM, nrmM) > 0.01));

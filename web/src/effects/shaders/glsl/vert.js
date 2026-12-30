@@ -19,7 +19,6 @@ uniform sampler2D uHeroTex;
 attribute vec3 aVis;
 uniform sampler2D uExperimentField;
 uniform sampler2D uExperimentShapes;
-uniform vec4 uExperimentShapeInfo;
 uniform vec4 uExperimentSim;
 uniform vec4 uChemistry;
 uniform vec4 uHist;
@@ -31,10 +30,7 @@ uniform vec4 uMrel3;
 uniform vec4 uLive;
 uniform vec4 uChemistryB;
 uniform vec4 uExperimentTint;
-uniform vec4 uImpossibleStyle;
-uniform vec4 uImpossibleMix;
 uniform vec4 uExperimentView;
-uniform vec4 uImpossible;
 uniform vec4 uRecursion;
 uniform vec4 uRecursionStyle;
 uniform vec4 uRecursionLook;
@@ -179,10 +175,6 @@ vec4 sampleExperimentField(int packed, int page) {
 	return vec4(value.xyz, (value.w - 2.0) * step(0.001, total));
 }
 
-vec3 experimentColor(float value) {
-	return vec3(mod(value, 256.0), mod(floor(value / 256.0), 256.0), floor(value / 65536.0)) / 255.0;
-}
-
 vec3 experimentYaw(vec3 p, float angle) {
 	float c = cos(angle);
 	float s = sin(angle);
@@ -197,29 +189,6 @@ vec3 histColor(int cx, int cy, float age) {
 vec3 experimentPalette(float t) {
 	t = clamp(t, 0.0, 1.0);
 	return t < 0.5 ? mix(uP0, uP1, t * 2.0) : mix(uP1, uP2, (t - 0.5) * 2.0);
-}
-
-vec3 viewForm(int id, vec3 p, vec3 n, int pointId, float yaw) {
-	vec3 c = uCen;
-	vec3 d = p - c;
-	if (id == 1) return experimentYaw(p, p.y * 2.4 + p.x * 0.8);
-	if (id == 2) return vec3(p.x + 0.3 * sin(p.y * 7.0), p.y * 0.85 + p.z * 0.35, -p.z * 0.35 + 0.47 * sin(p.x * 6.7 + p.y * 3.2));
-	if (id == 3) return c + d / max(length(d), 0.001) * 0.95;
-	if (id == 4) {
-		vec3 view = vec3(sin(yaw), 0.0, cos(yaw));
-		return p - view * dot(d, view) * 0.96;
-	}
-	if (id == 5) {
-		float h = experimentHash(pointId * 7 + 3);
-		vec3 dir = vec3(experimentHash(pointId * 11 + 5), experimentHash(pointId * 13 + 1), experimentHash(pointId * 17 + 9)) - 0.5;
-		return p + n * 0.2 + dir * 0.4 * (0.75 + 0.25 * sin(uTime * 1.3 + h * 6.28));
-	}
-	if (id == 6) return floor(p / 0.14 + 0.5) * 0.14;
-	if (id == 7) {
-		float k = 0.38 + 0.62 * abs(sin(p.y * 3.2));
-		return vec3(c.x + d.x * k, p.y, c.z + d.z * k);
-	}
-	return p;
 }
 
 void main() {
@@ -388,20 +357,18 @@ void main() {
 	}
 	vec3 pos = fxDisplace(aOrigin, aTarget, aIdx, base, maskV);
 	pos += aSculpt;
-	float experimentTint = 0.0;
+	float wound = 0.0;
 	float experimentScale = 1.0;
-	float sculptMix = 0.0;
-	vec3 sculptColor = vec3(0.0);
 	float copyShade = 0.0;
 	float autoLight = 0.0;
 	float bite = 0.0;
 	float chemBody = 0.0;
 	float chemCore = 0.0;
 	float chemRim = 0.0;
-	float shiftGlow = 0.0;
 #ifndef HERO
 	if (uExperimentSim.x > 0.5) {
-		vec4 field = sampleExperimentField(int(aVis.z), 0);
+		vec4 field = mix(sampleExperimentField(int(aVis.z), 2), sampleExperimentField(int(aVis.z), 0), uExperimentTint.y);
+		vec4 detail = sampleExperimentField(int(aVis.z), 1);
 		float fieldPush = length(field.xyz);
 		if (fieldPush > 0.0005) {
 			int fieldId = int(floor(aIdx * uExperimentView.w + 0.5));
@@ -409,12 +376,11 @@ void main() {
 			vec3 fieldSpray = vec3(experimentHash(fieldId * 23 + 1), experimentHash(fieldId * 29 + 2), experimentHash(fieldId * 31 + 3)) - 0.5;
 			pos += (field.xyz * fieldVary + fieldSpray * min(fieldPush, 0.5) * 0.45) * maskV;
 		}
-		experimentTint = field.w * maskV;
-		if (uChemistry.x > 0.001) {
-			float colony = clamp(max(0.0, field.w) * maskV, 0.0, 1.3);
-			float growth = clamp(colony, 0.0, 1.0);
-			vec4 spread = sampleExperimentField(int(aVis.z), 1);
-			float pulse = clamp(spread.z * maskV, 0.0, 1.0);
+		wound = detail.w * maskV;
+		if (uExperimentView.x > 0.001) {
+			float skinGain = uExperimentView.x * maskV;
+			float growth = clamp(field.w, 0.0, 1.0);
+			float pulse = clamp(detail.z, 0.0, 1.0);
 			float wave = chemistryWave(base, uChemistry.z, uTime, uChemistryB.y);
 			float cover = uChemistryB.z;
 			float softness = mix(0.3, 2.2, uChemistryB.x);
@@ -431,65 +397,23 @@ void main() {
 				chemCore = smoothstep(0.55, 1.0, chemBody);
 			}
 			float arrival = smoothstep(0.02, 0.2, growth);
+			chemCore *= arrival;
 			chemBody = max(chemBody * arrival, pulse * 0.6);
 			dome = max(dome * arrival, pulse * 0.5);
 			chemRim = chemBody * (1.0 - chemCore) + pulse * 0.8;
 			vec3 chemNormal = uMorph < 0.9999 ? mix(aNormal, aNormalB, uMorph) : aNormalB;
 			chemNormal = length(chemNormal) > 0.0 ? normalize(chemNormal) : vec3(0.0, 1.0, 0.0);
 			float lift = (dome * 0.7 + chemCore * 0.3) * (0.85 + 0.25 * wave) * (1.0 + uBeat * 0.3);
-			pos += chemNormal * lift * uChemistry.x;
+			pos += chemNormal * lift * uChemistry.x * skinGain;
+			chemBody *= skinGain;
+			chemRim *= skinGain;
 		}
-		float hungerInk = uExperimentSim.w;
-		if (hungerInk > 0.001) {
-			vec4 contact = sampleExperimentField(int(aVis.z), 1);
-			autoLight = smoothstep(0.09, 0.75, max(contact.y, length(field.xyz))) * maskV * hungerInk;
+		autoLight = smoothstep(0.09, 0.75, max(detail.y, fieldPush)) * maskV * uExperimentSim.w;
+		if (uExperimentView.y > 0.001) {
+			float erosion = detail.x * uExperimentView.y;
 			float grain = experimentHash(int(floor(aIdx * uExperimentView.w + 0.5)) + 931);
-			bite = smoothstep(0.23, 0.66, contact.x) * smoothstep(grain * 0.85, grain * 0.85 + 0.12, contact.x) * maskV;
+			bite = smoothstep(0.05, 0.66, erosion) * smoothstep(grain * 0.85, grain * 0.85 + 0.12, erosion) * maskV;
 		}
-	}
-	if (uImpossible.x > 0.001) {
-		float turn = fract(uExperimentView.x / 6.2831853) * 3.0;
-		float width = mix(0.4, 0.9, uImpossible.z);
-		int pointId = int(floor(aIdx * uExperimentView.w + 0.5));
-		float lag = 1.0 - uImpossible.y * 0.5 + experimentHash(pointId * 29 + 7) * uImpossible.y;
-		float first = 1.0 - smoothstep(0.06, width, min(turn, 3.0 - turn) * lag);
-		float second = 1.0 - smoothstep(0.06, width, abs(turn - 1.0) * lag);
-		float third = 1.0 - smoothstep(0.06, width, abs(turn - 2.0) * lag);
-		shiftGlow = min(1.0, 4.0 * (first * (1.0 - first) + second * (1.0 - second) + third * (1.0 - third))) * uImpossibleMix.w * uImpossible.x * maskV;
-		vec3 formNormal = uMorph < 0.9999 ? mix(aNormal, aNormalB, uMorph) : aNormalB;
-		formNormal = length(formNormal) > 0.0 ? normalize(formNormal) : vec3(0.0, 1.0, 0.0);
-		int idA = int(uImpossibleStyle.x + 0.5), idB = int(uImpossibleStyle.y + 0.5), idC = int(uImpossibleStyle.z + 0.5);
-		vec3 targetA = base + (viewForm(idA, base, formNormal, pointId, uExperimentView.x) - base) * uImpossibleMix.x;
-		vec3 targetB = base + (viewForm(idB, base, formNormal, pointId, uExperimentView.x) - base) * uImpossibleMix.y;
-		vec3 targetC = base + (viewForm(idC, base, formNormal, pointId, uExperimentView.x) - base) * uImpossibleMix.z;
-		int q = int(min(floor((float(pointId) + 0.5) * uExperimentShapeInfo.x / max(1.0, uExperimentView.w)), uExperimentShapeInfo.x - 1.0));
-		int flags = int(uExperimentShapeInfo.z);
-		int rows = int(uExperimentShapeInfo.y);
-		if (idA == 8 && first > 0.0001 && (flags % 2) == 1) {
-			vec4 sampleA = texelFetch(uExperimentShapes, ivec2(q % 256, q / 256), 0);
-			targetA = sampleA.xyz + uCen;
-			sculptColor += experimentColor(sampleA.w) * first;
-			sculptMix += first;
-		}
-		if (idB == 8 && second > 0.0001 && ((flags / 2) % 2) == 1) {
-			vec4 sampleB = texelFetch(uExperimentShapes, ivec2(q % 256, q / 256 + rows), 0);
-			targetB = sampleB.xyz + uCen;
-			sculptColor += experimentColor(sampleB.w) * second;
-			sculptMix += second;
-		}
-		if (idC == 8 && third > 0.0001 && flags >= 4) {
-			vec4 sampleC = texelFetch(uExperimentShapes, ivec2(q % 256, q / 256 + 2 * rows), 0);
-			targetC = sampleC.xyz + uCen;
-			sculptColor += experimentColor(sampleC.w) * third;
-			sculptMix += third;
-		}
-		sculptColor /= max(sculptMix, 0.001);
-		sculptMix = min(1.0, sculptMix) * uImpossible.x * maskV;
-		vec3 toA = targetA - base, toB = targetB - base, toC = targetC - base;
-		vec3 axis = vec3(0.28, 0.88, 0.36);
-		vec3 arc = cross(axis, toA * first * (1.0 - first) + toB * second * (1.0 - second) - toC * third * (1.0 - third));
-		float weights = max(1.0, first + second + third);
-		pos += ((toA * first + toB * second + toC * third) / weights + arc * uImpossible.w) * uImpossible.x * maskV;
 	}
 	if (uRecursion.x > 0.001) {
 		float nearLod = uExperimentView.z;
@@ -503,7 +427,6 @@ void main() {
 			float thirdGate = mix(0.04, 0.25, nearLod);
 			float second = 1.0 - smoothstep(secondGate - 0.06, secondGate, levelDraw);
 			float third = 1.0 - smoothstep(thirdGate - 0.035, thirdGate, levelDraw);
-			int row = int(uExperimentShapeInfo.y) * 3;
 			vec3 copyCenter = uCen;
 			float copyScale = 1.0;
 			float copyYaw = 0.0;
@@ -514,7 +437,7 @@ void main() {
 				if (weight <= 0.001) break;
 				float copies = max(2.0, floor(uRecursionStyle.x / float(i + 1)));
 				float groupId = floor(experimentHash(pointId * (41 + i * 12) + 1279 + i * 193) * copies);
-				vec3 anchor = texelFetch(uExperimentShapes, ivec2(int(groupId), row), 0).xyz - uCen;
+				vec3 anchor = texelFetch(uExperimentShapes, ivec2(int(groupId), 0), 0).xyz - uCen;
 				float turn = (groupId / copies) * 6.2831853 + float(i) * 0.62;
 				if (copyLayout > 1.5) {
 					float height = groupId / max(1.0, copies - 1.0) - 0.5;
@@ -548,7 +471,6 @@ void main() {
 	float eC = uMorph < 0.9999 ? (int(uMorphS.x + 0.5) == 2 ? smoothstep(0.5, 0.9, ltC) : morphEase(ltC)) : 1.0;
 	vec3 colM = mix(aColor, aColorB, eC);
 	if (uFr.x > 0.5) colM = frCol;
-	colM = mix(colM, sculptColor, sculptMix);
 #ifdef VSCREEN
 #ifndef HERO
 
@@ -564,7 +486,7 @@ void main() {
 		else if (sm == 2) sf = clamp(length((suv0 - 0.5) * vec2(uSlitG.x / uSlitG.y, 1.0)) * 1.25, 0.0, 1.0);
 		else if (sm == 3) sf = uDepth.x > 0.001 ? 1.0 - gDepth : 1.0 - gLum;
 		else sf = snoise(vec3(suv0 * vec2(uSlitG.x / uSlitG.y, 1.0) * 2.5, uTime * 0.12)) * 0.5 + 0.5;
-		if (uSlitP.y > 0.001) sf = fract(sf + uTime * uSlitP.y * 0.25);
+		if (uSlitP.y > 0.001) sf = fract(sf + uSlitP.y * 0.25);
 		if (uSlitP.w > 1.5) sf = floor(sf * uSlitP.w) / (uSlitP.w - 1.0);
 		sf = clamp(sf, 0.0, 1.0);
 		if (uSlitP.x < 0.0) sf = 1.0 - sf;
@@ -585,9 +507,9 @@ void main() {
 		float qline = uSort.w > 0.5 ? mod(qi, uSortP.y) : floor(qi / uSortP.y);
 		int qm = int(uSort.y + 0.5);
 		float qk = 1.0;
-		if (qm == 1) qk = 0.5 + 0.5 * sin(uTime * uSort.z * 1.6 - qline * 0.07);
+		if (qm == 1) qk = 0.5 + 0.5 * sin(uSort.z * 1.6 - qline * 0.07);
 		else if (qm == 2) qk = clamp(uBeat * 1.4, 0.0, 1.0);
-		else if (qm == 3) qk = 0.5 + 0.5 * sin(uTime * uSort.z * 1.2);
+		else if (qm == 3) qk = 0.5 + 0.5 * sin(uSort.z * 1.2);
 		qk = qk * qk * (3.0 - 2.0 * qk) * min(uSort.x, 1.0);
 		pos.xy += qd * qk * uSortP.z;
 
@@ -678,21 +600,20 @@ void main() {
 
 	float vm = uMorph * uMorph * (3.0 - 2.0 * uMorph);
 	float vis = mix(aVis.x, aVis.y, vm);
-	float wound = max(0.0, -experimentTint);
 	float rim = smoothstep(0.05, 0.21, wound) * (1.0 - smoothstep(0.24, 0.65, wound));
-	vColor = mix(col, sculptColor, sculptMix) * uBright * (1.0 + uBeat * 0.3) * vis;
+	vColor = col * uBright * (1.0 + uBeat * 0.3) * vis;
 	vColor *= (1.0 - 0.32 * wound - 0.2 * copyShade) * (1.0 - bite);
 	vColor += (mix(uP1, uP2, 0.65) * rim * uExperimentSim.z * 0.65 + experimentPalette(uExperimentTint.x) * autoLight * 0.38) * uBright * vis;
-	if (uChemistry.x > 0.001) {
+	if (uExperimentView.x > 0.001) {
 		float pigment = chemBody * uExperimentSim.y;
 		float hue = uExperimentTint.z;
-		vec3 dye = mix(experimentPalette(hue + chemCore * 0.4), col * 1.6, uExperimentTint.w) * uBright * vis;
-		vColor = mix(vColor * (1.0 - 0.38 * uExperimentSim.y), vColor * 0.4 + dye * 1.15, pigment);
-		vColor += experimentPalette(hue + 0.45) * chemRim * uExperimentSim.y * (0.4 + 0.9 * uChemistry.w + uBeat * 0.4) * uBright * vis;
+		vec3 dye = mix(experimentPalette(hue + chemCore * 0.4), col * 1.35, uExperimentTint.w) * uBright * vis;
+		vec3 edgeColor = mix(experimentPalette(hue + 0.4), col, uExperimentTint.w);
+		vColor = mix(vColor * (1.0 - 0.32 * uExperimentSim.y * uExperimentView.x * maskV), vColor * 0.4 + dye, pigment);
+		vColor += edgeColor * chemRim * uChemistry.w * (1.2 + uBeat * 0.4) * uBright * vis;
 		experimentScale *= 1.0 + chemBody * 0.44 * uChemistryB.w + chemRim * 0.76 * uChemistryB.w;
 	}
-	vColor += uP2 * shiftGlow * 0.1 * uBright * vis;
-	experimentScale *= (1.0 + rim * 0.23 + shiftGlow * 0.14) * (1.0 - bite * 0.78);
+	experimentScale *= (1.0 + rim * 0.23) * (1.0 - bite * 0.78);
 
 	if (uPaintP.x > 0.5 && aPaint.w > 0.002) {
 		float pa = aPaint.w;
@@ -712,7 +633,7 @@ void main() {
 	}
 
 ` + generativeColor + `
-	vColor *= 1.0 - 0.6 * gHypF;
+	vColor *= (1.0 - 0.6 * gHypF) * mix(1.0, gVoxelLight, maskV);
 
 	if (uShade > 0.001 && dot(nrmM, nrmM) > 0.01) {
 		vec3 nv = normalize(normalMatrix * nrmM);
@@ -778,18 +699,16 @@ void main() {
 
 	float sl = 0.0;
 	if (uSlice.x > 0.001) {
-		float axCode = mod(uSlice.w, 10.0);
-		float nLines = max(1.0, floor(uSlice.w / 10.0));
-		float c = axCode < 0.5 ? base.y : (axCode < 1.5 ? base.x : (axCode < 2.5 ? base.z : (base.x + base.y) * 0.707));
-		float v = clamp((c + 1.2) / 2.4, 0.0, 1.0);
 		if (uSliceM.x > 1.5) {
-			float d = uSlice.y - v;
-			sl = (1.0 - smoothstep(0.0, uSlice.z * 0.3 + 0.012, abs(d))) * uSlice.x;
-			vColor *= mix(1.0, smoothstep(-0.012, 0.012, d), min(uSlice.x, 1.0));
+			float d = uSlice.y - sliceCoord(base);
+			sl = (1.0 - smoothstep(0.0, uSlice.z * 0.3 + 0.012, abs(d))) * uSlice.x * maskV;
+			float cut = (1.0 - smoothstep(-0.012, 0.012, d)) * min(uSlice.x, 1.0) * maskV;
+			dkv = max(dkv, cut);
+			vDk = max(vDk, cut);
+			vColor *= 1.0 - cut;
 			vColor += (uSliceM.z > 0.5 ? vColor * 0.25 : uSliceC) * sl * 2.4;
 		} else {
-			float coord = mod(v * nLines - uSlice.y * nLines, 1.0);
-			sl = (1.0 - smoothstep(uSlice.z * 0.4, uSlice.z, abs(coord - 0.5))) * uSlice.x;
+			sl = sliceK(base) * maskV;
 			vColor += (uSliceM.z > 0.5 ? vColor * 0.25 : uSliceC) * sl * 2.2;
 		}
 	}
@@ -966,7 +885,6 @@ void main() {
 			suv = (suv - 0.5) / uScr.z + 0.5;
 			float cr = cos(uScrP.x), sr = sin(uScrP.x);
 			suv = vec2(cr * (suv.x - 0.5) - sr * (suv.y - 0.5), sr * (suv.x - 0.5) + cr * (suv.y - 0.5)) + 0.5;
-			smask = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);
 			if (dot(nrmM, nrmM) > 0.01) smask *= smoothstep(-0.35, 0.25, nrmM.z);
 		} else {
 
@@ -977,8 +895,9 @@ void main() {
 			suv = (suv - 0.5) / uScr.z + 0.5;
 			float cr = cos(uScrP.x), sr = sin(uScrP.x);
 			suv = vec2(cr * (suv.x - 0.5) - sr * (suv.y - 0.5), sr * (suv.x - 0.5) + cr * (suv.y - 0.5)) + 0.5;
-			smask = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);
 		}
+		vec2 margin = min(suv, 1.0 - suv);
+		smask *= uScr.y > 0.5 ? smoothstep(0.0, 0.018, min(margin.x * arx, margin.y)) : 1.0;
 		vec3 scr = texture2D(uScrTex, clamp(suv, 0.0, 1.0)).rgb * uScr.w;
 		float slum = dot(scr, vec3(0.3, 0.59, 0.11));
 
@@ -999,9 +918,9 @@ void main() {
 			scr = max(scr, smem.rgb);
 		}
 #endif
-		vColor = mix(vColor, mix(vColor * 0.35, scr, uScrP.z), smask * uScr.x);
+		vColor = mix(vColor, scr, smask * uScr.x * uScrP.z);
 #ifndef HERO
-		if (uScrQ.y > 0.5) vColor = mix(vColor, mix(vColor * 0.35, smem.rgb, uScrP.z), smem.a * (1.0 - smask) * uScr.x);
+		if (uScrQ.y > 0.5) vColor = mix(vColor, smem.rgb, smem.a * (1.0 - smask) * uScr.x * uScrP.z);
 #endif
 		if (uScrD.x > 0.5) {
 			vec3 dirn = dot(nrmM, nrmM) > 0.01 ? normalize(nrmM) : normalize(bsx + vec3(1e-4));

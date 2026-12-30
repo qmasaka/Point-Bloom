@@ -218,7 +218,7 @@ export function createEffectsPanel(app, root, engine) {
 const st = engine.state;
 const save = () => engine.touch();
 const pset = app.settings.point;
-const size = slider({ min: 1, max: 24, step: 0.5, value: pset.size, digits: 1, unit: ' px', onInput: (v) => { pset.size = v; }, onChange: () => app.saveSettings() });
+const size = slider({ noNorm: true, min: 1, max: 24, step: 0.5, value: pset.size, digits: 1, unit: ' px', onInput: (v) => { pset.size = v; }, onChange: () => app.saveSettings() });
 const cap = () => Math.max(100000, Math.min(2000000, getDevice(app).limits.cap));
 const count = slider({ noNorm: true,
 log: true,
@@ -357,10 +357,10 @@ const morphSpin = slider({ noNorm: true, min: -3, max: 3, step: 1, value: mc.spi
 const morphFsize = slider({ noNorm: true, min: 0.2, max: 3, step: 0.05, value: mc.fsize ?? 1, digits: 2, format: (v) => '×' + v.toFixed(2), onInput: (v) => { mc.fsize = v; }, onChange: save });
 const morphMusic = h('div', { class: 'sec-body morph-music', style: { padding: 0 } });
 const morphTime = slider({ noNorm: true, min: 0.4, max: 8, step: 0.1, value: mc.time, digits: 1, unit: ' с', onInput: (v) => { mc.time = v; }, onChange: save });
-const morphScatter = slider({ min: 0, max: 2, step: 0.05, value: mc.scatter, digits: 2, onInput: (v) => { mc.scatter = v; }, onChange: save });
-const morphStagger = slider({ min: 0, max: 3, step: 0.05, value: mc.stagger, digits: 2, onInput: (v) => { mc.stagger = v; }, onChange: save });
-const morphTurns = slider({ min: 0, max: 3, step: 0.1, value: mc.turns, digits: 1, onInput: (v) => { mc.turns = v; }, onChange: save });
-const morphGlow = slider({ min: 0, max: 1.5, step: 0.05, value: mc.glow, digits: 2, onInput: (v) => { mc.glow = v; }, onChange: save });
+const morphScatter = slider({ noNorm: true, min: 0, max: 2, step: 0.05, value: mc.scatter, digits: 2, onInput: (v) => { mc.scatter = v; }, onChange: save });
+const morphStagger = slider({ noNorm: true, min: 0, max: 3, step: 0.05, value: mc.stagger, digits: 2, onInput: (v) => { mc.stagger = v; }, onChange: save });
+const morphTurns = slider({ noNorm: true, unit: ' об.', min: 0, max: 3, step: 0.1, value: mc.turns, digits: 1, onInput: (v) => { mc.turns = v; }, onChange: save });
+const morphGlow = slider({ noNorm: true, min: 0, max: 1.5, step: 0.05, value: mc.glow, digits: 2, onInput: (v) => { mc.glow = v; }, onChange: save });
 const morphSort = select({ options: MORPH_SORTS.map(([value, label, sub]) => ({ value, label, sub })), value: mc.sort, onChange: (v) => { mc.sort = v; save(); syncAI(); } });
 const morphEase = segmented({ cls: 'seg-tight', options: MORPH_EASES.map(([value, label]) => ({ value, label })), value: mc.ease, onChange: (v) => { mc.ease = v; save(); } });
 const morphWeight = segmented({ options: [{ value: 'auto', label: 'Как в модели', title: 'У модели с меньшим числом точек лишние гаснут, при переходе к большей недостающие проявляются' }, { value: 'equal', label: 'Поровну', title: 'У всех моделей одинаковое число точек' }], value: mc.weight, onChange: (v) => { mc.weight = v; save(); } });
@@ -492,7 +492,6 @@ const api = { el, draw };
 pickers.add(api);
 return api;
 }
-const liveTasks = [];
 let prepChip = null;
 let pickerRaf = 0;
 let pickerLast = 0;
@@ -520,7 +519,6 @@ morphScrub.set(pct);
 }
 if (now - slowLast >= 120) {
 slowLast = now;
-for (let i = 0; i < liveTasks.length; i++) liveTasks[i]();
 if (prepChip) {
 const busy = engine.fxPreparing?.();
 prepT = busy ? prepT || now : 0;
@@ -667,7 +665,7 @@ save();
 if (def.id === 'camTrack' && v !== engine.camOn) engine.toggleMotionCam();
 },
 });
-const amount = slider({ noNorm: true, min: 0, max: def.max, step: 0.05, value: L.amount, digits: 2, onInput: (v) => { L.amount = v; }, onChange: save });
+const amount = slider({ precise: true, noNorm: true, min: 0, max: def.max, step: 0.01, value: L.amount, digits: 2, onInput: (v) => { L.amount = v; }, onChange: save });
 const body = h('div', { class: 'fx-layer-body' });
 if (def.id === 'datamosh' && typeof L.angle === 'number') L.angle = (((Math.round(L.angle / 45) * 45) % 360) + 360) % 360;
 if (def.id === 'physics') {
@@ -784,55 +782,7 @@ if (ex.relink) engine.relink();
 if (ex.reframe) engine.rebuildFramesSoon();
 if (ex.relayout) engine.relayoutFrames();
 };
-if (ex.type === 'photos') {
-const labels = ['Фото для 0°', 'Фото для 120°', 'Фото для 240°'];
-const angles = ['0°', '120°', '240°'];
-const row = h('div', { class: 'px-slots' });
-const slots = angles.map((angle, i) => {
-const input = h('input', { type: 'file', accept: 'image/*', hidden: true, 'aria-label': labels[i] });
-const pick = h('button', { type: 'button', class: 'px-pick', title: labels[i], 'aria-label': labels[i], html: icon('image', 18) });
-const clear = h('button', { type: 'button', class: 'px-clear', title: 'Убрать фото', 'aria-label': 'Убрать фото', html: icon('x', 12) });
-const badge = h('span', { class: 'px-angle' }, angle);
-pick.addEventListener('click', () => input.click());
-clear.addEventListener('click', () => engine.clearParallaxPhoto(i));
-input.addEventListener('change', () => {
-const file = input.files?.[0];
-input.value = '';
-if (file) engine.setParallaxPhoto(i, file);
-});
-const slot = h('div', { class: 'px-slot' }, pick, badge, clear, input);
-row.append(slot);
-return { slot, pick, clear, thumb: '' };
-});
-put(row, ex);
-const refresh = () => {
-const names = engine.parallaxPhotoNames();
-const thumbs = engine.parallaxPhotoThumbs();
-slots.forEach((s, i) => {
-s.slot.classList.toggle('has-photo', !!names[i]);
-s.clear.hidden = !names[i];
-s.pick.title = names[i] || labels[i];
-if (s.thumb !== thumbs[i]) {
-s.thumb = thumbs[i];
-s.pick.style.backgroundImage = thumbs[i] ? `url("${thumbs[i]}")` : '';
-s.pick.firstElementChild && (s.pick.firstElementChild.style.display = thumbs[i] ? 'none' : '');
-}
-});
-};
-const keys = ['a', 'b', 'c'];
-const live = () => {
-if (!row.isConnected || !engine.active) return;
-const active = engine.parallaxActiveSlot();
-slots.forEach((s, i) => {
-s.slot.hidden = L[keys[i]] !== 'photo';
-s.slot.classList.toggle('is-live', i === active);
-});
-row.hidden = slots.every((s) => s.slot.hidden);
-};
-liveTasks.push(live);
-app.bus.on('fx', refresh);
-refresh();
-} else if (ex.type === 'select') {
+if (ex.type === 'select') {
 const sl = select({ options: ex.options.map(([value, label, sub]) => ({ value, label, sub })), value: L[ex.key], onChange: (v) => { L[ex.key] = v; if (ex.restyle) { engine[ex.restyle](L, v); for (const [k, ctl] of Object.entries(extraCtl)) if (k !== ex.key) ctl.set(L[k]); amount.set(L.amount); } after(); } });
 extraCtl[ex.key] = sl;
 put(field(ex.label, sl.el, { wide: true }), ex);
@@ -890,8 +840,17 @@ const sg = segmented({ cls: ex.options.length > 3 || (ex.options.length === 3 &&
 extraCtl[ex.key] = sg;
 put(field(ex.label, sg.el, { wide: true }), ex);
 } else {
-const sl = slider({ noNorm: !!ex.noNorm || !!(ex.int && /сколько|число|копий|кадров|точек|узлов|слоёв|перьев|колонок|линий|рамок/i.test(ex.label)), min: ex.min, max: ex.max, step: ex.step, value: L[ex.key], digits: ex.digits ?? (ex.int ? 0 : ex.noNorm ? 1 : 2), unit: ex.unit, log: ex.log, format: ex.log ? (v) => formatInt(v) : undefined, onInput: (v) => { L[ex.key] = v; if (ex.relayout) engine.relayoutFrames(); }, onChange: after });
-extraCtl[ex.key] = sl;
+const factor = ex.radians ? 180 / Math.PI : 1;
+const sl = slider({
+precise: true, noNorm: true, min: ex.min, max: ex.max, step: ex.step, value: L[ex.key] * factor,
+digits: ex.digits ?? (ex.int ? 0 : 3), unit: ex.unit, log: ex.log, format: ex.log ? formatInt : undefined,
+onInput: (v) => {
+L[ex.key] = v / factor;
+if (ex.relayout) engine.relayoutFrames();
+},
+onChange: after,
+});
+extraCtl[ex.key] = ex.radians ? { set: (v) => sl.set(v * factor) } : sl;
 put(field(ex.label, sl.el), ex);
 }
 }
@@ -1045,7 +1004,7 @@ sync();
 document.body.append(fileInput);
 const style = select({ options: SYNTH_STYLES.map((s) => ({ value: s.id, label: s.name, sub: s.sub || s.desc })), value: st.audio.style, onChange: (v) => engine.useSynth(v).then(sync) });
 const styleRow = field('Стиль', style.el);
-const gain = slider({ min: 0.3, max: 3, step: 0.05, value: st.audio.gain, digits: 2, onInput: (v) => { st.audio.gain = v; }, onChange: save });
+const gain = slider({ noNorm: true, unit: ' ×', min: 0.3, max: 3, step: 0.05, value: st.audio.gain, digits: 2, onInput: (v) => { st.audio.gain = v; }, onChange: save });
 const volume = slider({ min: 0, max: 1, step: 0.05, value: st.audio.volume, format: (v) => Math.round(v * 100) + '%', onInput: (v) => engine.setVolume(v) });
 const idle = switchRow('Живая сцена без звука', { value: st.audio.idle, onChange: (v) => { st.audio.idle = v; st.audio.idleSet = true; save(); } });
 const meters = makeMeters();
@@ -1222,8 +1181,8 @@ const rimOff = slider({ min: 0, max: 1, step: 0.05, value: st.look.rimOff ?? 0.7
 const mergeR = slider({ min: 0, max: 1, step: 0.05, value: st.look.mergeR ?? 0.4, format: (v) => Math.round(v * 100) + '%', onInput: (v) => { st.look.mergeR = v; }, onChange: save });
 const aberration = slider({ min: 0, max: 1, step: 0.05, value: st.look.aberration || 0, format: (v) => Math.round(v * 100) + '%', onInput: (v) => { st.look.aberration = v; }, onChange: save });
 const dofOn = switchRow('Глубина резкости (DoF)', { value: st.look.dofOn || false, onChange: (v) => { st.look.dofOn = v; syncDof(); save(); } });
-const dofDist = slider({ min: 1.5, max: 10, step: 0.1, value: st.look.dofDist || 5.2, digits: 1, unit: ' м', onInput: (v) => { st.look.dofDist = v; }, onChange: save });
-const dofRange = slider({ min: 0.2, max: 3, step: 0.1, value: st.look.dofRange || 1.4, digits: 1, unit: ' м', onInput: (v) => { st.look.dofRange = v; }, onChange: save });
+const dofDist = slider({ noNorm: true, min: 1.5, max: 10, step: 0.1, value: st.look.dofDist || 5.2, digits: 1, unit: ' м', onInput: (v) => { st.look.dofDist = v; }, onChange: save });
+const dofRange = slider({ noNorm: true, min: 0.2, max: 3, step: 0.1, value: st.look.dofRange || 1.4, digits: 1, unit: ' м', onInput: (v) => { st.look.dofRange = v; }, onChange: save });
 const dofBody = h('div', { class: 'sec-body', style: { padding: 0 } }, field('Дистанция фокуса', dofDist.el), field('Глубина фокуса', dofRange.el));
 const syncDof = () => { dofBody.hidden = !st.look.dofOn; };
 syncDof();
@@ -1231,7 +1190,7 @@ const blend = segmented({ options: [{ value: 'normal', label: 'Плотные', 
 const glowRow = field('Сила свечения', glow.el);
 glowRow.hidden = st.look.blend !== 'add';
 const rotate = switchRow('Вращать форму', { value: st.look.autoRotate, onChange: (v) => { st.look.autoRotate = v; save(); syncRotate(); } });
-const rotSpeed = slider({ min: 0.05, max: 1.5, step: 0.05, value: st.look.rotSpeed, digits: 2, onInput: (v) => { st.look.rotSpeed = v; }, onChange: save });
+const rotSpeed = slider({ noNorm: true, unit: ' рад/с', min: 0.05, max: 1.5, step: 0.01, value: st.look.rotSpeed, digits: 2, onInput: (v) => { st.look.rotSpeed = v; }, onChange: save });
 const rotSpeedRow = field('Скорость вращения', rotSpeed.el);
 const syncRotate = () => { rotSpeedRow.hidden = !st.look.autoRotate; };
 const animTimelineOpenBtn = button({

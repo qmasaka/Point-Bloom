@@ -109,6 +109,7 @@ export class ShaderCachePart {
 		const kinds = [this._vertKind()];
 		const now = performance.now();
 		const wanted = (k) => now - ((this._wantT && this._wantT[k]) || -1e9) < 800;
+		if (kinds[0] !== 'vert|add' && wanted('vert|add')) kinds.push('vert|add');
 		if (this.hero) kinds.push('hero');
 		if (this._tp && wanted('pick')) kinds.push('pick');
 		if (this._shadow?.pts.parent === this.points && (this._shadow.pts.visible || wanted('shadow'))) kinds.push('shadow');

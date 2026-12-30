@@ -374,7 +374,7 @@ const mult = !m[2] ? 1 : /^(млн|mio\.?|м|m)$/.test(m[2]) ? 1e6 : 1e3;
 return parseFloat(m[1]) * mult;
 }
 const typedNumber = (text, unit, parse) => (parse ? parse(text) : parseHuman(unit.trim() === 'м' ? text.replace(/[мm]\s*$/i, '') : text));
-export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onChange, digits = 2, unit = '', format, parse, log = false, norm = false }) {
+export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onChange, digits = 2, unit = '', format, parse, log = false, norm = false, precise = false }) {
 let lo = min;
 let hi = max;
 const scaled = log || norm;
@@ -393,7 +393,10 @@ const unfrac = (f) => {
 const v = log ? lo * Math.pow(hi / lo, f) : lo + f * (hi - lo);
 return clamp(Math.round(v / step) * step, lo, hi);
 };
-const show = () => showValue(out, norm ? fmt(Math.round(parseFloat(range.value) / 10) / 100, 2) : format ? format(cur()) : fmt(cur(), digits) + unit);
+const show = () => {
+showValue(out, norm ? fmt(Math.round(parseFloat(range.value) / 10) / 100, 2) : format ? format(cur()) : fmt(cur(), digits) + unit);
+range.setAttribute('aria-valuetext', out.value);
+};
 const lab = h('span', { class: 'field-label cap-label' });
 const ticks = h('span', { class: 'cap-ticks', 'aria-hidden': 'true' });
 const wrap = h('div', { class: 'slider cap' }, range, lab, out, ticks);
@@ -424,18 +427,64 @@ wrap.__capLabel = (t) => {
 lab.append(t);
 lab.title = lab.textContent;
 range.setAttribute('aria-label', lab.textContent);
+out.setAttribute('aria-label', lab.textContent);
 };
+let beforeClick;
+let cancelEdit = false;
+if (precise) {
+range.addEventListener('mousedown', (e) => {
+if (e.detail === 1) beforeClick = range.value;
+});
+range.addEventListener('pointerdown', (e) => {
+if (!e.shiftKey || e.button !== 0 || !e.isPrimary) return;
+e.preventDefault();
+range.focus({ preventScroll: true });
+range.setPointerCapture(e.pointerId);
+const start = range.valueAsNumber;
+const scale = (scaled ? 1000 : hi - lo) / (8 * Math.max(1, range.getBoundingClientRect().width));
+const move = (ev) => {
+if (ev.pointerId !== e.pointerId) return;
+const prev = range.value;
+range.value = start + (ev.clientX - e.clientX) * scale;
+if (range.value !== prev) range.dispatchEvent(new Event('input', { bubbles: true }));
+};
+const end = (ev) => {
+if (ev.pointerId !== e.pointerId) return;
+range.removeEventListener('pointermove', move);
+range.removeEventListener('lostpointercapture', end);
+if (range.valueAsNumber !== start) range.dispatchEvent(new Event('change', { bubbles: true }));
+};
+range.addEventListener('pointermove', move);
+range.addEventListener('lostpointercapture', end);
+});
+}
 range.addEventListener('dblclick', () => {
-wrap.classList.add('is-edit');
+if (beforeClick !== undefined && range.value !== beforeClick) {
+range.value = beforeClick;
+paint();
+onInput?.(cur());
+onChange?.(cur());
+}
+beforeClick = undefined;
 out.focus();
 });
-out.addEventListener('blur', () => wrap.classList.remove('is-edit'));
+range.addEventListener('keydown', (e) => {
+if (e.key !== 'Enter') return;
+e.preventDefault();
+out.focus();
+});
+out.addEventListener('blur', () => {
+wrap.classList.remove('is-edit');
+cancelEdit = false;
+show();
+});
 range.addEventListener('input', () => {
 paint();
 onInput && onInput(cur());
 });
 range.addEventListener('change', () => onChange && onChange(cur()));
 const commitText = () => {
+if (cancelEdit) return;
 const t = typedNumber(out.value, unit, parse);
 const v = norm && isFinite(t) ? unfrac(clamp(t, 0, 1)) : t;
 if (isFinite(v)) {
@@ -447,14 +496,22 @@ onChange && onChange(cur());
 };
 out.addEventListener('change', commitText);
 out.addEventListener('keydown', (e) => {
-if (e.key === 'Enter') out.blur();
+if (e.key !== 'Enter' && e.key !== 'Escape') return;
+e.preventDefault();
+e.stopPropagation();
+cancelEdit = e.key === 'Escape';
+range.focus({ preventScroll: true });
 });
-out.addEventListener('focus', () => out.select());
+out.addEventListener('focus', () => {
+wrap.classList.add('is-edit');
+out.select();
+});
 paint();
 return {
 el: wrap,
 get: cur,
 set(v) {
+if (document.activeElement === out) return;
 range.value = toPos(v);
 paint();
 },

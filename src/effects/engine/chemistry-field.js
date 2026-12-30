@@ -1,4 +1,5 @@
 import { clamp } from '../../core/util.js';
+import { MAX_COLONY_SIZE } from '../state/experiments.js';
 
 export const CHEMISTRY = {
 	spots: { shape: 0, seeding: 5, life: 0, lift: 1, freq: 22, glow: 0.45 },
@@ -100,7 +101,7 @@ export class ChemistryColonies {
 		const count = field.cells.length;
 		this.value = new Float32Array(count);
 		this.front = new Float32Array(count);
-		this.settled = new Float32Array(count);
+		this.settled = new Float32Array(count).fill(Infinity);
 		this.colonies = [];
 		this.time = 0;
 		this.visits = 0;
@@ -111,26 +112,27 @@ export class ChemistryColonies {
 
 	plant(source, delay = 0) {
 		if (source < 0 || source >= this.field.cells.length) return;
-		if (this.colonies.length >= COLONY_LIMIT) this.bake(this.colonies.shift(), this.size || 0.9);
+		if (this.colonies.length >= COLONY_LIMIT) this.bake(this.colonies.shift());
 		this.colonies.push({ born: this.time + delay, dist: geodesic(this.field, source) });
 	}
 
-	bake(colony, size) {
+	bake(colony) {
 		if (this.look.life) return;
 		const reach = (this.time - colony.born) * REACH_SPEED;
 		for (let i = 0; i < this.settled.length; i++) {
 			const d = colony.dist[i];
-			const v = smooth(0, 0.3, reach - d) * (1 - smooth(size * 0.72, size, d));
-			if (v > this.settled[i]) this.settled[i] = v;
+			if (d < reach && d < this.settled[i]) this.settled[i] = d;
 		}
 	}
 
 	step(settings, hit, dt) {
 		this.time += dt * settings.speed;
 		if (hit >= 0) this.plant(hit);
-		const size = (this.size = settings.colony);
+		const size = settings.colony;
 		const life = this.look.life;
-		this.value.set(this.settled);
+		for (let i = 0; i < this.value.length; i++) {
+			this.value[i] = 1 - smooth(size * 0.72, size, this.settled[i]);
+		}
 		this.front.fill(0);
 		let active = false;
 		for (let c = this.colonies.length - 1; c >= 0; c--) {
@@ -147,10 +149,9 @@ export class ChemistryColonies {
 			}
 			const running = 1 - smooth(size, size + 0.35, reach);
 			if (running > 0.001) active = true;
-			else if (!life && reach > size + 0.6) {
-				this.bake(colony, size);
+			else if (!life && reach > MAX_COLONY_SIZE + 0.3) {
+				this.bake(colony);
 				this.colonies.splice(c, 1);
-				continue;
 			}
 			const fade = life ? 1 - smooth(life, life + 3, age) : 1;
 			for (let i = 0; i < this.value.length; i++) {

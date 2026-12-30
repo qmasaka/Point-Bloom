@@ -203,7 +203,7 @@ export const generativeBody = `
 			if (peelMode > 1.5) {
 				float funnel = mix(0.35, 1.7, 1.0 - across);
 				q.xz *= mix(1.0, funnel, open);
-				swing += peelT * open * (0.5 + across * 1.4);
+				swing += open * (across * 5.0 + 1.4 * sin(peelT * 1.3 - across * 3.2));
 			}
 			float coil = step(0.5, peelMode) * step(peelMode, 1.5);
 			q.xz *= 1.0 + open * uPeelP.z * mix(0.75, 0.08, coil);
@@ -240,10 +240,11 @@ export const generativeBody = `
 			level = texture2D(uSpecTex, vec2(band, 0.5)).r * (0.45 + 0.55 * hash11(row * 3.7 + 1.0)) * 1.4 * mix(0.6, 1.0, light);
 		} else if (source > 1.5) {
 			float hill = snoise(vec3(sweepPos * 2.3, row * 0.21, ruttT * 0.35)) * 0.6 + snoise(vec3(sweepPos * 6.1, row * 0.37, ruttT * 0.5 + 9.0)) * 0.3;
-			float bell = exp(-pow(sweepPos / (scanTall * 0.27), 2.0));
+			float bell = exp(-pow(abs(sweepPos) / (scanTall * 0.27), 2.0));
 			level = max(0.0, hill + 0.28) * mix(0.08, 1.0, bell) * 1.25;
 		}
-		float beam = uRuttP.w > 0.001 ? exp(-pow((fract(ruttT * 0.16) - fract((coord + scanTall) / (scanTall * 2.0))) * 16.0, 2.0)) : 0.0;
+		float beamDist = fract(ruttT * 0.16 - coord / (scanTall * 2.0)) - 0.5;
+		float beam = uRuttP.w > 0.001 ? exp(-beamDist * beamDist * 256.0) : 0.0;
 		vec3 push = uRuttQ.y > 0.5 ? vec3(0.0, 1.0, 0.0) : nrm;
 		pos += along3 * snap * scanK;
 		pos += push * (level + beam * 0.25) * uRutt.z * 0.55 * scanK;
@@ -435,7 +436,7 @@ export const generativeBody = `
 			vec3 seed = mix(knot + (kh - 0.5) * knotStep, local, pow(1.0 - uAttrP.y, 3.0) * 0.5);
 			vec3 q = vec3(seed.x, seed.z, seed.y) * space.w * 0.8 + space.xyz;
 			float phase = fract(attrT * 0.085 + hash11(aIdx * 3.7));
-			float bend = sin(t * 0.23 + kh.x * 0.6) * uAttrP.z;
+			float bend = sin(attrT * 0.23 + kh.x * 0.6) * uAttrP.z;
 			float dtA = phase * attractorSpan(kind) * uAttr.z / 44.0;
 			vec3 v = vec3(0.0);
 			for (int i = 0; i < 44; i++) {
@@ -473,7 +474,7 @@ export const generativeBody = `
 			heat = max(heat, sa.w * (exp(-dot(da, da) * 90.0) + exp(-dot(db, db) * 90.0)));
 		}
 		if (draw < share) {
-			int slot = int(min(floor(draw / max(share, 1e-4) * uArcQ.w), uArcQ.w - 1.0));
+			int slot = int(floor(hash11(aIdx * 47.9 + 1.3) * uArcQ.w));
 			vec4 sa = uArcA[slot];
 			vec4 sb = uArcB[slot];
 			if (sa.w > 0.01) {
@@ -495,7 +496,7 @@ export const generativeBody = `
 				spot += genBall(aIdx * 57.0) * (halo * 0.13 + 0.004) * uArcP.z;
 				float live = smoothstep(0.0, 0.12, sa.w);
 				pos = mix(pos, spot, live);
-				float flick = 0.7 + 0.3 * sin(t * 47.0 + sb.w * 90.0);
+				float flick = 0.78 + 0.22 * sin(arcT * 35.0 + sb.w * 90.0);
 				genMark(uArcP.w + 0.25 + v * 0.25, live * uArcQ.z, sa.w * strand * flick * (1.0 - halo * 0.7) * uArcQ.y * 2.4);
 				gGenSize *= mix(1.0, (0.22 + 0.4 * strand) * (0.45 + 0.55 * sa.w), live);
 				gGenHot += live * strand * flick * (1.0 - halo) * (0.35 + 0.65 * sa.w) * uArcQ.y;

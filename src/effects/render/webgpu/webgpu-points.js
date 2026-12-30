@@ -414,11 +414,10 @@ export class WebGPUPoints {
 		this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
 	}
 
-	setExperimentTexture(key, image, row = null) {
+	setExperimentTexture(key, image) {
 		const { data, width, height } = image;
 		const tex = this._resize(key, width, height, 'rgba32float');
-		const start = row ?? 0;
-		this.device.queue.writeTexture({ texture: tex, origin: [0, start] }, data, { offset: start * width * 16, bytesPerRow: width * 16 }, [width, row === null ? height : 1]);
+		this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: width * 16 }, [width, height]);
 	}
 
 	async prepare({ salt = 0, mapShader = null } = {}) {
@@ -562,14 +561,15 @@ export class WebGPUPoints {
 		const enc = opts.encoder || D.createCommandEncoder();
 		const view = opts.view || this.ctx.getCurrentTexture().createView();
 		const soft = !add && shared.uSplat?.value.x > 0.5;
-		const pipeMain = (soft && this.pipelines['points-splat' + (rt ? '-rt' : '')]) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
+		const pipeAlpha = this.pipelines['points-splat' + (rt ? '-rt' : '')];
+		const pipeMain = (soft && pipeAlpha) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
 		let first = !opts.noClear;
 		let slot = 1;
 		list.forEach((own, i) => {
 			const layer = own.layer || 'main';
 			const L = this.layers[layer];
 			const computePipe = own.shadow ? this.pipelines.computeShadow : layer === 'hero' ? this.pipelines.computeHero : this.pipelines.compute;
-			const pipe = own.shadow ? this.pipelines['shadow-' + own.shadow + (rt ? '-rt' : '')] : pipeMain;
+			const pipe = own.shadow ? this.pipelines['shadow-' + own.shadow + (rt ? '-rt' : '')] : own.echo && !add ? pipeAlpha : pipeMain;
 			if (!L || !computePipe) return;
 			const main = own.main ?? (i === 0 && layer === 'main' && !own.shadow);
 			const it = this._inst(main ? 0 : slot++);

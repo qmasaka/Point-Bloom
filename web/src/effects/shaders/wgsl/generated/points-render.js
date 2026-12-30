@@ -1,7 +1,6 @@
 export const pointsRenderWGSL = `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -13,10 +12,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -36,6 +32,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,
@@ -291,14 +288,14 @@ fn frag_main_() {
 		if ((fr.uAdd > 0.5)) {
 			var aura: f32 = pow(core, mix(1.8, 0.7, fr.uGlow));
 			var sizeK: f32 = (0.5 + fr.uGlow);
-			var col: vec3f = (((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * fr.uGhost) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
-			var ga: f32 = (((core * fr.uGhost) * dofAlpha) * ((1.0 - vDk)));
+			var col: vec3f = ((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
+			var ga: f32 = ((core * dofAlpha) * ((1.0 - vDk)));
 			if ((fr.uFr.x > 0.5)) {
 				ga *= clamp((dot(vColor, vec3f(0.3, 0.59, 0.11)) * 5.0), 0.0, 1.0);
 			}
-			gl_FragColor = vec4f((col + (specCol * ga)), ga);
+			gl_FragColor = vec4f((col + (specCol * ga)), (ga * fr.uGhost));
 		} else {
-			gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), (dofAlpha * ((1.0 - vDk))));
+			gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), ((dofAlpha * ((1.0 - vDk))) * fr.uGhost));
 		}
 	}
 }
@@ -428,7 +425,6 @@ fn fs_raw(in: VOut) -> @location(0) vec4f {
 export const shadowRenderWGSL = `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -440,10 +436,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -463,6 +456,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,

@@ -64,14 +64,14 @@ void main() {
 		if (uAdd > 0.5) {
 			float aura = pow(core, mix(1.8, 0.7, uGlow));
 			float sizeK = 0.5 + uGlow;
-			vec3 col = (vColor * (0.08 + aura * (0.2 + uGlow * 0.28)) + vColor * vD * 0.08) * uDens * uGhost * dofAlpha * sph * (1.0 - vDk) / (sizeK * sizeK);
-			float ga = core * uGhost * dofAlpha * (1.0 - vDk);
+			vec3 col = (vColor * (0.08 + aura * (0.2 + uGlow * 0.28)) + vColor * vD * 0.08) * uDens * dofAlpha * sph * (1.0 - vDk) / (sizeK * sizeK);
+			float ga = core * dofAlpha * (1.0 - vDk);
 
 			if (uFr.x > 0.5) ga *= clamp(dot(vColor, vec3(0.3, 0.59, 0.11)) * 5.0, 0.0, 1.0);
-			gl_FragColor = vec4(col + specCol * ga, ga);
+			gl_FragColor = vec4(col + specCol * ga, ga * uGhost);
 		} else {
 
-			gl_FragColor = vec4(vColor * (uFr.x > 0.5 ? 1.0 : mix(0.55 + 0.45 * core, 1.0, uLookP3.w)) * sph + specCol, dofAlpha * (1.0 - vDk));
+			gl_FragColor = vec4(vColor * (uFr.x > 0.5 ? 1.0 : mix(0.55 + 0.45 * core, 1.0, uLookP3.w)) * sph + specCol, dofAlpha * (1.0 - vDk) * uGhost);
 		}
 	}
 	#include <tonemapping_fragment>

@@ -30,25 +30,30 @@ const FLOW_SPEED = 0.17;
 export const GROW_TIME = 9;
 const HOLD_TIME = 4;
 const FADE_TIME = 2.5;
-export function growthCycle(now, started, speed, repeat) {
-const elapsed = Math.max(0, now - started) * speed;
+export function growthCycle(elapsed, repeat) {
 const grow = GROW_TIME;
 if (repeat !== 'loop') return { reveal: Math.min(1.2, elapsed / grow), fade: 1 };
 const u = elapsed % (grow + HOLD_TIME + FADE_TIME);
 const out = (u - grow - HOLD_TIME) / FADE_TIME;
-return { reveal: Math.min(1.2, u / grow), fade: 1 - Math.min(1, Math.max(0, out)) ** 2 };
+const f = clamp(out, 0, 1);
+return { reveal: Math.min(1.2, u / grow), fade: 1 - f * f * (3 - 2 * f) };
 }
-const PULSE_PERIOD = 1 / 30;
+const PULSE_PERIOD = 1 / 60;
 const PULSE_TABLE = Float32Array.from({ length: 256 }, (_, i) => Math.exp(-(i / 255) * 7));
-export function pulseMaterial(part, now, strength, speed, cycle, video) {
+export function pulseMaterial(part, now, { pulse: strength = 0.7, glow: brightness = 1, repeat = 'loop' }, video) {
 if (!part?.flow) return;
 const refresh = !!video && part.videoVersion !== video.version;
-if (!refresh && part.lastPulse !== undefined && now - part.lastPulse < PULSE_PERIOD) return;
+const changed = part.strength !== strength || part.brightness !== brightness || part.repeat !== repeat;
+if (!refresh && !changed && part.lastPulse !== undefined && now - part.lastPulse < PULSE_PERIOD - 0.001) return;
 part.lastPulse = now;
+part.strength = strength;
+part.brightness = brightness;
+part.repeat = repeat;
+const cycle = growthCycle(part.elapsed, repeat);
 if (refresh) part.videoVersion = video.version;
 const reach = 1.6 * strength;
 const floor = 1 - strength * 0.55;
-const travel = now * speed * FLOW_SPEED;
+const travel = part.elapsed * FLOW_SPEED;
 for (const [kind, flow] of Object.entries(part.flow)) {
 const base = part.base[kind];
 const object = part.parts[kind];
@@ -76,10 +81,10 @@ for (let i = 0; i < count; i++) {
 const j = i * 4;
 let d = flow[j + 1] + travel - flow[j];
 d -= Math.floor(d);
-let k = floor + reach * PULSE_TABLE[(d * 255) | 0];
+let k = (floor + reach * PULSE_TABLE[(d * 255) | 0]) * brightness;
 if (cycle) {
 const age = cycle.reveal - flow[j + 2];
-k = age <= 0 ? 0 : (k + 2.2 * (age < 0.3 ? Math.exp(-age * 26) : 0)) * Math.min(1, age * 14) * cycle.fade;
+k = age <= 0 ? 0 : (k + 2.2 * brightness * (age < 0.3 ? Math.exp(-age * 26) : 0)) * Math.min(1, age * 14) * cycle.fade;
 }
 const o = i * 3;
 const r = base[o] * k, g = base[o + 1] * k, b = base[o + 2] * k;
@@ -189,7 +194,7 @@ strands: Math.round(layer.strands ?? 3),
 twist: layer.twist ?? 2,
 spread: layer.spread ?? 0.85,
 prune: layer.prune ?? 0.5,
-glow: (layer.glow ?? 1) * (layer.tone === 'video' ? 1.8 : 1),
+glow: layer.tone === 'video' ? 1.8 : 1,
 hue: layer.hue ?? 0,
 tone: layer.tone ?? 'grow',
 };

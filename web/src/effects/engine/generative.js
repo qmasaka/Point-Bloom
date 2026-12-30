@@ -72,6 +72,7 @@ u.uGen.value.set(any > 0.001 ? 1 : 0, 0, 0, 0);
 const run = (id, speed) => (S.phase[id] = (S.phase[id] || 0) + dt * speed);
 u.uGenT.value.set(run('attractor', L.attractor.speed), run('ferro', L.ferro.speed), run('slime', L.slime.pulse), run('octree', L.octree.speed));
 u.uGenU.value.set(run('foam', L.foam.speed), run('peel', L.peel.speed), run('rutt', L.rutt.beam), run('arcs', L.arcs.speed));
+run('liquid', L.liquid.speed);
 const A = L.attractor;
 u.uAttr.value.set(power.attractor, FLOWS[A.kind] ?? 1, A.length, A.speed);
 u.uAttrP.value.set(1.2 + A.count * 0.42, A.threads, A.drift, A.size);
@@ -104,6 +105,7 @@ const center = u.uCen.value;
 const time = S.phase.ferro * 0.55;
 const flat = u.uFlat.value > 0.5;
 const chase = 1 - Math.exp(-dt * 7);
+const orbit = 1 - Math.exp(-dt * 2.45);
 const cursor = F.magnet === 'cursor' && this.mouseOn;
 const radius = F.reach * (1 + S.kick * F.kick * 0.6);
 for (let i = 0; i < 2; i++) {
@@ -115,7 +117,7 @@ if (flat) _spot.copy(center).addScaledVector(_aim, (u.uYR.value.y - u.uYR.value.
 else this._surfaceToward(_aim, center, _spot);
 }
 if (S.magnets[i].lengthSq() === 0) S.magnets[i].copy(_spot);
-else S.magnets[i].lerp(_spot, cursor && i === 0 ? chase : chase * 0.35);
+else S.magnets[i].lerp(_spot, cursor && i === 0 ? chase : orbit);
 }
 const [first, second] = S.magnets;
 u.uFerroM.value.set(first.x, first.y, first.z, radius);
@@ -158,8 +160,8 @@ want = P.open * clamp(wave * 1.3 - 0.15, 0, 1);
 S.peelHit = beat ? 1 : (S.peelHit || 0) * Math.exp(-dt * 1.6);
 want = P.open * (this.soundActive ? S.peelHit : 0.5 - 0.5 * Math.cos(S.phase.peel % TAU));
 }
-S.open += (want - S.open) * (1 - Math.exp(-dt * 6));
-if (dt === 0 && P.motion === 'hand') S.open = want;
+if (P.motion === 'hand') S.open = want;
+else S.open += (want - S.open) * (1 - Math.exp(-dt * 6));
 u.uPeel.value.set(power, P.turns, P.gap, PEELS[P.kind] ?? 0);
 u.uPeelP.value.set(S.open, P.roll * 2.4, P.spread, P.speed);
 u.uPeelQ.value.set(P.hue, P.spin * Math.PI, P.ink, P.glow);
@@ -172,6 +174,7 @@ u.uArcQ.value.set(A.speed, A.glow, A.ink, count);
 const live = S.arcs;
 if (power <= 0.001 || !this.geometry) {
 live.length = 0;
+S.arcsLit = false;
 return;
 }
 const spots = this._surfaceSamples();
@@ -190,17 +193,12 @@ miss = gap;
 till = p;
 }
 }
-live[slot] = { from, till: till.clone(), age: 0, span: A.life * (0.6 + Math.random() * 0.8), seed: Math.random(), jumps: 0 };
+live[slot] = { from, till: till.clone(), age: 0, span: A.life * (0.6 + Math.random() * 0.8), seed: Math.random() };
 };
 for (let i = 0; i < count; i++) {
 const arc = live[i];
 if (arc) {
 arc.age += dt;
-const jumps = Math.floor(arc.age * 11 * Math.max(0.2, A.speed));
-if (jumps !== arc.jumps) {
-arc.jumps = jumps;
-if (Math.random() < 0.35) arc.seed = Math.random();
-}
 if (arc.age > arc.span) live[i] = null;
 }
 if (!live[i]) {
@@ -247,7 +245,7 @@ uZoom: 1 + L.zoom * 0.012 * frames,
 uTwist: L.twist * 0.012 * frames,
 uHue: (L.hue * TAU * dt) / 6,
 uSharp: dt > 0 ? (L.sharp > 0 ? L.sharp * 0.9 : L.sharp * 0.7) * Math.min(1, frames) : 0,
-uTime: this._time * L.speed,
+uTime: this._generative?.phase.liquid ?? 0,
 uGain: 1,
 uShade: dt > 0 ? L.relief : 0,
 uInk: dt > 0 ? L.ink : 0,

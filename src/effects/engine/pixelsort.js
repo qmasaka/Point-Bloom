@@ -6,7 +6,7 @@ const SORT_ANIM = { hold: 0, wave: 1, beat: 2, breath: 3 };
 const GAMMA_LUT = Float32Array.from({ length: 1025 }, (_, i) => Math.pow(i / 1024, 1 / 2.2));
 
 export class PixelSortPart {
-	_sortTick(rgbNew, u) {
+	_sortTick(rgbNew, u, phase) {
 		const P = this.state.layers.pixelsort;
 		const pm = this.pm;
 		const ok = this.state.source === 'media' && pm.ready && this.geometry?.attributes.position.count === pm.count;
@@ -41,7 +41,7 @@ export class PixelSortPart {
 			this._sortCompute(S, P, cols, rows);
 		}
 		if (u.uSortTex.value !== S.tex) u.uSortTex.value = S.tex;
-		u.uSort.value.set(pe, SORT_ANIM[P.anim] ?? 0, P.speed ?? 1, P.dir === 'v' ? 1 : 0);
+		u.uSort.value.set(pe, SORT_ANIM[P.anim] ?? 0, phase, P.dir === 'v' ? 1 : 0);
 		u.uSortP.value.set(n, cols, P.stretch ?? 1, P.glow ?? 0.3);
 	}
 

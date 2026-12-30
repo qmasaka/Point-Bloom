@@ -189,17 +189,6 @@ const rim = Math.max(0, 1 - Math.abs(u + v - 0.18) * 2.6);
 dot(c, x, y - rim * 0.8, 0.85 + rim * 1.1, 0.22 + rim * 0.75);
 }
 },
-impossible: (c, t) => {
-const p = t * TAU / 4;
-for (let j = 0; j < 3; j++) for (let i = 0; i < 24; i++) {
-const a = i / 24 * TAU;
-const warp = 1 + 0.24 * Math.cos(a * 3 + p) + 0.17 * Math.cos(a * 4 - p);
-const x = Math.cos(a) * (8 + j * 1.4) * warp;
-const z = Math.sin(a) * (7 + j) * warp;
-const y = (j - 1) * 4.4;
-dot(c, x * Math.cos(p) + z * Math.sin(p), y + (z * Math.cos(p) - x * Math.sin(p)) * 0.38, j === 1 ? 1.6 : 1.1, 0.58 + 0.35 * Math.sin(a - p));
-}
-},
 causalWounds: (c, t) => {
 const p = t * TAU / 3;
 const open = (1 - Math.cos(p)) * 0.5;

@@ -48,6 +48,11 @@ for (const k in o) return true;
 return false;
 }
 export class LoopPart {
+setSliceMotion(layer, motion) {
+const p = this._slicePosition ?? layer.position / 100;
+if (motion === 'manual') layer.position = Math.round(p * 1000) / 10;
+this._slicePhase = motion === 'on' ? Math.acos(clamp(1 - 2 * p, -1, 1)) / Math.PI : p;
+}
 _pieceUpdate(P) {
 const g = this.geometry;
 if (!g || !this.pieceTex) return;
@@ -215,8 +220,8 @@ m.blendDst = THREE.OneMinusSrcAlphaFactor;
 m.blendSrcAlpha = THREE.OneFactor;
 m.blendDstAlpha = THREE.OneMinusSrcAlphaFactor;
 }
-m.transparent = add || soft;
-m.depthWrite = !add && !soft;
+m.transparent = i >= 0 || add || soft;
+m.depthWrite = !m.transparent;
 m.needsUpdate = true;
 }
 if (this.hero) {
@@ -229,12 +234,16 @@ hm.needsUpdate = true;
 }
 if (this._tb === undefined) this._tb = -9;
 if (!this.playing && this._time - this._tb > (L.blast.period || 1.6)) this._markBeat();
+const phases = this._motionPhases ||= {};
+const advance = (id, speed = L[id].speed) => (phases[id] = (phases[id] || 0) + dt * speed);
 const curlSurf = L.curl.mode === 'surface';
+const curlTime = advance('curl');
+const flowTime = advance('flow');
+u.uMotionTime.value.set(curlTime, curlSurf ? curlTime : flowTime, advance('gravity'), advance('depth'));
 u.uCurl.value.set(curlSurf ? 0 : this._eff(L.curl), L.curl.scale, 0, 0);
 u.uCurlP.value.set(L.curl.speed, L.curl.flow, CURL_MODE[L.curl.mode] ?? 0, 0);
 u.uSpec.value.set(this._eff(L.spectrum), SPEC_MODE[L.spectrum.mode] ?? 0, 0, 0);
 u.uSpecP.value.set(0, L.spectrum.bars, 0, 0);
-u.uWave.value.set(this._eff(L.wave), L.wave.freq, 0, 0);
 {
 const W = L.wave;
 const wm = WAVE_MODE[W.mode] ?? 0;
@@ -253,7 +262,14 @@ this._wdSrc.set(ta[ii], ta[ii + 1], ta[ii + 2]);
 const sw = useBeat ? (this._waveSrc ||= new THREE.Vector3()) : this._wdSrc;
 const src = wm === 0 && W.origin === 'cursor' && this.mouseOn ? this.mouse : wm === 1 ? sw : _zero3;
 u.uWaveSrc.value.set(src.x, src.y, src.z, W.dir);
-u.uWaveP.value.set(W.speed, wm, W.decay, useBeat ? this._tb : this._wdT);
+const start = useBeat ? this._tb : this._wdT;
+const waveTime = advance('wave');
+if (start !== this._waveStart) {
+this._waveStart = start;
+this._waveOrigin = waveTime - (this._time - start) * W.speed;
+}
+u.uWave.value.set(this._eff(L.wave), W.freq, waveTime, waveTime - this._waveOrigin);
+u.uWaveP.value.set(W.speed, wm, W.decay, start);
 }
 u.uTwist.value.set(L.twist.mode === 'jelly' ? 0 : this._eff(L.twist), TWIST_MODE[L.twist.mode] ?? 0, L.twist.speed, 0);
 {
@@ -267,7 +283,7 @@ u.uPulseP.value.set(pm, B.delay ?? 0.35, this._tb, B.pspeed ?? 1);
 u.uBlast.value.set(L.blast.on && (L.blast.style || 'burst') === 'burst' ? this._eff(L.blast) : 0, L.blast.decay, L.blast.random, this._tb);
 if (curlSurf) u.uFlow.value.set(this._eff(L.curl), L.curl.fscale, L.curl.speed, L.curl.fdir);
 else u.uFlow.value.set(this._eff(L.flow), L.flow.scale, L.flow.speed, L.flow.dir);
-u.uVoxel.value.set(clamp(this._eff(L.voxel), 0, 1), 0, 0, 0);
+u.uVoxel.value.set(clamp(this._eff(L.voxel), 0, 1), advance('voxel'), L.voxel.fill, 0);
 u.uVoxelP.value.set(VOXEL_MODE[L.voxel.mode] ?? 0, L.voxel.speed, L.voxel.size ?? 1, L.voxel.height ?? 1);
 u.uJitter.value.set(this._eff(L.jitter), 0, 0, 0);
 {
@@ -355,8 +371,8 @@ this._shootTick(dt, L.shoots, u);
 this._shadowTick(dt, L.shadow, u);
 {
 const H = L.hyper;
-const he0 = this._eff(H);
-this._hypK = (this._hypK || 0) + (he0 - (this._hypK || 0)) * (1 - Math.exp(-dt * 4));
+const he0 = Math.min(1, this._eff(H));
+this._hypK = this.frozen ? he0 : (this._hypK || 0) + (he0 - (this._hypK || 0)) * (1 - Math.exp(-dt * 8));
 const he = this._hypK > 0.002 || he0 > 0 ? this._hypK : 0;
 const w = (H.speed ?? 0.6) * 0.9;
 if (he > 0.001) this._hypA = ((this._hypA || 0) + dt * (w + (H.kick || 0) * this.levels.beat * 3)) % (Math.PI * 2000);
@@ -364,7 +380,7 @@ else this._hypA = 0;
 u.uHyp.value.set(he, (this._hypA || 0) + ((H.phase || 0) * Math.PI) / 180, HYPER_MODE[H.mode] ?? 1, H.curv ?? 1);
 u.uHypP.value.set(0, H.tint ?? 0.35, H.fade ?? 0.6, w);
 }
-u.uGlitch.value.set(this._eff(L.glitch), L.glitch.slices, L.glitch.drop ?? 0.5, 0);
+u.uGlitch.value.set(this._eff(L.glitch), L.glitch.slices, L.glitch.drop ?? 0.5, advance('glitch'));
 u.uGlitchP.value.set(L.glitch.rgb === 'on' ? 1 : 0, L.glitch.speed, GLITCH_MODE[L.glitch.mode] ?? 0, L.glitch.burst ?? 0.7);
 u.uDisP.value.set(DIS_STYLE[L.dissolve.style] ?? 0, 0, 0, 0);
 u.uCursor.value.set(this._eff(L.cursor), L.cursor.radius, CURSOR_MODE[L.cursor.mode] ?? 1, 0);
@@ -404,12 +420,14 @@ const sl = L.slice;
 const nLines = Math.max(1, Math.round(sl.count || 1));
 const axVal = SLICE_AXIS[sl.axis] ?? 0;
 const smode = SLICE_MODE[sl.mode] ?? 0;
-let sph = (this._time * sl.speed * 0.25) % 1;
-if (sl.bounce === 'on') {
-const x = (this._time * sl.speed * 0.2) % 2;
-sph = x < 1 ? x : 2 - x;
+const bounce = sl.bounce === 'on';
+const rate = sl.speed * (bounce ? 0.2 : 0.25) * (smode === 2 ? 1 : Math.sqrt(nLines));
+if (sl.bounce === 'manual') this._slicePosition = sl.position / 100;
+else {
+this._slicePhase = ((this._slicePhase ?? 0) + dt * rate) % (bounce ? 2 : 1);
+this._slicePosition = bounce ? 0.5 - 0.5 * Math.cos(Math.PI * this._slicePhase) : this._slicePhase;
 }
-if (smode === 2) sph = sph * 1.1 - 0.05;
+const sph = smode === 2 ? this._slicePosition * 1.1 - 0.05 : this._slicePosition;
 u.uSlice.value.set(this._eff(sl), sph, sl.width, axVal + nLines * 10);
 u.uSliceM.value.set(smode, sl.lift, sl.color === 'model' ? 1 : 0, 0);
 const hs = this._handSlice;
@@ -555,8 +573,8 @@ if (L.links.on) this._syncLinks();
 }
 }
 if (st.source === 'media' && this.pm.ready && this.geometry && this.geometry.attributes.position.count === this.pm.count) this._depthTick(dt, rgbNew);
-this._slitTick(rgbNew, u);
-this._sortTick(rgbNew, u);
+this._slitTick(rgbNew, u, advance('slitscan', L.slitscan.sweep), advance('tsplit', L.tsplit.spin));
+this._sortTick(rgbNew, u, advance('pixelsort'));
 {
 const mc = st.morphCfg;
 if (mc.mode === 'timer' && (this.playlist?.length || 0) > 1 && !this.morphing && this._time - (this._lastMorph || 0) > mc.interval) this.morphNext();
@@ -650,24 +668,29 @@ const ec = this._eff(L.echo);
 const eo = L.echo;
 const nG = Math.round(eo.copies);
 const beatK = this.levels.beat;
+const echoAlpha = ec * (soft ? 0.55 : add ? 0.35 : Math.min(0.55, u.uDens.value * 0.32));
+const echoReady = this._gate('vert|add', echoAlpha * eo.fade > 0.001);
 for (let i = 0; i < this.ghosts.length; i++) {
 const g = this.ghosts[i];
 const k = i + 1;
-g.visible = ec > 0.01 && k <= nG;
+const alpha = echoAlpha * Math.pow(eo.fade, k);
+g.visible = echoReady && alpha > 0.001 && k <= nG;
 if (!g.visible) continue;
-g.material.uniforms.uTOff.value = eo.delay * k;
-g.material.uniforms.uGhost.value = ec * 0.55 * Math.pow(eo.fade, k);
+const delay = eo.delay * k;
+const past = this._time - delay;
+g.material.uniforms.uTOff.value = delay;
+g.material.uniforms.uGhost.value = alpha;
 if (eo.mode === 'kaleido') {
-g.rotation.set(0, (Math.PI * 2 * k) / (nG + 1) + this._time * 0.15, 0);
+g.rotation.set(0, (Math.PI * 2 * k) / (nG + 1) + past * 0.15, 0);
 g.scale.set(k % 2 ? -1 : 1, 1, 1);
 g.position.set(0, 0, 0);
 } else if (eo.mode === 'spiral') {
 g.rotation.set(0, k * eo.spread * (1 + beatK * 0.25), 0);
 g.scale.setScalar(1 - 0.05 * k);
-g.position.set(0, k * 0.04 * Math.sin(this._time * 0.8), 0);
+g.position.set(0, k * 0.04 * Math.sin(past * 0.8), 0);
 } else {
 g.rotation.set(0, 0, 0);
-g.scale.setScalar(1 + 0.05 * k * (0.65 + 0.35 * Math.sin(this._time * 1.6 - k * 0.6)));
+g.scale.setScalar(1 + 0.05 * k * (0.65 + 0.35 * Math.sin(past * 1.6)));
 g.position.set(0, 0, 0);
 }
 }
@@ -806,7 +829,7 @@ else sh[i].set(0, 0, 0, -1);
 u.uShockP.value.set(shE, 1.2, u.uShockP.value.z, 0);
 this.onFrame && this.onFrame(this.levels);
 this._experimentTick(dt, L);
-this._materialTick(L, now / 1000);
+this._materialTick(L, now / 1000, dt);
 this._generativeTick(dt, L, u);
 this._fxCheck();
 if (off) off.fresh = true;

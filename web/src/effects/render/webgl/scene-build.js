@@ -85,6 +85,8 @@ const rot = old ? old.rotation.clone() : null;
 if (old) this._disposePoints();
 this.ghosts = [1, 2, 3, 4, 5].map((k) => {
 const gm = mk({ uTOff: U(0), uGhost: U(0), uHero: U(new THREE.Vector4()) });
+gm.transparent = true;
+gm.depthWrite = false;
 const gp = new THREE.Points(g, gm);
 gp.frustumCulled = false;
 gp.userData.helper = true;

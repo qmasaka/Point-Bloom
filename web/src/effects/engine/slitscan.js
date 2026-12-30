@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
 export class SlitPart {
-_slitTick(rgbNew, u) {
+_slitTick(rgbNew, u, sweep, rotation) {
 const { slitscan: S, tsplit: T, mrelief: R } = this.state.layers;
 const pm = this.pm;
 const ok = this.state.source === 'media' && pm.ready && (pm.kind === 'video' || pm.isRec) && this.geometry?.attributes.position.count === pm.count;
@@ -21,11 +21,11 @@ if (u.uSlitTex.value !== H.tex) u.uSlitTex.value = H.tex;
 u.uHist.value.set(H.cols, H.rows, H.head, H.M);
 if (es > 0.001) {
 u.uSlit.value.set(es, S.length ?? 0.8, H.head, { rows: 0, cols: 1, radial: 2, depth: 3, noise: 4 }[S.mode] ?? 0);
-u.uSlitP.value.set(S.dir === 'back' ? -1 : 1, S.sweep || 0, S.push || 0, Math.round(S.bands || 0));
+u.uSlitP.value.set(S.dir === 'back' ? -1 : 1, sweep, S.push || 0, Math.round(S.bands || 0));
 u.uSlitG.value.set(H.cols, H.rows, H.cols * H.rows, H.M);
 }
 if (et > 0.001) {
-const angle = (T.spin || 0) * Math.PI / 180 * this._time;
+const angle = rotation * Math.PI / 180;
 u.uTsplit.value.set(et, { time: 0, space: 1, both: 2 }[T.mode] ?? 0, T.spread, T.soft ?? 0.6);
 u.uTsplit2.value.set(T.shift, angle, T.sat, T.gain);
 }

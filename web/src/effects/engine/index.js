@@ -41,6 +41,9 @@ constructor(app) {
 this.app = app;
 this.active = false;
 this.state = mergeDeep(defaultState(), loadJSON(KEY, {}));
+const { anim } = this.state;
+anim.clips = anim.clips.filter((clip) => clip.layerId !== 'impossible');
+for (const key of anim.keys) if (key.layers) delete key.layers.impossible;
 if (!this.state.audio.idleSet) this.state.audio.idle = false;
 this.state.mask = { ...defaultState().mask };
 for (const l of FX_LAYERS) this.state.layers[l.id] = { ...AUDIO_DEF, ...l.def, ...this.state.layers[l.id] };
@@ -49,6 +52,7 @@ if (causalWounds.on && !brush.on) {
 Object.assign(brush, { on: true, tool: 'scars', radius: causalWounds.radius, scarDepth: causalWounds.depth, scarMemory: causalWounds.memory });
 }
 causalWounds.on = false;
+this.state.layers.hyper.amount = Math.min(1, this.state.layers.hyper.amount);
 this.state.layers.links.on = false;
 this.state.layers.camTrack.on = false;
 if (!['growth', 'network', 'skeleton'].includes(this.state.layers.inners.mode)) this.state.layers.inners.mode = 'growth';
