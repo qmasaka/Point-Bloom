@@ -40,6 +40,7 @@ const TEXTURES_VERT = {
 	uExperimentField: { name: 'experimentField', mode: 'load' },
 	uExperimentShapes: { name: 'experimentShapes', mode: 'load' },
 	uSplatTex: { name: 'splatTex', mode: 'load' },
+	uSlimeTex: { name: 'slimeTex', mode: 'load' },
 };
 const TEXTURES_FRAG = { uAtlas: { name: 'atlasTex', mode: 'sample', sampler: 'linSamp' } };
 
@@ -174,7 +175,8 @@ const TEX_DECL = `@group(0) @binding(12) var specTex: texture_2d<f32>;
 @group(0) @binding(21) var sortTex: texture_2d<f32>;
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
-@group(0) @binding(24) var splatTex: texture_2d<f32>;`;
+@group(0) @binding(24) var splatTex: texture_2d<f32>;
+@group(0) @binding(25) var slimeTex: texture_2d<f32>;`;
 const makeCompute = (progV, resV) => `${frameStruct}
 @group(0) @binding(0) var<uniform> fr: Frame;
 
@@ -423,7 +425,8 @@ fn fs_raw(in: VOut) -> @location(0) vec4f {
 }
 
 const { fbFrag, outFrag, mvFrag, moshFrag } = await GLSL('post.js');
-const POST = { fb: fbFrag, out: outFrag, mv: mvFrag, mosh: moshFrag };
+const { cellsFrag, liquidFrag, rasterFrag } = await GLSL('post-generative.js');
+const POST = { fb: fbFrag, out: outFrag, mv: mvFrag, mosh: moshFrag, cells: cellsFrag, raster: rasterFrag, liquid: liquidFrag };
 const postOut = {};
 for (const [name, src] of Object.entries(POST)) {
 	const prog = parseGLSL(src, {});

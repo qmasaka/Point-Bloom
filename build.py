@@ -381,41 +381,34 @@ def minify_css(s):
 
 WEB_HEAD = (
     '<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>\n'
+    '\t<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",'
+    '"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"}}</script>\n'
+    '\t<link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js" crossorigin>\n'
+    '\t<link rel="modulepreload" href="src/main.js">\n'
+    '\t<link rel="modulepreload" href="src/app/app.js">\n'
     '\t<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css">\n'
     '\t<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource-variable/geist-mono@5.3.0/index.css">'
 )
-WEB_SCRIPT = (
-    '<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",'
-    '"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"}}</script>\n'
-    '<script type="module" src="src/main.js"></script>'
-)
+WEB_SCRIPT = '<script type="module" src="src/main.js"></script>'
 
-WEB_ICONS = """export const ICON_PATHS = {};
-const NAMES = __NAMES__;
-const BASE = 'https://cdn.jsdelivr.net/npm/@phosphor-icons/core@2.1.1/assets/regular/';
-export const loadIcons = () =>
-	Promise.all(
-		NAMES.map((n) =>
-			fetch(BASE + n + '.svg')
-				.then((r) => (r.ok ? r.text() : ''))
-				.then((t) => {
-					const m = /<svg[^>]*>([\\s\\S]*)<\\/svg>/.exec(t);
-					if (m) ICON_PATHS[n] = m[1].trim();
-				})
-				.catch(() => {})
-		)
-	);
-"""
-
-def write_vercel_json():
+def write_vercel_json(html):
     import base64, hashlib, json
 
-    m = re.search(r"<script type=\"importmap\">(.*?)</script>", WEB_SCRIPT, re.S)
-    digest = base64.b64encode(hashlib.sha256(m.group(1).encode("utf-8")).digest()).decode()
+    hashes = []
+    for m in re.finditer(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", html, re.S):
+        if re.search(r"\bsrc\s*=", m.group("attrs")):
+            continue
+        body = m.group("body")
+        if not body:
+            continue
+        digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode()
+        token = "'sha256-%s'" % digest
+        if token not in hashes:
+            hashes.append(token)
     csp = "; ".join(
         [
             "default-src 'self'",
-            "script-src 'self' 'wasm-unsafe-eval' 'sha256-%s' https://cdn.jsdelivr.net https://*.plerdy.com" % digest,
+            "script-src 'self' 'wasm-unsafe-eval' %s https://cdn.jsdelivr.net https://*.plerdy.com" % " ".join(hashes),
             "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://*.plerdy.com",
             "font-src 'self' data: https://cdn.jsdelivr.net",
             "img-src 'self' data: blob: https://*.plerdy.com",
@@ -459,7 +452,7 @@ def write_vercel_json():
 
 def build_web():
     import shutil
-    icon_names = gen_icons()
+    gen_icons()
     out = os.path.join(ROOT, "web")
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -474,8 +467,6 @@ def build_web():
             path = os.path.join(base, name)
             with open(path, encoding="utf-8") as fh:
                 code = fh.read()
-            if path == ICONS_GENERATED:
-                code = WEB_ICONS.replace("__NAMES__", repr(icon_names).replace("'", '"'))
             code = minify_js(code)
             dest = os.path.join(out, os.path.relpath(path, ROOT))
             os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -498,7 +489,7 @@ def build_web():
     html = html.replace('<script src="assets/app.js"></script>', WEB_SCRIPT)
     with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as fh:
         fh.write(html)
-    write_vercel_json()
+    write_vercel_json(html)
     print("Веб-версия: web/ (JS %.0f КБ, CSS %.0f КБ, HTML %.0f КБ)" % (total / 1024, len(css) / 1024, len(html) / 1024))
 
 def newest_mtime():

@@ -135,7 +135,9 @@ function importanceOrder(src, idx, n) {
 	return perm;
 }
 
-const toSrgb = (c) => Math.round(Math.pow(Math.max(0, Math.min(1, c)), 1 / 2.2) * 255);
+const SRGB_LUT = Uint8Array.from({ length: 1025 }, (_, i) => Math.round(Math.pow(i / 1024, 1 / 2.2) * 255));
+const toSrgb = (c) => SRGB_LUT[c <= 0 ? 0 : c >= 1 ? 1024 : (c * 1024 + 0.5) | 0];
+const _mvMat = new THREE.Matrix4();
 
 class SplatMesh {
 	constructor(owner, pts) {
@@ -246,11 +248,17 @@ class SplatMesh {
 		this.mesh.matrix.copy(this.pts.matrixWorld);
 		this.mesh.matrixWorld.copy(this.pts.matrixWorld);
 		this.mesh.material.uniforms.uViewport.value.copy(viewport);
-		const mv = new THREE.Matrix4().multiplyMatrices(camera.matrixWorldInverse, this.pts.matrixWorld).elements;
-		const row = [mv[2], mv[6], mv[10], mv[14]];
+		const mv = _mvMat.multiplyMatrices(camera.matrixWorldInverse, this.pts.matrixWorld).elements;
+		const row = this._row || (this._row = new Float32Array(4));
+		row[0] = mv[2];
+		row[1] = mv[6];
+		row[2] = mv[10];
+		row[3] = mv[14];
 		const now = performance.now();
-		const moved = !this.lastRow || row.some((v, i) => Math.abs(v - this.lastRow[i]) > 1e-5 * (1 + Math.abs(v)));
-		this.lastRow = row;
+		const lr = this.lastRow;
+		const moved = !lr || Math.abs(row[0] - lr[0]) > 1e-5 * (1 + Math.abs(row[0])) || Math.abs(row[1] - lr[1]) > 1e-5 * (1 + Math.abs(row[1])) || Math.abs(row[2] - lr[2]) > 1e-5 * (1 + Math.abs(row[2])) || Math.abs(row[3] - lr[3]) > 1e-5 * (1 + Math.abs(row[3]));
+		if (!lr) this.lastRow = new Float32Array(row);
+		else this.lastRow.set(row);
 		if (moved) this.lastMove = now;
 		const cfg = this.pts.userData.splat.cfg;
 		this.mesh.material.uniforms.uEq.value = cfg.eq ?? 0;
@@ -261,7 +269,7 @@ class SplatMesh {
 		const fraction = this.budget.tick(now, moving);
 		const limit = moving ? Math.max(1, Math.round(this.count * fraction)) : this.count;
 		this.limit = limit;
-		this.sorter.want(row, limit);
+		this.sorter.want([row[0], row[1], row[2], row[3]], limit);
 		if (moving) {
 			clearTimeout(this.restTimer);
 			this.restTimer = setTimeout(() => this.owner.viewport.invalidate(), 260);
@@ -273,8 +281,10 @@ class SplatMesh {
 		if (!attr || out.length !== attr.array.length) return;
 		this.sorter.recycle(attr.array);
 		attr.array = out;
-		attr.needsUpdate = true;
 		const used = limit || out.length;
+		attr.clearUpdateRanges();
+		attr.addUpdateRange(0, used);
+		attr.needsUpdate = true;
 		this.mesh.geometry.instanceCount = used;
 		this.mesh.material.uniforms.uLod.value = used < out.length ? 1 / Math.max(0.2, Math.sqrt(used / out.length)) : 1;
 		this.owner.viewport.invalidate();
@@ -322,7 +332,12 @@ export class SplatView {
 
 	update(camera) {
 		const vp = this.viewport;
-		const found = new Set();
+		if (!vp.root.children.length && !this.items.size) {
+			this.group.visible = false;
+			return;
+		}
+		const found = this._found || (this._found = new Set());
+		found.clear();
 		vp.root.traverse((o) => {
 			if (o.isPoints && o.userData.splat) found.add(o);
 		});
@@ -332,6 +347,11 @@ export class SplatView {
 				this.items.delete(o);
 			}
 		}
+		if (!found.size) {
+			this.group.visible = false;
+			return;
+		}
+		this.group.visible = !vp.fxHide;
 		vp.renderer.getDrawingBufferSize(this._vp);
 		for (const o of found) {
 			const on = this.wantsSplats(o);

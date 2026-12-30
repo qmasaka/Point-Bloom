@@ -1,11 +1,15 @@
 import * as THREE from 'three';
 import { waitPrograms } from './programs.js';
 import { fbFrag, moshFrag, mvFrag, outFrag } from '../../shaders/glsl/post.js';
+import { cellsFrag, liquidFrag, rasterFrag } from '../../shaders/glsl/post-generative.js';
+import { applyPassValues, passUniforms } from './pass-uniforms.js';
+const TARGET_KEYS = ['rtScene', 'rtSceneB', 'rtPing', 'rtPong', 'rtMoshA', 'rtMoshB', 'rtMvA', 'rtMvB', 'rtCells', 'rtRaster', 'rtLiquidA', 'rtLiquidB'];
 export class PostPipeline {
 constructor(renderer) {
 this.renderer = renderer;
 this.quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 this.quadGeo = new THREE.PlaneGeometry(2, 2);
+this.bufferSize = new THREE.Vector2();
 this.width = 0;
 this.height = 0;
 const gl = renderer.getContext();
@@ -24,6 +28,7 @@ this.targetType = canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
 this._disabled = false;
 this._buildTargets(this.targetType);
 this._buildMosh();
+this._buildGenerative();
 this.fbMat = new THREE.ShaderMaterial({
 uniforms: {
 uScene: { value: null },
@@ -55,6 +60,7 @@ uAberration: { value: 0.0 },
 uSat: { value: 1.0 },
 uMerge: { value: 0.0 },
 uMergeR: { value: 0.4 },
+uSplatAlpha: { value: 0 },
 uRes: { value: new THREE.Vector2(1, 1) },
 },
 vertexShader: `
@@ -70,41 +76,67 @@ depthWrite: false,
 transparent: true,
 });
 this.outMesh = new THREE.Mesh(this.quadGeo, this.outMat);
-this.quadScene = new THREE.Scene();
+this.fbScene = new THREE.Scene();
+this.fbScene.add(this.fbMesh);
+this.outScene = new THREE.Scene();
+this.outScene.add(this.outMesh);
+this.mvScene = new THREE.Scene();
+this.mvScene.add(this.mvMesh);
+this.moshScene = new THREE.Scene();
+this.moshScene.add(this.moshMesh);
+this._white = new THREE.Color(1, 1, 1);
 this.hasHistory = false;
+this.rewarm = () => {
+this.hasHistory = this.moshHist = this.liquidHist = false;
+this.warm();
+};
 }
 warm() {
 const r = this.renderer;
+r.domElement.removeEventListener('webglcontextrestored', this.rewarm);
+r.domElement.addEventListener('webglcontextrestored', this.rewarm);
 const prev = r.getRenderTarget();
 const mats = new Set();
+const tmpRt = new THREE.WebGLRenderTarget(4, 4, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: this.targetType, depthBuffer: false, stencilBuffer: false });
 try {
-for (const [mat, rt] of [[this.fbMat, this.rtPong], [this.outMat, null]]) {
-const sc = new THREE.Scene();
-sc.add(new THREE.Mesh(this.quadGeo, mat));
+for (const [mat, sc, rt] of [[this.fbMat, this.fbScene, tmpRt], [this.outMat, this.outScene, null], [this.mvMat, this.mvScene, tmpRt], [this.moshMat, this.moshScene, tmpRt], ...this.generativePasses.map((pass) => [pass.mat, pass.scene, tmpRt])]) {
 r.setRenderTarget(rt);
-r.compile(sc, this.quadCam).forEach((m) => mats.add(m));
+const compiled = r.compile(sc, this.quadCam);
+if (mat === this.fbMat || mat === this.outMat) compiled.forEach((m) => mats.add(m));
 }
 } catch (e) {
 return Promise.resolve();
 } finally {
 r.setRenderTarget(prev);
+tmpRt.dispose();
 }
 return waitPrograms(r, mats);
 }
 _buildTargets(type) {
-for (const k of ['rtScene', 'rtSceneB', 'rtPing', 'rtPong', 'rtMoshA', 'rtMoshB', 'rtMvA', 'rtMvB']) {
+for (const k of TARGET_KEYS) {
 if (this[k]) this[k].dispose();
 this[k] = null;
 }
+this.moshHist = false;
+this.liquidHist = false;
+this.hasHistory = false;
+}
+_ensureScene() {
+if (!this.rtScene) {
 const w = this.width || 1;
 const h = this.height || 1;
-const flat = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type };
-this.rtScene = new THREE.WebGLRenderTarget(w, h, flat);
-this.rtSceneB = new THREE.WebGLRenderTarget(w, h, flat);
+this.rtScene = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: this.targetType, stencilBuffer: false });
+}
+}
+_ensureFeedback() {
+if (!this.rtPing) {
+const w = this.width || 1;
+const h = this.height || 1;
+const flat = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type: this.targetType, depthBuffer: false, stencilBuffer: false };
 this.rtPing = new THREE.WebGLRenderTarget(w, h, flat);
 this.rtPong = new THREE.WebGLRenderTarget(w, h, flat);
-this.moshHist = false;
 this.hasHistory = false;
+}
 }
 _buildMosh() {
 const vert = `
@@ -170,14 +202,67 @@ this.moshMesh = new THREE.Mesh(this.quadGeo, this.moshMat);
 this.moshBlock = 0;
 this.moshHist = false;
 }
+_buildGenerative() {
+const vertexShader = 'varying vec2 vUv;\nvoid main() {\n\tvUv = uv;\n\tgl_Position = vec4(position.xy, 0.0, 1.0);\n}\n';
+const pass = (fragmentShader) => {
+const mat = new THREE.ShaderMaterial({ uniforms: passUniforms(fragmentShader), vertexShader, fragmentShader, depthTest: false, depthWrite: false });
+const scene = new THREE.Scene();
+scene.add(new THREE.Mesh(this.quadGeo, mat));
+return { mat, scene };
+};
+this.cellsPass = pass(cellsFrag);
+this.rasterPass = pass(rasterFrag);
+this.liquidPass = pass(liquidFrag);
+this.generativePasses = [this.cellsPass, this.rasterPass, this.liquidPass];
+}
+_target(key, w, h, magFilter = THREE.LinearFilter) {
+const cur = this[key];
+if (cur && cur.width === w && cur.height === h) return cur;
+cur?.dispose();
+return (this[key] = new THREE.WebGLRenderTarget(w, h, { minFilter: magFilter, magFilter, format: THREE.RGBAFormat, type: this.targetType, depthBuffer: false, stencilBuffer: false }));
+}
+_passReady(...passes) {
+return passes.every((pass) => this.renderer.properties.get(pass.mat).currentProgram?.isReady());
+}
+_runPass(pass, target, values) {
+applyPassValues(pass.mat.uniforms, values);
+this.renderer.setRenderTarget(target);
+this.renderer.clear();
+this.renderer.render(pass.scene, this.quadCam);
+}
+_liquidStep(source, values) {
+const fresh = !this.rtLiquidA || this.rtLiquidA.width !== this.width || this.rtLiquidA.height !== this.height;
+if (fresh) this.liquidHist = false;
+const prev = this._target('rtLiquidA', this.width, this.height);
+const next = this._target('rtLiquidB', this.width, this.height);
+this._runPass(this.liquidPass, next, { ...values, uScene: source, uPrev: prev.texture, uRes: [this.width, this.height], uHasPrev: this.liquidHist ? 1 : 0 });
+this.rtLiquidA = next;
+this.rtLiquidB = prev;
+this.liquidHist = true;
+return next.texture;
+}
+_rasterStep(source, values) {
+const [cw, ch] = values.uCell;
+const grid = [Math.max(1, Math.ceil(this.width / cw)), Math.max(1, Math.ceil(this.height / ch))];
+const size = [this.width, this.height];
+const cells = this._target('rtCells', grid[0], grid[1]);
+this._runPass(this.cellsPass, cells, { uCur: source, uRes: size, uCell: values.uCell });
+const styled = this._target('rtRaster', this.width, this.height);
+this._runPass(this.rasterPass, styled, { ...values, uCur: source, uCells: cells.texture, uRes: size, uGrid: grid });
+return styled.texture;
+}
 _ensureMosh(block) {
 const w = this.width;
 const h = this.height;
 const mw = Math.max(1, Math.ceil(w / block));
 const mh = Math.max(1, Math.ceil(h / block));
 const type = this.targetType;
-const flat = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type, depthBuffer: false };
-const near = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, format: THREE.RGBAFormat, type, depthBuffer: false };
+const flat = { minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type, depthBuffer: false, stencilBuffer: false };
+const near = { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, format: THREE.RGBAFormat, type, depthBuffer: false, stencilBuffer: false };
+if (!this.rtSceneB) {
+this.rtSceneB = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter, format: THREE.RGBAFormat, type, stencilBuffer: false, generateMipmaps: true });
+this.moshHist = false;
+}
 if (!this.rtMoshA) {
 this.rtMoshA = new THREE.WebGLRenderTarget(w, h, flat);
 this.rtMoshB = new THREE.WebGLRenderTarget(w, h, flat);
@@ -217,10 +302,8 @@ mu.uHasPrev.value = hist ? 1 : 0;
 mu.uDrift.value.set(Math.cos(m.angle) * m.drift * 6 * k, Math.sin(m.angle) * m.drift * 6 * k);
 mu.uFlow.value = m.flow * 4 * k;
 mu.uTime.value = m.time;
-this.quadScene.clear();
-this.quadScene.add(this.mvMesh);
 r.setRenderTarget(this.rtMvB);
-r.render(this.quadScene, this.quadCam);
+r.render(this.mvScene, this.quadCam);
 let t = this.rtMvA;
 this.rtMvA = this.rtMvB;
 this.rtMvB = t;
@@ -247,10 +330,8 @@ u.uLeak.value = m.leak;
 u.uCoh.value = m.coh;
 u.uVoid.value = m.void;
 u.uTrail.value = m.trail;
-this.quadScene.clear();
-this.quadScene.add(this.moshMesh);
 r.setRenderTarget(this.rtMoshB);
-r.render(this.quadScene, this.quadCam);
+r.render(this.moshScene, this.quadCam);
 t = this.rtMoshA;
 this.rtMoshA = this.rtMoshB;
 this.rtMoshB = t;
@@ -260,42 +341,51 @@ this.rtSceneB = t;
 this.moshHist = true;
 return this.rtMoshA.texture;
 }
-setSize(w, h, dpr = 1) {
-const rw = Math.max(1, Math.round(w * dpr));
-const rh = Math.max(1, Math.round(h * dpr));
+setSize(w, h) {
+const rw = Math.max(1, w);
+const rh = Math.max(1, h);
 if (rw === this.width && rh === this.height) return;
 this.width = rw;
 this.height = rh;
-this.rtScene.setSize(rw, rh);
-this.rtSceneB.setSize(rw, rh);
+if (this.rtScene) this.rtScene.setSize(rw, rh);
+if (this.rtSceneB) this.rtSceneB.setSize(rw, rh);
+if (this.rtPing) {
 this.rtPing.setSize(rw, rh);
 this.rtPong.setSize(rw, rh);
+}
 if (this.rtMoshA) {
 this.rtMoshA.setSize(rw, rh);
 this.rtMoshB.setSize(rw, rh);
 }
 this.moshHist = false;
+this.liquidHist = false;
 this.outMat.uniforms.uRes.value.set(rw, rh);
 this.hasHistory = false;
 }
-render(scene, camera, feedbackCfg, bloomVal, abVal, mosh, forceBuffer, grade = null) {
+render(scene, camera, feedbackCfg, bloomVal, abVal, mosh, forceBuffer, grade = null, splatAlpha = false, generative = null) {
 const r = this.renderer;
-const dom = r.domElement;
-const dpr = r.getPixelRatio();
-this.setSize(dom.clientWidth, dom.clientHeight, dpr);
+r.getDrawingBufferSize(this.bufferSize);
+this.setSize(this.bufferSize.x, this.bufferSize.y);
 const useFb = feedbackCfg && feedbackCfg.on && feedbackCfg.amount > 0.01;
 const useBloom = bloomVal > 0.01;
 const useAb = abVal > 0.01;
-const useMosh = !!(mosh && mosh.on);
-if ((!forceBuffer && !useFb && !useBloom && !useAb && !useMosh) || this._disabled) {
+const useMosh = !!(mosh?.on && r.properties.get(this.mvMat).currentProgram?.isReady() && r.properties.get(this.moshMat).currentProgram?.isReady());
+const liquid = generative?.liquid(this.height);
+const raster = generative?.raster(this.height);
+const useLiquid = !!liquid && this._passReady(this.liquidPass);
+const useRaster = !!raster && this._passReady(this.cellsPass, this.rasterPass);
+if ((!forceBuffer && !useFb && !useBloom && !useAb && !useMosh && !useLiquid && !useRaster) || this._disabled) {
 r.setRenderTarget(null);
 r.render(scene, camera);
 this.hasHistory = false;
+this.moshHist = false;
+this.liquidHist = false;
 return;
 }
 try {
+this._ensureScene();
 const needMips = useMosh;
-if (this.rtScene && this.rtScene.texture.generateMipmaps !== needMips) {
+if (this.rtScene.texture.generateMipmaps !== needMips) {
 this.rtScene.texture.generateMipmaps = needMips;
 this.rtScene.texture.minFilter = needMips ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
 }
@@ -311,11 +401,12 @@ if (useMosh) sourceTex = this._moshStep(mosh);
 else this.moshHist = false;
 const preFb = sourceTex;
 if (useFb) {
+this._ensureFeedback();
 const tun = feedbackCfg.mode === 'tunnel';
 const zoom = tun ? feedbackCfg.zoom || 1.0 : 1.0;
 const twist = tun ? feedbackCfg.twist || 0.0 : 0.0;
 const decay = Math.min(0.99, feedbackCfg.amount || 0.92);
-this.fbMat.uniforms.uTint.value.copy(this.tint || new THREE.Color(1, 1, 1));
+this.fbMat.uniforms.uTint.value.copy(this.tint || this._white);
 this.fbMat.uniforms.uTintK.value = feedbackCfg.tint ?? 0.5;
 this.fbMat.uniforms.uScene.value = preFb;
 this.fbMat.uniforms.uPrev.value = this.rtPing.texture;
@@ -323,11 +414,9 @@ this.fbMat.uniforms.uDecay.value = decay;
 this.fbMat.uniforms.uZoom.value = zoom;
 this.fbMat.uniforms.uTwist.value = twist;
 this.fbMat.uniforms.uHasPrev.value = this.hasHistory ? 1.0 : 0.0;
-this.quadScene.clear();
-this.quadScene.add(this.fbMesh);
 r.setRenderTarget(this.rtPong);
 r.clear();
-r.render(this.quadScene, this.quadCam);
+r.render(this.fbScene, this.quadCam);
 const tmp = this.rtPing;
 this.rtPing = this.rtPong;
 this.rtPong = tmp;
@@ -336,16 +425,18 @@ sourceTex = this.rtPing.texture;
 } else {
 this.hasHistory = false;
 }
+if (useLiquid) sourceTex = this._liquidStep(sourceTex, liquid);
+else this.liquidHist = false;
+if (useRaster) sourceTex = this._rasterStep(sourceTex, raster);
 this.outMat.uniforms.uTex.value = sourceTex;
 this.outMat.uniforms.uBloom.value = bloomVal;
 this.outMat.uniforms.uAberration.value = abVal;
 this.outMat.uniforms.uSat.value = grade?.sat ?? 1;
 this.outMat.uniforms.uMerge.value = grade?.merge || 0;
 this.outMat.uniforms.uMergeR.value = grade?.mergeR ?? 0.4;
-this.quadScene.clear();
-this.quadScene.add(this.outMesh);
+this.outMat.uniforms.uSplatAlpha.value = splatAlpha ? 1 : 0;
 r.setRenderTarget(null);
-r.render(this.quadScene, this.quadCam);
+r.render(this.outScene, this.quadCam);
 } catch (e) {
 console.warn('PostPipeline fallback to direct render:', e);
 if (this.targetType === THREE.HalfFloatType) {
@@ -359,7 +450,9 @@ r.render(scene, camera);
 }
 }
 dispose() {
-for (const k of ['rtScene', 'rtSceneB', 'rtPing', 'rtPong', 'rtMoshA', 'rtMoshB', 'rtMvA', 'rtMvB']) if (this[k]) this[k].dispose();
+this.renderer.domElement.removeEventListener('webglcontextrestored', this.rewarm);
+for (const k of TARGET_KEYS) if (this[k]) this[k].dispose();
+for (const pass of this.generativePasses) pass.mat.dispose();
 this.mvMat.dispose();
 this.moshMat.dispose();
 this.fbMat.dispose();

@@ -10,9 +10,10 @@ import { createAnimSettings } from '../../ui/panels/anim.js';
 import { clipActivity } from '../../animation/anim-activity.js';
 import { attachPreview } from './fx-previews.js';
 import { SHAPES as POINT_SHAPE_LIST } from '../../ui/panels/points.js';
-import { FX_GROUP_NAMES, FX_ACTIONS, FX_LAYERS } from '../state/layers.js';
+import { FX_GROUP_NAMES, FX_LAYERS } from '../state/layers.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
-import { FX_PALETTES, BANDS, COLOR_BY_UI, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
+import { GENERATIVE_IDS } from '../state/generative-layers.js';
+import { FX_PALETTES, BANDS, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
 import { createSplatControls } from '../../ui/splat-controls.js';
 import { buildSplatGeometry } from '../../points/splat-tools.js';
@@ -66,6 +67,7 @@ export function makeModelProvider(app) {
 		const list = fitSplats(list0, want);
 		const total = list.reduce((n, o) => n + o.geometry.attributes.position.count, 0);
 		const n = Math.min(want, total);
+		if (!(n > 0)) return null;
 		const step = total / n;
 		const positions = new Float32Array(n * 3);
 		const normals = new Float32Array(n * 3);
@@ -196,7 +198,7 @@ function colorChoice(L, key, done, natural = false) {
 	if (natural) mkChip('model', 'Естественные цвета модели', { background: 'conic-gradient(#ff3d6e, #ffd90f, #7cff6b, #00f0ff, #b06bff, #ff3d6e)' });
 	mkChip('auto', 'Цвета палитры');
 	for (const c of TRACK_COLORS) mkChip(c, c, { background: c });
-	const custom = colorField({ value: L[key] === 'auto' ? '#ffffff' : L[key], onInput: (v) => pick(v, true), onChange: done });
+	const custom = colorField({ value: L[key] === 'auto' || L[key] === 'model' ? '#ffffff' : L[key], onInput: (v) => pick(v, true), onChange: done });
 	wrap.append(row, custom.el);
 	function mark() {
 		for (const [v, b] of chips) b.classList.toggle('is-active', v === L[key]);
@@ -222,8 +224,7 @@ export function createEffectsPanel(app, root, engine) {
 	const save = () => engine.touch();
 
 	const pset = app.settings.point;
-	const size = slider({ min: 1, max: 24, step: 0.5, value: pset.size, digits: 1, unit: ' px', onInput: (v) => { pset.size = v; }, onChange: () => app.saveSettings() });
-	const dev = getDevice(app);
+	const size = slider({ noNorm: true, min: 1, max: 24, step: 0.5, value: pset.size, digits: 1, unit: ' px', onInput: (v) => { pset.size = v; }, onChange: () => app.saveSettings() });
 	const cap = () => Math.max(100000, Math.min(2000000, getDevice(app).limits.cap));
 	const count = slider({ noNorm: true,
 		log: true,
@@ -358,15 +359,14 @@ export function createEffectsPanel(app, root, engine) {
 		window.addEventListener('pointerup', up);
 		window.addEventListener('pointercancel', up);
 	});
-	const morphLift = slider({ min: 0, max: 1.5, step: 0.05, value: mc.lift || 0, digits: 2, onInput: (v) => { mc.lift = v; }, onChange: save });
 	const morphSpin = slider({ noNorm: true, min: -3, max: 3, step: 1, value: mc.spin || 0, digits: 0, format: (v) => (v ? (v > 0 ? '+' : '') + v + ' об.' : 'нет'), onInput: (v) => { mc.spin = v; }, onChange: save });
 	const morphFsize = slider({ noNorm: true, min: 0.2, max: 3, step: 0.05, value: mc.fsize ?? 1, digits: 2, format: (v) => '×' + v.toFixed(2), onInput: (v) => { mc.fsize = v; }, onChange: save });
 	const morphMusic = h('div', { class: 'sec-body morph-music', style: { padding: 0 } });
 	const morphTime = slider({ noNorm: true, min: 0.4, max: 8, step: 0.1, value: mc.time, digits: 1, unit: ' с', onInput: (v) => { mc.time = v; }, onChange: save });
-	const morphScatter = slider({ min: 0, max: 2, step: 0.05, value: mc.scatter, digits: 2, onInput: (v) => { mc.scatter = v; }, onChange: save });
-	const morphStagger = slider({ min: 0, max: 3, step: 0.05, value: mc.stagger, digits: 2, onInput: (v) => { mc.stagger = v; }, onChange: save });
-	const morphTurns = slider({ min: 0, max: 3, step: 0.1, value: mc.turns, digits: 1, onInput: (v) => { mc.turns = v; }, onChange: save });
-	const morphGlow = slider({ min: 0, max: 1.5, step: 0.05, value: mc.glow, digits: 2, onInput: (v) => { mc.glow = v; }, onChange: save });
+	const morphScatter = slider({ noNorm: true, min: 0, max: 2, step: 0.05, value: mc.scatter, digits: 2, onInput: (v) => { mc.scatter = v; }, onChange: save });
+	const morphStagger = slider({ noNorm: true, min: 0, max: 3, step: 0.05, value: mc.stagger, digits: 2, onInput: (v) => { mc.stagger = v; }, onChange: save });
+	const morphTurns = slider({ noNorm: true, unit: ' об.', min: 0, max: 3, step: 0.1, value: mc.turns, digits: 1, onInput: (v) => { mc.turns = v; }, onChange: save });
+	const morphGlow = slider({ noNorm: true, min: 0, max: 1.5, step: 0.05, value: mc.glow, digits: 2, onInput: (v) => { mc.glow = v; }, onChange: save });
 	const morphSort = select({ options: MORPH_SORTS.map(([value, label, sub]) => ({ value, label, sub })), value: mc.sort, onChange: (v) => { mc.sort = v; save(); syncAI(); } });
 	const morphEase = segmented({ cls: 'seg-tight', options: MORPH_EASES.map(([value, label]) => ({ value, label })), value: mc.ease, onChange: (v) => { mc.ease = v; save(); } });
 	const morphWeight = segmented({ options: [{ value: 'auto', label: 'Как в модели', title: 'У модели с меньшим числом точек лишние гаснут, при переходе к большей недостающие проявляются' }, { value: 'equal', label: 'Поровну', title: 'У всех моделей одинаковое число точек' }], value: mc.weight, onChange: (v) => { mc.weight = v; save(); } });
@@ -374,7 +374,6 @@ export function createEffectsPanel(app, root, engine) {
 	const turnsRow = field('Закрутка', morphTurns.el);
 	const timeRow = field('Длительность', morphTime.el);
 	const intRow = field('Секунд на форму', morphInt.el);
-	const liftRow = field('Объём по глубине в пути', morphLift.el);
 	const scrubRow = field('Вручную', morphScrub.el);
 	const morphSortRow = field('Какие точки первыми', morphSort.el, { wide: true });
 	const staggerRow = field('Разнобой по времени', morphStagger.el);
@@ -421,11 +420,13 @@ export function createEffectsPanel(app, root, engine) {
 		const follow = mc.mode === 'music' && mc.amode === 'amp';
 		timeRow.hidden = follow;
 		scrubRow.querySelector('.field-label') && (scrubRow.querySelector('.field-label').textContent = follow ? 'Ход перехода (ведёт музыка)' : 'Вручную');
-		morphLift.set(mc.lift || 0);
 		morphSpin.set(mc.spin || 0);
 		morphFsize.set(mc.fsize ?? 1);
 		morphMusic.sync?.();
 		morphMode.set(mc.mode);
+		morphOrder.set(mc.order);
+		morphInt.set(mc.interval);
+		morphWeight.set(mc.weight);
 		morphTime.set(mc.time);
 		morphScatter.set(mc.scatter);
 		morphStagger.set(mc.stagger);
@@ -450,6 +451,10 @@ export function createEffectsPanel(app, root, engine) {
 	const secMorph = section('Морфинг', { key: 'fx-morph' }, morphBox);
 
 	const pickers = new Set();
+	const meterVis = new WeakMap();
+	const meterIO = new IntersectionObserver((es) => {
+		for (let i = 0; i < es.length; i++) meterVis.set(es[i].target, es[i].isIntersecting);
+	});
 	function levelMeter(L, onThr, onSave) {
 		const fill = h('div', { class: 'fx-lvl-fill' });
 		const mark = h('div', { class: 'fx-lvl-mark' });
@@ -457,10 +462,9 @@ export function createEffectsPanel(app, root, engine) {
 		const num = h('div', { class: 'fx-lvl-num' });
 		const lab = h('div', { class: 'fx-lvl-lab' });
 		const el = h('div', { class: 'fx-lvl' }, bar, h('div', { class: 'fx-lvl-row' }, lab, num));
-		let vis = false;
-		new IntersectionObserver((es) => { vis = es[es.length - 1].isIntersecting; }).observe(el);
+		meterIO.observe(el);
 		function draw() {
-			if (!vis || el.hidden) return;
+			if (!meterVis.get(el) || el.hidden) return;
 			const v = engine._bandLevel(L);
 			const gate = L.amode === 'gate';
 			const hot = gate && v > L.thr;
@@ -482,28 +486,56 @@ export function createEffectsPanel(app, root, engine) {
 			const up = () => {
 				bar.removeEventListener('pointermove', set);
 				bar.removeEventListener('pointerup', up);
+				bar.removeEventListener('pointercancel', up);
 				onSave();
 			};
 			bar.setPointerCapture(e.pointerId);
 			bar.addEventListener('pointermove', set);
 			bar.addEventListener('pointerup', up);
+			bar.addEventListener('pointercancel', up);
 			set(e);
 		});
 		const api = { el, draw };
 		pickers.add(api);
 		return api;
 	}
-	(function pickerLoop() {
-		let last = 0;
-		const tick = (now) => {
-			requestAnimationFrame(tick);
-			if (!engine.active || now - last < 40) return;
-			last = now;
-			for (const p of pickers) p.draw();
-			if (!engine._scrubUser) morphScrub.set(engine.morphing ? Math.round(engine.morph * 100) : 0);
-		};
-		requestAnimationFrame(tick);
-	})();
+	let prepChip = null;
+	let pickerRaf = 0;
+	let pickerLast = 0;
+	let slowLast = 0;
+	let lastMorphPct = -1;
+	let prepT = 0;
+	const runPickerTick = (now) => {
+		pickerRaf = 0;
+		if (!engine.active) {
+			prepT = 0;
+			if (prepChip) prepChip.classList.remove('is-on');
+			return;
+		}
+		pickerRaf = requestAnimationFrame(runPickerTick);
+		if (now - pickerLast < 40) return;
+		pickerLast = now;
+		for (const p of pickers) p.draw();
+		if (engine._scrubUser) lastMorphPct = -1;
+		else {
+			const pct = engine.morphing ? Math.round(engine.morph * 100) : 0;
+			if (pct !== lastMorphPct) {
+				lastMorphPct = pct;
+				morphScrub.set(pct);
+			}
+		}
+		if (now - slowLast >= 120) {
+			slowLast = now;
+			if (prepChip) {
+				const busy = engine.fxPreparing?.();
+				prepT = busy ? prepT || now : 0;
+				prepChip.classList.toggle('is-on', !!busy && now - prepT > 330);
+			}
+		}
+	};
+	const ensurePicker = () => {
+		if (engine.active && !pickerRaf) pickerRaf = requestAnimationFrame(runPickerTick);
+	};
 
 	{
 		const pct = (v) => Math.round(v * 100);
@@ -599,9 +631,8 @@ export function createEffectsPanel(app, root, engine) {
 		bloom: { id: 'bloom', name: 'Блум', icon: 'sparkle', hint: 'Вспышка и усиление свечения точек' },
 	};
 	const getLayerDef = (id) => EXTRA_ANIM_LAYERS[id] || FX_LAYERS.find((x) => x.id === id) || { id, name: id, icon: 'sparkle', hint: '' };
-	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
+	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS, ...GENERATIVE_IDS];
 	let toggleAnim = () => {};
-	let animAddFromInspector = () => {};
 	let chronoStat = null;
 	const animQuickBtn = button({
 		label: 'Секвенсор анимации',
@@ -640,9 +671,10 @@ export function createEffectsPanel(app, root, engine) {
 					}
 					countActive();
 					save();
+					if (def.id === 'camTrack' && v !== engine.camOn) engine.toggleMotionCam();
 				},
 			});
-			const amount = slider({ noNorm: true, min: 0, max: def.max, step: 0.05, value: L.amount, digits: 2, onInput: (v) => { L.amount = v; }, onChange: save });
+			const amount = slider({ precise: true, noNorm: true, min: 0, max: def.max, step: 0.01, value: L.amount, digits: 2, onInput: (v) => { L.amount = v; }, onChange: save });
 			const body = h('div', { class: 'fx-layer-body' });
 			if (def.id === 'datamosh' && typeof L.angle === 'number') L.angle = (((Math.round(L.angle / 45) * 45) % 360) + 360) % 360;
 			if (def.id === 'physics') {
@@ -687,14 +719,16 @@ export function createEffectsPanel(app, root, engine) {
 					stat.textContent = t;
 					map.hidden = !I.hasMap;
 					const now = performance.now();
-					if (I.hasMap && now - (depthUpd.t || 0) > 160) {
-						depthUpd.t = now;
-						engine.drawDepthMap(map);
-					} else if (I.hasMap && !depthUpd.pend) {
-						depthUpd.pend = setTimeout(() => {
-							depthUpd.pend = 0;
-							depthUpd();
-						}, 200);
+					if (I.hasMap && engine.active && map.offsetParent) {
+						if (now - (depthUpd.t || 0) > 160) {
+							depthUpd.t = now;
+							engine.drawDepthMap(map);
+						} else if (!depthUpd.pend) {
+							depthUpd.pend = setTimeout(() => {
+								depthUpd.pend = 0;
+								depthUpd();
+							}, 200);
+						}
 					}
 					goBtn.hidden = I.src !== 'ai';
 					goBtn.disabled = !I.media || I.phase === 'loading';
@@ -709,10 +743,7 @@ export function createEffectsPanel(app, root, engine) {
 					icon: 'video-camera',
 					variant: 'secondary',
 					cls: 'btn-block',
-					onClick: async () => {
-						await engine.toggleMotionCam();
-						camBtn.querySelector('.btn-label').textContent = engine.camTracker?.running ? 'Выключить камеру' : 'Включить камеру';
-					},
+					onClick: () => engine.toggleMotionCam(),
 				});
 				body.append(camBtn);
 				body.append(button({ label: 'Вернуть форму после лепки', icon: 'broom', variant: 'secondary', cls: 'btn-block', onClick: () => engine.clearSculpt() }));
@@ -760,56 +791,7 @@ export function createEffectsPanel(app, root, engine) {
 					if (ex.reframe) engine.rebuildFramesSoon();
 					if (ex.relayout) engine.relayoutFrames();
 				};
-				if (ex.type === 'photos') {
-					const labels = ['Фото для 0°', 'Фото для 120°', 'Фото для 240°'];
-					const angles = ['0°', '120°', '240°'];
-					const row = h('div', { class: 'px-slots' });
-					const slots = angles.map((angle, i) => {
-						const input = h('input', { type: 'file', accept: 'image/*', hidden: true, 'aria-label': labels[i] });
-						const pick = h('button', { type: 'button', class: 'px-pick', title: labels[i], 'aria-label': labels[i], html: icon('image', 18) });
-						const clear = h('button', { type: 'button', class: 'px-clear', title: 'Убрать фото', 'aria-label': 'Убрать фото', html: icon('x', 12) });
-						const badge = h('span', { class: 'px-angle' }, angle);
-						pick.addEventListener('click', () => input.click());
-						clear.addEventListener('click', () => engine.clearParallaxPhoto(i));
-						input.addEventListener('change', () => {
-							const file = input.files?.[0];
-							input.value = '';
-							if (file) engine.setParallaxPhoto(i, file);
-						});
-						const slot = h('div', { class: 'px-slot' }, pick, badge, clear, input);
-						row.append(slot);
-						return { slot, pick, clear, thumb: '' };
-					});
-					put(row, ex);
-					const refresh = () => {
-						const names = engine.parallaxPhotoNames();
-						const thumbs = engine.parallaxPhotoThumbs();
-						slots.forEach((s, i) => {
-							s.slot.classList.toggle('has-photo', !!names[i]);
-							s.clear.hidden = !names[i];
-							s.pick.title = names[i] || labels[i];
-							if (s.thumb !== thumbs[i]) {
-								s.thumb = thumbs[i];
-								s.pick.style.backgroundImage = thumbs[i] ? `url("${thumbs[i]}")` : '';
-								s.pick.firstElementChild && (s.pick.firstElementChild.style.display = thumbs[i] ? 'none' : '');
-							}
-						});
-					};
-					const keys = ['a', 'b', 'c'];
-					const live = () => {
-						if (!row.isConnected) return clearInterval(timer);
-						const active = engine.parallaxActiveSlot();
-						slots.forEach((s, i) => {
-							s.slot.hidden = L[keys[i]] !== 'photo';
-							s.slot.classList.toggle('is-live', i === active);
-						});
-						row.hidden = slots.every((s) => s.slot.hidden);
-					};
-					const timer = setInterval(live, 140);
-					live();
-					app.bus.on('fx', refresh);
-					refresh();
-				} else if (ex.type === 'select') {
+				if (ex.type === 'select') {
 					const sl = select({ options: ex.options.map(([value, label, sub]) => ({ value, label, sub })), value: L[ex.key], onChange: (v) => { L[ex.key] = v; if (ex.restyle) { engine[ex.restyle](L, v); for (const [k, ctl] of Object.entries(extraCtl)) if (k !== ex.key) ctl.set(L[k]); amount.set(L.amount); } after(); } });
 					extraCtl[ex.key] = sl;
 					put(field(ex.label, sl.el, { wide: true }), ex);
@@ -863,12 +845,21 @@ export function createEffectsPanel(app, root, engine) {
 					extraCtl[ex.key] = ctl;
 					put(field(ex.label, ctl.el, { wide: true }), ex);
 				} else if (ex.type === 'seg') {
-					const sg = segmented({ cls: ex.options.length > 3 ? 'seg-tight' : undefined, options: ex.options.map(([value, label]) => ({ value, label })), value: L[ex.key], onChange: (v) => { L[ex.key] = v; after(); } });
+					const sg = segmented({ cls: ex.options.length > 3 || (ex.options.length === 3 && ex.options.some(([, label]) => label.length > 11)) ? 'seg-tight' : undefined, options: ex.options.map(([value, label]) => ({ value, label })), value: L[ex.key], onChange: (v) => { L[ex.key] = v; after(); } });
 					extraCtl[ex.key] = sg;
 					put(field(ex.label, sg.el, { wide: true }), ex);
 				} else {
-					const sl = slider({ noNorm: !!ex.noNorm || !!(ex.int && /сколько|число|копий|кадров|точек|узлов|слоёв|перьев|колонок|линий|рамок/i.test(ex.label)), min: ex.min, max: ex.max, step: ex.step, value: L[ex.key], digits: ex.digits ?? (ex.int ? 0 : ex.noNorm ? 1 : 2), unit: ex.unit, log: ex.log, format: ex.log ? (v) => formatInt(v) : undefined, onInput: (v) => { L[ex.key] = v; if (ex.relayout) engine.relayoutFrames(); }, onChange: after });
-					extraCtl[ex.key] = sl;
+					const factor = ex.radians ? 180 / Math.PI : 1;
+					const sl = slider({
+						precise: true, noNorm: true, min: ex.min, max: ex.max, step: ex.step, value: L[ex.key] * factor,
+						digits: ex.digits ?? (ex.int ? 0 : 3), unit: ex.unit, log: ex.log, format: ex.log ? formatInt : undefined,
+						onInput: (v) => {
+							L[ex.key] = v / factor;
+							if (ex.relayout) engine.relayoutFrames();
+						},
+						onChange: after,
+					});
+					extraCtl[ex.key] = ex.radians ? { set: (v) => sl.set(v * factor) } : sl;
 					put(field(ex.label, sl.el), ex);
 				}
 			}
@@ -972,7 +963,6 @@ export function createEffectsPanel(app, root, engine) {
 			cards.push({ folder, def, L, sw, amount, react, band, reactRow, modeSeg, thr, rel, audioUi: audioUiFull, syncHead: syncAudioHead, picker, extraCtl, applyWhen, card, insp, fhead });
 		}
 	}
-	const inspEmpty = h('div', { class: 'empty-note' }, h('strong', {}, 'Выберите эффект'), h('span', {}, 'Нажмите на строку в списке слева, чтобы настроить его здесь'));
 	const secInsp = section('Настройки эффекта', { key: 'fx-insp' }, inspBox);
 	function countActive() {
 		const n = cards.filter((c) => c.L.on).length;
@@ -1023,7 +1013,7 @@ export function createEffectsPanel(app, root, engine) {
 	document.body.append(fileInput);
 	const style = select({ options: SYNTH_STYLES.map((s) => ({ value: s.id, label: s.name, sub: s.sub || s.desc })), value: st.audio.style, onChange: (v) => engine.useSynth(v).then(sync) });
 	const styleRow = field('Стиль', style.el);
-	const gain = slider({ min: 0.3, max: 3, step: 0.05, value: st.audio.gain, digits: 2, onInput: (v) => { st.audio.gain = v; }, onChange: save });
+	const gain = slider({ noNorm: true, unit: ' ×', min: 0.3, max: 3, step: 0.05, value: st.audio.gain, digits: 2, onInput: (v) => { st.audio.gain = v; }, onChange: save });
 	const volume = slider({ min: 0, max: 1, step: 0.05, value: st.audio.volume, format: (v) => Math.round(v * 100) + '%', onInput: (v) => engine.setVolume(v) });
 	const idle = switchRow('Живая сцена без звука', { value: st.audio.idle, onChange: (v) => { st.audio.idle = v; st.audio.idleSet = true; save(); } });
 	const meters = makeMeters();
@@ -1033,11 +1023,15 @@ export function createEffectsPanel(app, root, engine) {
 	const sceneBright = slider({ min: 0, max: 1, step: 0.05, value: st.look.brightAudio || 0, format: (v) => Math.round(v * 100) + '%', onInput: (v) => { st.look.brightAudio = v; }, onChange: save });
 	const sceneTitle = h('div', { class: 'fx-sub' }, 'Вся сцена');
 	const secAudio = section('Звук', { key: 'fx-audio' }, idle.el, sourceSeg.el, styleRow, meters.el, field('Чувствительность', gain.el), field('Громкость', volume.el), reactTitle, reactList, sceneTitle, field('Слушает', sceneBand.el, { wide: true }), field('Яркость в такт', sceneBright.el));
+	let reactSig = null;
 	function renderReactList() {
 		sceneBand.set(st.look.audioBand || 'bass');
 		sceneBright.set(st.look.brightAudio || 0);
 		const act = cards.filter((c) => c.L.on && c.L.band !== 'none');
 		const idle_ = cards.filter((c) => !(c.L.on && c.L.band !== 'none') && c.L.band !== undefined && c.def.sound !== false);
+		const sig = act.map((c) => [c.def.id, c.L.band, c.L.react, c.L.lo, c.L.hi].join(':')).join() + '|' + idle_.map((c) => c.def.id + (c.L.on ? 1 : 0)).join();
+		if (sig === reactSig) return;
+		reactSig = sig;
 		reactList.textContent = '';
 		reactTitle.hidden = false;
 		for (const c of act) {
@@ -1197,8 +1191,8 @@ export function createEffectsPanel(app, root, engine) {
 	const mergeR = slider({ min: 0, max: 1, step: 0.05, value: st.look.mergeR ?? 0.4, format: (v) => Math.round(v * 100) + '%', onInput: (v) => { st.look.mergeR = v; }, onChange: save });
 	const aberration = slider({ min: 0, max: 1, step: 0.05, value: st.look.aberration || 0, format: (v) => Math.round(v * 100) + '%', onInput: (v) => { st.look.aberration = v; }, onChange: save });
 	const dofOn = switchRow('Глубина резкости (DoF)', { value: st.look.dofOn || false, onChange: (v) => { st.look.dofOn = v; syncDof(); save(); } });
-	const dofDist = slider({ min: 1.5, max: 10, step: 0.1, value: st.look.dofDist || 5.2, digits: 1, unit: ' м', onInput: (v) => { st.look.dofDist = v; }, onChange: save });
-	const dofRange = slider({ min: 0.2, max: 3, step: 0.1, value: st.look.dofRange || 1.4, digits: 1, unit: ' м', onInput: (v) => { st.look.dofRange = v; }, onChange: save });
+	const dofDist = slider({ noNorm: true, min: 1.5, max: 10, step: 0.1, value: st.look.dofDist || 5.2, digits: 1, unit: ' м', onInput: (v) => { st.look.dofDist = v; }, onChange: save });
+	const dofRange = slider({ noNorm: true, min: 0.2, max: 3, step: 0.1, value: st.look.dofRange || 1.4, digits: 1, unit: ' м', onInput: (v) => { st.look.dofRange = v; }, onChange: save });
 	const dofBody = h('div', { class: 'sec-body', style: { padding: 0 } }, field('Дистанция фокуса', dofDist.el), field('Глубина фокуса', dofRange.el));
 	const syncDof = () => { dofBody.hidden = !st.look.dofOn; };
 	syncDof();
@@ -1206,7 +1200,7 @@ export function createEffectsPanel(app, root, engine) {
 	const glowRow = field('Сила свечения', glow.el);
 	glowRow.hidden = st.look.blend !== 'add';
 	const rotate = switchRow('Вращать форму', { value: st.look.autoRotate, onChange: (v) => { st.look.autoRotate = v; save(); syncRotate(); } });
-	const rotSpeed = slider({ min: 0.05, max: 1.5, step: 0.05, value: st.look.rotSpeed, digits: 2, onInput: (v) => { st.look.rotSpeed = v; }, onChange: save });
+	const rotSpeed = slider({ noNorm: true, unit: ' рад/с', min: 0.05, max: 1.5, step: 0.01, value: st.look.rotSpeed, digits: 2, onInput: (v) => { st.look.rotSpeed = v; }, onChange: save });
 	const rotSpeedRow = field('Скорость вращения', rotSpeed.el);
 	const syncRotate = () => { rotSpeedRow.hidden = !st.look.autoRotate; };
 	const animTimelineOpenBtn = button({
@@ -1261,7 +1255,6 @@ export function createEffectsPanel(app, root, engine) {
 
 	const bar = $bar();
 	const playBtn = iconButton({ icon: 'speaker-high', title: 'Звук: включить или выключить (Пробел)', onClick: () => engine.toggle().catch(() => {}) });
-	const collapseBtn = iconButton({ icon: 'atom', title: 'Разрушить / собрать форму («Распад»)', onClick: () => { engine.toggleCollapse(); sync(); } });
 	const appEl = document.getElementById('app');
 	const focusBtn = iconButton({ icon: 'corners-out', title: 'Только сцена: скрыть интерфейс (Esc вернёт)', onClick: () => setFocus(!appEl.classList.contains('fx-focus')) });
 	function setFocus(on) {
@@ -1389,16 +1382,17 @@ export function createEffectsPanel(app, root, engine) {
 	let clipboard = [];
 	const laneSt = (id) => (st.anim.lanes && st.anim.lanes[id]) || {};
 	const blockEls = new Map();
+	const keyEls = new Map();
 	let isScrubbing = false;
 	let isDraggingItem = false;
 	let lastRenderSig = '';
 
 	const formatTimecode = (sec) => {
-		const s = Math.max(0, sec || 0);
-		const m = Math.floor(s / 60);
-		const rem = (s % 60).toFixed(1);
+		const total = Math.round(Math.max(0, sec || 0) * 10);
+		const m = Math.floor(total / 600);
+		const rem = (total % 600) / 10;
 		const mm = String(m).padStart(2, '0');
-		const ss = rem < 10 ? '0' + rem : rem;
+		const ss = (rem < 10 ? '0' : '') + rem.toFixed(1);
 		return `${mm}:${ss}`;
 	};
 
@@ -1409,15 +1403,6 @@ export function createEffectsPanel(app, root, engine) {
 		onClick: () => {
 			if (engine.animPlaying) engine.animPause();
 			else if (!engine.animPlay()) app.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
-		}
-	});
-	const aRew = iconButton({
-		icon: 'arrow-counter-clockwise',
-		title: 'В начало (0.0 с)',
-		cls: 'fx-anim-rew',
-		onClick: () => {
-			engine.animSeek(0);
-			animSync();
 		}
 	});
 	const aTimeCur = h('span', { class: 'fx-anim-t-cur' }, '00:00.0');
@@ -1529,6 +1514,7 @@ export function createEffectsPanel(app, root, engine) {
 	});
 
 	const addCamKey = () => {
+		selSet.clear();
 		selKey = engine.animAddKey();
 		selClip = null;
 		animSync();
@@ -1589,12 +1575,13 @@ export function createEffectsPanel(app, root, engine) {
 		};
 		b.addEventListener('pointerdown', (e) => {
 			e.preventDefault();
+			stop();
 			stepDur(dir, e.shiftKey);
 			t1 = setTimeout(() => {
 				t2 = setInterval(() => stepDur(dir, e.shiftKey), 70);
 			}, 380);
 		});
-		for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+		for (const ev of ['pointerup', 'pointerleave', 'pointercancel', 'blur']) b.addEventListener(ev, stop);
 		return b;
 	};
 	aDurBox.append(h('span', { class: 'fx-anim-stepper' }, mkStep(1, 'caret-up'), mkStep(-1, 'caret-down')));
@@ -1611,12 +1598,6 @@ export function createEffectsPanel(app, root, engine) {
 		onClick: () => {
 			if (!engine.animRecord()) app.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
 		}
-	});
-	const aClose = iconButton({
-		icon: 'x',
-		title: 'Закрыть анимацию',
-		cls: 'fx-anim-close',
-		onClick: () => toggleAnim(false)
 	});
 	const aSnap = iconButton({
 		icon: 'magnet',
@@ -1812,7 +1793,7 @@ export function createEffectsPanel(app, root, engine) {
 		charSeek(e);
 	});
 	charBody.addEventListener('pointermove', (e) => charDrag && charSeek(e));
-	charBody.addEventListener('pointerup', () => (charDrag = false));
+	for (const ev of ['pointerup', 'pointercancel']) charBody.addEventListener(ev, () => (charDrag = false));
 	app.anim.onChange(drawChar);
 	new ResizeObserver(() => drawChar()).observe(charBody);
 	let lastCharDur = 0;
@@ -1849,7 +1830,7 @@ export function createEffectsPanel(app, root, engine) {
 			const dur = st.anim.dur || 8;
 			const r = screenRect(scroller);
 			const viewW = scroller.clientWidth;
-			const x = Math.max(0, Math.min(viewW, e.clientX - r.left));
+			const x = Math.max(0, Math.min(viewW, toCss(e.clientX - r.left)));
 			const t = Math.max(0, Math.min(dur, ((scroller.scrollLeft + x) / (viewW * animZoom)) * dur));
 			setZoom(animZoom * Math.exp(-e.deltaY * 0.0022), { t, x });
 		},
@@ -1900,6 +1881,7 @@ export function createEffectsPanel(app, root, engine) {
 		const up = () => {
 			window.removeEventListener('pointermove', mv);
 			window.removeEventListener('pointerup', up);
+			window.removeEventListener('pointercancel', up);
 			q.remove();
 			selClip = selList().slice(-1)[0] || null;
 			selKey = null;
@@ -1907,6 +1889,7 @@ export function createEffectsPanel(app, root, engine) {
 		};
 		window.addEventListener('pointermove', mv);
 		window.addEventListener('pointerup', up);
+		window.addEventListener('pointercancel', up);
 	}
 
 	function bindScrubbing(el) {
@@ -1929,13 +1912,9 @@ export function createEffectsPanel(app, root, engine) {
 			isScrubbing = true;
 			el.setPointerCapture(e.pointerId);
 			const rect = screenRect(el);
-			const t = timeFromPointer(e, el, rect);
-			engine.animSeek(t);
-			animSync();
+			engine.animSeek(timeFromPointer(e, el, rect));
 			const onMove = (ev) => {
-				if (!isScrubbing) return;
-				engine.animSeek(timeFromPointer(ev, el, rect));
-				animSync();
+				if (isScrubbing) engine.animSeek(timeFromPointer(ev, el, rect));
 			};
 			const onUp = () => {
 				isScrubbing = false;
@@ -1973,6 +1952,8 @@ export function createEffectsPanel(app, root, engine) {
 		engine.timelineOpen = !!on;
 		if (!on) {
 			inspector.hidden = true;
+			inspRefs = null;
+			inspSig = null;
 			placeInspector();
 			engine.animCamRelease();
 		}
@@ -1988,14 +1969,6 @@ export function createEffectsPanel(app, root, engine) {
 			}
 			animSync();
 		}
-	};
-
-	animAddFromInspector = function (layerId) {
-		toggleAnim(true);
-		const c = engine.animAddClip(layerId);
-		selClip = c;
-		selKey = null;
-		animSync();
 	};
 
 	{
@@ -2062,7 +2035,8 @@ export function createEffectsPanel(app, root, engine) {
 			animSync();
 		}
 	};
-	function extraKeys(e) {
+	const timelineShown = () => !animPanel.hidden && !animPanel.classList.contains('is-out');
+	function timelineKeys(e) {
 		const mod = e.ctrlKey || e.metaKey;
 		if (mod && e.code === 'KeyA') {
 			e.preventDefault();
@@ -2088,9 +2062,15 @@ export function createEffectsPanel(app, root, engine) {
 			dupClips();
 			return true;
 		}
-		if ((e.code === 'Delete' || e.code === 'Backspace') && selSet.size) {
+		if (e.code === 'Delete' || e.code === 'Backspace') {
+			if (!selSet.size && !selKey) return false;
 			e.preventDefault();
-			delClips();
+			if (selSet.size) delClips();
+			else {
+				engine.animRemoveKey(selKey);
+				selKey = null;
+				animSync();
+			}
 			return true;
 		}
 		if (e.altKey && (e.code === 'ArrowLeft' || e.code === 'ArrowRight') && selSet.size) {
@@ -2122,6 +2102,29 @@ export function createEffectsPanel(app, root, engine) {
 			jumpTo(e.code === 'Period' ? 1 : -1);
 			return true;
 		}
+		if (e.code === 'KeyC') {
+			e.preventDefault();
+			addCamKey();
+			return true;
+		}
+		if (e.code === 'KeyS') {
+			e.preventDefault();
+			splitSelected();
+			return true;
+		}
+		if (e.code === 'Home' || e.code === 'End') {
+			e.preventDefault();
+			engine.animPause();
+			engine.animSeek(e.code === 'Home' ? 0 : st.anim.dur || 8);
+			return true;
+		}
+		if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+			e.preventDefault();
+			engine.animPause();
+			const step = e.shiftKey ? 1 : 0.1;
+			engine.animSeek(engine.animT + (e.code === 'ArrowLeft' ? -step : step));
+			return true;
+		}
 		return false;
 	}
 
@@ -2129,62 +2132,11 @@ export function createEffectsPanel(app, root, engine) {
 	window.addEventListener(
 		'keydown',
 		(e) => {
-			if (animPanel.hidden || isInputTarget(e.target)) return;
-			if (extraKeys(e)) e.stopImmediatePropagation();
+			if (!timelineShown() || app.ui.workspace !== 'fx' || app.ui.dialog.open || isInputTarget(e.target)) return;
+			if (timelineKeys(e)) e.stopImmediatePropagation();
 		},
 		true
 	);
-	window.addEventListener('keydown', (e) => {
-		if (animPanel.hidden) return;
-		if (isInputTarget(e.target)) return;
-		if (e.code === 'Space') {
-			e.preventDefault();
-			if (engine.animPlaying) engine.animPause();
-			else if (!engine.animPlay()) app.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
-		} else if (e.code === 'Delete' || e.code === 'Backspace') {
-			if (selClip) {
-				e.preventDefault();
-				engine.animRemoveClip(selClip.id);
-				selClip = null;
-				animSync();
-			} else if (selKey) {
-				e.preventDefault();
-				engine.animRemoveKey(selKey);
-				selKey = null;
-				animSync();
-			}
-		} else if (e.code === 'KeyC' && !e.ctrlKey && !e.metaKey) {
-			e.preventDefault();
-			addCamKey();
-		} else if (e.code === 'KeyS' && !e.ctrlKey && !e.metaKey) {
-			e.preventDefault();
-			splitSelected();
-		} else if (e.code === 'KeyD' && (e.ctrlKey || e.metaKey) && selClip) {
-			e.preventDefault();
-			const cloned = engine.animDuplicateClip(selClip.id);
-			if (cloned) selClip = cloned;
-			animSync();
-		} else if (e.code === 'Home' || e.code === 'End') {
-			e.preventDefault();
-			engine.animPause();
-			engine.animSeek(e.code === 'Home' ? 0 : st.anim.dur || 8);
-			animSync();
-		} else if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
-			e.preventDefault();
-			engine.animPause();
-			const step = e.shiftKey ? 1 : 0.1;
-			engine.animSeek(Math.max(0, Math.min(st.anim.dur || 8, engine.animT + (e.code === 'ArrowLeft' ? -step : step))));
-			animSync();
-		} else if (e.code === 'Escape') {
-			if (!shelf.hidden) {
-				closeShelf();
-			} else if (selClip || selKey || selSet.size) {
-				selectOnly(null);
-				selKey = null;
-				animSync();
-			}
-		}
-	});
 
 	function splitSelected() {
 		if (!selClip) {
@@ -2200,8 +2152,9 @@ export function createEffectsPanel(app, root, engine) {
 		animSync();
 	}
 
+	let closeCtx = null;
 	function openCtx(x, y, items) {
-		document.querySelectorAll('.fx-ctx').forEach((n) => n.remove());
+		closeCtx?.();
 		const m = h('div', { class: 'fx-ctx popover' });
 		for (const it of items) {
 			if (it === '-') {
@@ -2210,7 +2163,7 @@ export function createEffectsPanel(app, root, engine) {
 			}
 			const b = h('button', { type: 'button', class: 'fx-ctx-item' + (it.danger ? ' is-danger' : ''), disabled: it.disabled ? true : undefined }, h('span', { class: 'ic-wrap', html: it.icon ? icon(it.icon, 14) : '' }), h('span', {}, it.label), it.key ? h('kbd', { class: 'tip-key' }, it.key) : null);
 			b.addEventListener('click', () => {
-				m.remove();
+				closeCtx?.();
 				it.onClick && it.onClick();
 			});
 			m.append(b);
@@ -2220,29 +2173,39 @@ export function createEffectsPanel(app, root, engine) {
 		const w = m.offsetWidth, hh = m.offsetHeight;
 		m.style.left = Math.max(8, Math.min(window.innerWidth / z - w - 8, x / z)) + 'px';
 		m.style.top = Math.max(8, Math.min(window.innerHeight / z - hh - 8, y / z)) + 'px';
-		const close = (e) => {
-			if (e && m.contains(e.target)) return;
-			m.remove();
-			document.removeEventListener('pointerdown', close, true);
-			window.removeEventListener('keydown', esc, true);
+		const outside = (e) => !m.contains(e.target) && close();
+		const esc = (e) => {
+			if (e.code !== 'Escape') return;
+			e.preventDefault();
+			e.stopImmediatePropagation();
+			close();
 		};
-		const esc = (e) => e.code === 'Escape' && close();
-		setTimeout(() => {
-			document.addEventListener('pointerdown', close, true);
-			window.addEventListener('keydown', esc, true);
-		}, 0);
+		const close = () => {
+			m.remove();
+			document.removeEventListener('pointerdown', outside, true);
+			window.removeEventListener('keydown', esc, true);
+			if (closeCtx === close) closeCtx = null;
+		};
+		closeCtx = close;
+		document.addEventListener('pointerdown', outside, true);
+		window.addEventListener('keydown', esc, true);
 	}
+	const setClipsOff = (list, off) => {
+		for (const c of list) engine.animUpdateClip(c.id, { off });
+		animSync();
+	};
 	const clipMenu = (clip, x, y) => {
 		if (!selSet.has(clip.id)) selectOnly(clip);
 		const many = selList().length > 1;
 		const lst = selList();
+		const allOff = lst.every((c) => c.off);
 		animSync();
 		openCtx(x, y, [
 			{ label: many ? 'Копировать выбранные' : 'Копировать', icon: 'copy', key: 'Ctrl+C', onClick: () => copyClips() },
 			{ label: many ? 'Дублировать выбранные' : 'Дублировать', icon: 'copy', key: 'Ctrl+D', onClick: () => dupClips() },
 			{ label: 'Разрезать по курсору', icon: 'scissors', key: 'S', disabled: many, onClick: () => splitSelected() },
 			'-',
-			{ label: lst.every((c) => c.off) ? 'Включить блок' : 'Выключить блок', icon: lst.every((c) => c.off) ? 'eye' : 'eye-slash', onClick: () => lst.forEach((c) => engine.animUpdateClip(c.id, { off: !lst.every((q) => q.off) })) },
+			{ label: allOff ? 'Включить блок' : 'Выключить блок', icon: allOff ? 'eye' : 'eye-slash', onClick: () => setClipsOff(lst, !allOff) },
 			'-',
 			{ label: many ? 'Удалить выбранные' : 'Удалить', icon: 'trash', danger: true, key: 'Del', onClick: () => delClips() },
 		]);
@@ -2288,6 +2251,7 @@ export function createEffectsPanel(app, root, engine) {
 	}
 
 	let inspSig = '';
+	let inspFor = null;
 	let inspRefs = null;
 	const clipTitle = h('span', { class: 'fxf-title' }, 'Блок эффекта');
 	const clipIcon = h('span', { class: 'fx-clip-ic' });
@@ -2297,13 +2261,15 @@ export function createEffectsPanel(app, root, engine) {
 	const clipBar = h('div', { class: 'fxf-bar', 'data-tip': 'Потяните влево или вправо, чтобы перенести панель', 'data-tip-pos': 'top' }, clipIcon, clipTitle, clipActs, clipSideBtn);
 	inspector.append(clipBar, clipBody);
 	function renderInspector() {
-		const sig = selSet.size > 1 ? 'm:' + [...selSet].join(',') : selClip ? 'c:' + selClip.id : selKey ? 'k:' + selKey.t : '';
-		if (sig === inspSig && inspRefs) {
-			inspRefs.update && inspRefs.update();
-			placeInspector();
+		const many = selSet.size > 1;
+		const target = many ? null : selClip || selKey;
+		const sig = many ? 'm:' + selList().map((c) => c.id + (c.off ? '-' : '+')).join(',') : selClip ? 'c:' + (selClip.off ? '-' : '+') : selKey ? 'k' : '';
+		if (sig === inspSig && target === inspFor && (inspRefs || !sig)) {
+			if (inspRefs?.update) inspRefs.update();
 			return;
 		}
 		inspSig = sig;
+		inspFor = target;
 		inspRefs = null;
 		buildInspector();
 		placeInspector();
@@ -2437,7 +2403,7 @@ export function createEffectsPanel(app, root, engine) {
 			clipBody.append(h('p', { class: 'fx-clip-note' }, 'Тяните любой из них, и сдвинется весь выбор.'));
 			clipActs.append(
 				iconButton({ icon: 'copy', title: 'Дублировать выбранные (Ctrl+D)', onClick: () => dupClips() }),
-				iconButton({ icon: allOff ? 'eye' : 'eye-slash', title: allOff ? 'Включить выбранные блоки' : 'Выключить выбранные блоки', onClick: () => lst.forEach((c) => engine.animUpdateClip(c.id, { off: !allOff })) }),
+				iconButton({ icon: allOff ? 'eye' : 'eye-slash', title: allOff ? 'Включить выбранные блоки' : 'Выключить выбранные блоки', onClick: () => setClipsOff(lst, !allOff) }),
 				iconButton({ icon: 'trash', title: 'Удалить выбранные (Delete)', cls: 'is-danger', onClick: () => delClips() }),
 				iconButton({ icon: 'x', title: 'Снять выбор', onClick: () => { selectOnly(null); animSync(); } })
 			);
@@ -2648,6 +2614,7 @@ export function createEffectsPanel(app, root, engine) {
 		const A = st.anim;
 		const durTotal = A.dur || 8;
 		camKeysWrap.textContent = '';
+		keyEls.clear();
 		if (!A.keys) A.keys = [];
 
 		for (const k of A.keys) {
@@ -2664,6 +2631,7 @@ export function createEffectsPanel(app, root, engine) {
 				e.stopPropagation();
 				e.preventDefault();
 				engine.animPause();
+				selSet.clear();
 				selKey = k;
 				selClip = null;
 				isDraggingItem = true;
@@ -2674,9 +2642,8 @@ export function createEffectsPanel(app, root, engine) {
 				const mv = (ev) => {
 					const t = timeFromPointer(ev, camTrackBody);
 					engine.animMoveKey(k, t);
-					engine.animT = k.t;
+					engine.animSeek(k.t);
 					b.style.left = (k.t / durTotal) * 100 + '%';
-					animSync();
 				};
 
 				const up = () => {
@@ -2692,6 +2659,7 @@ export function createEffectsPanel(app, root, engine) {
 				b.addEventListener('pointercancel', up);
 			});
 
+			keyEls.set(k, b);
 			camKeysWrap.append(b);
 		}
 	}
@@ -3039,33 +3007,55 @@ export function createEffectsPanel(app, root, engine) {
 		}
 	}
 
-	function animSync() {
-		const A = st.anim;
-		const durTotal = A.dur || 8;
-		const frac = durTotal ? Math.min(1, Math.max(0, engine.animT / durTotal)) : 0;
+	const paintSelection = () => {
+		for (const [id, el] of blockEls) el.classList.toggle('is-sel', selSet.has(id));
+		for (const [k, el] of keyEls) el.classList.toggle('is-sel', k === selKey);
+	};
+	let shownPlaying = null;
+	let lastTimeStr = '';
+	function syncPlayhead() {
+		const durTotal = st.anim.dur || 8;
+		const frac = Math.min(1, Math.max(0, engine.animT / durTotal));
 		const pct = (frac * 100).toFixed(2) + '%';
-
-		rulerNeedle.style.left = pct;
+		let nextScroll = -1;
 		if (animZoom > 1 && !isScrubbing && !isDraggingItem && engine.animPlaying) {
 			const viewW = scroller.clientWidth;
+			const curLeft = scroller.scrollLeft;
 			const x = frac * viewW * animZoom;
-			if (x < scroller.scrollLeft + viewW * 0.04 || x > scroller.scrollLeft + viewW * 0.92) scroller.scrollLeft = Math.max(0, x - viewW * 0.12);
+			if (x < curLeft + viewW * 0.04 || x > curLeft + viewW * 0.92) nextScroll = Math.max(0, x - viewW * 0.12);
 		}
+		rulerNeedle.style.left = pct;
 		playheadLine.style.left = pct;
+		if (nextScroll >= 0) scroller.scrollLeft = nextScroll;
 
-		aTimeCur.textContent = formatTimecode(engine.animT);
+		const timeStr = formatTimecode(engine.animT);
+		if (timeStr !== lastTimeStr) {
+			lastTimeStr = timeStr;
+			aTimeCur.textContent = timeStr;
+		}
+		if (shownPlaying === engine.animPlaying) return;
+		shownPlaying = engine.animPlaying;
+		aPlay.replaceChildren(h('span', { class: 'ic-wrap', html: icon(shownPlaying ? 'pause' : 'play', 18) }));
+		aPlay.classList.toggle('is-active', shownPlaying);
+	}
+
+	const sameItems = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+	let drawnItems = [];
+	let rulerDur = 0;
+	function animSync() {
+		if (animPanel.hidden) return;
+		const A = st.anim;
+		const durTotal = A.dur || 8;
+		syncPlayhead();
 		aTimeTotal.textContent = formatTimecode(durTotal);
-
-		aPlay.textContent = '';
-		aPlay.append(h('span', { class: 'ic-wrap', html: icon(engine.animPlaying ? 'pause' : 'play', 18) }));
-		aPlay.classList.toggle('is-active', engine.animPlaying);
+		aSnap.classList.toggle('is-active', A.snap !== false);
 		aLoop.classList.toggle('is-active', !!A.loop);
 		aRec.disabled = engine.animRec;
 		if (document.activeElement !== aDur) aDur.value = durTotal;
 		fitDur();
 
-		if (selKey && (!A.keys || !A.keys.includes(selKey))) selKey = null;
-		if (selClip && (!A.clips || !A.clips.includes(selClip))) selClip = null;
+		if (selKey && !A.keys?.includes(selKey)) selKey = A.keys?.find((k) => k.t === selKey.t) || null;
+		if (selClip && !A.clips?.includes(selClip)) selClip = A.clips?.find((c) => c.id === selClip.id) || null;
 		{
 			const ids = new Set((A.clips || []).map((c) => c.id));
 			for (const id of [...selSet]) if (!ids.has(id)) selSet.delete(id);
@@ -3079,6 +3069,7 @@ export function createEffectsPanel(app, root, engine) {
 		aSpeed.textContent = (A.speed || 1) + '×';
 
 		renderInspector();
+		paintSelection();
 
 		if (lastCharDur !== durTotal) {
 			lastCharDur = durTotal;
@@ -3090,19 +3081,26 @@ export function createEffectsPanel(app, root, engine) {
 		const keysStr = (A.keys || []).map((k) => `${k.t}:${k.ease || ''}`).join(',');
 		const clipsStr = (A.clips || []).map((c) => `${c.id}:${c.layerId}:${c.start}:${c.dur}:${c.fadeIn}:${c.fadeOut}:${c.amount}:${c.shape}:${c.ease}:${c.off ? 1 : 0}:${c.repeat || 1}:${c.rev ? 1 : 0}:${c.form || ''}:${c.style || ''}`).join(',');
 		const marksStr = (A.work ? `${A.work.a}-${A.work.b}` : '') + '|' + JSON.stringify(A.lanes || {});
-		const sig = `${durTotal}|${keysStr}|${clipsStr}|${marksStr}|${selKey ? A.keys.indexOf(selKey) : -1}|${[...selSet].join(',')}`;
-
-		if (sig !== lastRenderSig) {
-			lastRenderSig = sig;
+		const sig = `${durTotal}|${keysStr}|${clipsStr}|${marksStr}`;
+		const items = [...(A.keys || []), ...(A.clips || [])];
+		if (sig === lastRenderSig && sameItems(items, drawnItems)) return;
+		lastRenderSig = sig;
+		drawnItems = items;
+		if (rulerDur !== durTotal) {
+			rulerDur = durTotal;
 			renderRuler();
-			renderWork();
-			renderKeys();
-			renderFxLanes();
-			placeInspector();
 		}
+		renderWork();
+		renderKeys();
+		renderFxLanes();
+		placeInspector();
 		clampAnimH();
 	}
-	app.bus.on('fxanim', animSync);
+	app.bus.on('fxanim', () => {
+		if (animPanel.hidden) return;
+		if (engine.animPlaying && shownPlaying) syncPlayhead();
+		else animSync();
+	});
 	app.bus.on('fx', animSync);
 	const BGS = [['', 'Как в редакторе'], ['#0b0d11', 'Чёрный'], ['#14161b', 'Графит'], ['#0d1b2a', 'Ночь'], ['#1a0f2e', 'Сумерки'], ['#2a1208', 'Янтарь'], ['#0f2a1f', 'Хвоя'], ['#ffffff', 'Белый']];
 	const bgBtn = h('button', { type: 'button', class: 'btn btn-icon fx-bg-btn', 'aria-label': 'Цвет фона', 'data-tip': 'Цвет фона сцены', 'aria-expanded': 'false' }, h('span', { class: 'fx-bg-dot' }));
@@ -3116,39 +3114,43 @@ export function createEffectsPanel(app, root, engine) {
 		bgSw.append(b);
 		return [c, b];
 	});
-	const bgColor = colorField({ value: st.look.bg || '#14161b', onInput: (v) => setBg(v, true), onChange: save });
+	const bgColor = colorField({ value: st.look.bg || '#14161b', onInput: setBg, onChange: save });
 	const bgVig = switchRow('Затемнение к краям', { value: st.look.vignette, onChange: (v) => { st.look.vignette = v; engine.applyBg(); save(); } });
 	document.getElementById('viewport').append(bgPop);
 	const bgGrid = switchRow('Сетка на полу', { value: !!st.look.grid, onChange: (v) => { st.look.grid = v; app.viewport.fxGrid = v; app.viewport.invalidate(); save(); } }, 'Плоскость из квадратов, как в редакторе');
 	bgPop.append(h('div', { class: 'fx-bg-title' }, 'Фон и сцена'), bgSw, field('Свой цвет', bgColor.el), bgVig.el, bgGrid.el);
-	function setBg(c, live) {
+	function setBg(c) {
 		st.look.bg = c;
 		engine.applyBg();
-		if (!live) bgColor.set(c || '#14161b');
 		syncBg();
 		save();
 	}
 	function syncBg() {
 		bgBtn.querySelector('.fx-bg-dot').style.background = st.look.bg || 'var(--bg-sunken)';
 		bgSwBtns.forEach(([c, b]) => b.classList.toggle('is-active', c === st.look.bg));
+		bgColor.set(st.look.bg || '#14161b');
 		bgVig.set(st.look.vignette);
 		bgGrid.set(!!st.look.grid);
 		app.viewport.fxGrid = !!st.look.grid;
 	}
 	bgBtn.addEventListener('click', (e) => {
 		e.stopPropagation();
-		recPop.hidden = true;
-		recBtn.setAttribute('aria-expanded', 'false');
-		bgPop.hidden = !bgPop.hidden;
+		closeRecPop();
+		if (!closeBgPop()) bgPop.hidden = false;
 		if (!bgPop.hidden) placeAbove(bgPop, bgBtn, document.getElementById('viewport'), 'center');
 		bgBtn.setAttribute('aria-expanded', String(!bgPop.hidden));
 	});
 	document.addEventListener('pointerdown', (e) => {
-		if (!bgPop.hidden && !bgPop.contains(e.target) && !bgBtn.contains(e.target) && !e.target.closest('.cp-pop')) {
-			bgPop.hidden = true;
-			bgBtn.setAttribute('aria-expanded', 'false');
-		}
+		if (!bgPop.contains(e.target) && !bgBtn.contains(e.target) && !e.target.closest('.cp-pop')) closeBgPop();
 	});
+	const closeBgPop = () => closePop(bgPop, bgBtn);
+	const closeRecPop = () => closePop(recPop, recBtn);
+	function closePop(pop, btn) {
+		if (pop.hidden) return false;
+		pop.hidden = true;
+		btn.setAttribute('aria-expanded', 'false');
+		return true;
+	}
 	syncBg();
 
 	const REC_RES = [
@@ -3163,14 +3165,8 @@ export function createEffectsPanel(app, root, engine) {
 	const recOpts = recDefaults();
 	const saveRecOpts = () => saveRecDefaults(recOpts);
 
-	const prepChip = h('div', { class: 'fx-prep', role: 'status' }, 'Готовлю эффект…');
+	prepChip = h('div', { class: 'fx-prep', role: 'status' }, 'Готовлю эффект…');
 	document.getElementById('viewport').append(prepChip);
-	let prepT = 0;
-	setInterval(() => {
-		const busy = engine.active && engine.fxPreparing?.();
-		prepT = busy ? prepT || performance.now() : 0;
-		prepChip.classList.toggle('is-on', !!busy && performance.now() - prepT > 330);
-	}, 120);
 
 	const recPop = h('div', { class: 'fx-rec-pop popover', hidden: true });
 	document.getElementById('viewport').append(recPop);
@@ -3224,8 +3220,7 @@ export function createEffectsPanel(app, root, engine) {
 		variant: 'primary',
 		cls: 'btn-block fx-start-rec-btn',
 		onClick: () => {
-			recPop.hidden = true;
-			recBtn.setAttribute('aria-expanded', 'false');
+			closeRecPop();
 			engine.startRecording({
 				resolution: recOpts.res,
 				fps: parseInt(recOpts.fps, 10) || 60,
@@ -3253,9 +3248,8 @@ export function createEffectsPanel(app, root, engine) {
 			engine.stopRecording();
 			return;
 		}
-		bgPop.hidden = true;
-		bgBtn.setAttribute('aria-expanded', 'false');
-		recPop.hidden = !recPop.hidden;
+		closeBgPop();
+		if (!closeRecPop()) recPop.hidden = false;
 		if (!recPop.hidden) {
 			placeAbove(recPop, recBtn, document.getElementById('viewport'), 'center');
 		}
@@ -3263,16 +3257,39 @@ export function createEffectsPanel(app, root, engine) {
 	});
 
 	document.addEventListener('pointerdown', (e) => {
-		if (!recPop.hidden && !recPop.contains(e.target) && !recBtn.contains(e.target) && !e.target.closest('.custom-select-pop')) {
-			recPop.hidden = true;
-			recBtn.setAttribute('aria-expanded', 'false');
-		}
+		if (!recPop.contains(e.target) && !recBtn.contains(e.target) && !e.target.closest('.custom-select-pop')) closeRecPop();
 	});
+
+	function dismissTop() {
+		if (closeRecPop() || closeBgPop()) return true;
+		if (!timelineShown()) return false;
+		if (!shelf.hidden) closeShelf();
+		else if (selClip || selKey || selSet.size) {
+			selectOnly(null);
+			selKey = null;
+			animSync();
+		} else toggleAnim(false);
+		return true;
+	}
+
+	let shownSound = null;
 
 	const leftBtn = iconButton({ icon: 'stack', title: 'Список эффектов', cls: 'fx-left-btn', onClick: () => document.getElementById('fxLeft').classList.toggle('fx-left-open') });
 	bar.append(leftBtn, playBtn, camBtn, paintBtn, barMeters.el, h('span', { class: 'fx-bar-sep' }), bgWrap, orthoBtn, focusBtn, h('span', { class: 'fx-bar-sep' }), recBtn, keyAnimBtn, recTime);
 
+	let formsDirty = false;
 	function sync() {
+		if (!engine.active) {
+			if (prepChip) prepChip.classList.remove('is-on');
+			prepT = 0;
+			return;
+		}
+		ensurePicker();
+		if (formsDirty) {
+			formsDirty = false;
+			renderForms();
+			syncMorph();
+		}
 		if (chronoStat) {
 			const I = engine.chronoInfo();
 			const ai = I.mask === 'person';
@@ -3378,14 +3395,28 @@ export function createEffectsPanel(app, root, engine) {
 		sourceSeg.set(engine.sourceType);
 		styleRow.hidden = engine.sourceType !== 'synth';
 		style.set(st.audio.style);
+		gain.set(st.audio.gain);
+		volume.set(st.audio.volume);
+		idle.set(st.audio.idle);
+		sceneBand.set(st.look.audioBand || 'bass');
+		sceneBright.set(st.look.brightAudio || 0);
+		autoQ.set(rset.autoQuality);
+		capSeg.set(rset.fpsCap);
+		backendSeg.set(rset.backend || 'auto');
+		fovFx.set(rset.fov);
+		fpsFx.set(rset.fps);
+		syncBg();
 		count.set(Math.min(st.count, cap()));
 		playBtn.hidden = !!engine.videoLoaded;
-		playBtn.textContent = '';
-		playBtn.append(h('span', { class: 'ic-wrap', html: icon(engine.playing ? 'speaker-high' : 'speaker-slash', 18) }));
-		collapseBtn.classList.toggle('is-active', engine.isCollapsed);
+		if (shownSound !== !!engine.playing) {
+			shownSound = !!engine.playing;
+			playBtn.replaceChildren(h('span', { class: 'ic-wrap', html: icon(shownSound ? 'speaker-high' : 'speaker-slash', 18) }));
+		}
 		const pl = document.querySelector('.fx-insp[data-layer="physics"] .btn-label');
 		if (pl) pl.textContent = engine.isCollapsed ? 'Собрать форму' : 'Разрушить форму';
 		camBtn.classList.toggle('is-active', !!engine.camTracker?.running);
+		const cl = document.querySelector('.fx-insp[data-layer="camTrack"] .btn-label');
+		if (cl) cl.textContent = engine.camTracker?.running ? 'Выключить камеру' : 'Включить камеру';
 		{
 			const B = st.layers.brush;
 			paintBtn.hidden = !B.on;
@@ -3402,10 +3433,16 @@ export function createEffectsPanel(app, root, engine) {
 		if (!engine.recording) recTime.textContent = '';
 	}
 	app.bus.on('fx', () => {
+		if (!engine.active) return;
 		sync();
 		refreshForms();
+		syncMorph();
 	});
 	app.bus.on('media', () => {
+		if (!engine.active) {
+			formsDirty = true;
+			return;
+		}
 		sync();
 		refreshForms();
 		setTimeout(sync, 700);
@@ -3415,6 +3452,10 @@ export function createEffectsPanel(app, root, engine) {
 		sync();
 	});
 	app.bus.on('scene', () => {
+		if (!engine.active) {
+			formsDirty = true;
+			return;
+		}
 		renderForms();
 		syncMorph();
 		sync();
@@ -3435,7 +3476,7 @@ export function createEffectsPanel(app, root, engine) {
 		}
 	};
 	sync();
-	return { sync };
+	return { sync, dismissTop };
 }
 
 function $bar() {
@@ -3445,16 +3486,24 @@ function $bar() {
 function makeMeters(small = false) {
 	const items = [['bass', 'Бас'], ['mid', 'Сер.'], ['high', 'Верх'], ['beat', 'Бит']];
 	const bars = {};
+	const prev = {};
 	const el = h('div', { class: 'fx-meters' + (small ? ' is-small' : '') });
 	for (const [k, label] of items) {
 		const i = h('i');
 		bars[k] = i;
+		prev[k] = -1;
 		el.append(h('div', { class: 'fx-meter', 'data-tip': label }, h('div', { class: 'fx-meter-track' }, i), small ? null : h('span', {}, label)));
 	}
 	return {
 		el,
 		set(lv) {
-			for (const k in bars) bars[k].style.transform = `scaleY(${Math.max(0.03, Math.min(1, lv[k] || 0))})`;
+			for (const k in bars) {
+				const v = Math.max(0.03, Math.min(1, lv[k] || 0));
+				if (Math.abs(v - prev[k]) > 0.004) {
+					prev[k] = v;
+					bars[k].style.transform = `scaleY(${v})`;
+				}
+			}
 		},
 	};
 }

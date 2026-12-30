@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { FX_PALETTES } from '../state/options.js';
 
+const _dabO = new THREE.Vector3();
+const _dabD = new THREE.Vector3();
+const _dabInv = new THREE.Matrix4();
+
 export class ToolsPart {
 	_startGrab(loc, R) {
 		const T = this.geometry.attributes.aTarget.array;
@@ -87,11 +91,11 @@ export class ToolsPart {
 		const T = g.attributes.aTarget.array;
 		const cam = this.app.viewport.camera;
 		const pts = this.points;
-		const o = new THREE.Vector3();
-		const d = new THREE.Vector3();
+		const o = _dabO;
+		const d = _dabD;
 		if (cam.isOrthographicCamera) {
 			cam.getWorldDirection(d);
-			d.transformDirection(pts.matrixWorld.clone().invert());
+			d.transformDirection(_dabInv.copy(pts.matrixWorld).invert());
 			o.copy(pos).addScaledVector(d, -10);
 		} else {
 			pts.worldToLocal(cam.getWorldPosition(o));
@@ -103,8 +107,6 @@ export class ToolsPart {
 			this._pIdx = new Int32Array(n);
 			this._pD2 = new Float32Array(n);
 			this._pDep = new Float32Array(n);
-			this._pOut = new Int32Array(n);
-			this._pOutD = new Float32Array(n);
 		}
 		const idx = this._pIdx, d2a = this._pD2, dep = this._pDep;
 		let m = 0;
@@ -146,7 +148,8 @@ export class ToolsPart {
 			outD[q] = ((b + 0.5) / NB) * rMax;
 		}
 		const col = this._paintColor();
-		this._dabs.push({ idx: out, dist: outD, n: k, ptr: 0, t0: this._time, r0: B.radius, rMax, wetT: Math.max(0.3, B.dry), lr: Math.log(Math.max(1e-3, col.r)), lg: Math.log(Math.max(1e-3, col.g)), lb: Math.log(Math.max(1e-3, col.b)), tool: B.tool, pig: B.pigment * 0.75 * Math.min(1.5, Math.max(0.3, B.amount)), edge: B.edge });
+		const cr = Math.max(1e-3, col.r), cg = Math.max(1e-3, col.g), cb = Math.max(1e-3, col.b);
+		this._dabs.push({ idx: out, dist: outD, n: k, ptr: 0, t0: this._time, r0: B.radius, rMax, wetT: Math.max(0.3, B.dry), r: cr, g: cg, b: cb, lr: Math.log(cr), lg: Math.log(cg), lb: Math.log(cb), tool: B.tool, pig: B.pigment * 0.75 * Math.min(1.5, Math.max(0.3, B.amount)), edge: B.edge });
 		if (this._dabs.length > 40) this._dabs.shift();
 	}
 
@@ -174,9 +177,9 @@ export class ToolsPart {
 					const da = dab.pig * fall * (1 + dab.edge * 2.4 * f * f * edgeK);
 					const a1 = Math.min(1.6, a0 + da);
 					if (a0 < 1e-4) {
-						arr[o] = Math.exp(dab.lr);
-						arr[o + 1] = Math.exp(dab.lg);
-						arr[o + 2] = Math.exp(dab.lb);
+						arr[o] = dab.r;
+						arr[o + 1] = dab.g;
+						arr[o + 2] = dab.b;
 					} else {
 						const wt = da / (a0 + da);
 						arr[o] = Math.exp((1 - wt) * Math.log(Math.max(arr[o], 1e-3)) + wt * dab.lr);

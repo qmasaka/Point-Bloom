@@ -98,26 +98,39 @@ export class HandTracker {
 	}
 
 	async start() {
-		if (this.running) return;
+		if (this.running || this._startRequest) return;
+		const request = this._startRequest = {};
 		try {
 			this.onStatus('Включаю камеру…');
-			this.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: 'user' } });
-			this.video.srcObject = this.stream;
+			const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: 'user' } });
+			if (this._startRequest !== request) {
+				stream.getTracks().forEach((t) => t.stop());
+				return;
+			}
+			this.stream = this.video.srcObject = stream;
 			await this.video.play();
+			if (this._startRequest !== request) return;
 			this.running = true;
 			this._draw([]);
 			this.onStatus('Загружаю распознавание рук…');
 			this._conf = this._confFor();
-			this.landmarker = await createLandmarker(this._conf, this.numHands);
-			if (!this.running) return;
+			const detector = await createLandmarker(this._conf, this.numHands);
+			if (this._startRequest !== request) {
+				detector?.close();
+				return;
+			}
+			this.landmarker = detector;
 			this.onStatus('');
 			document.addEventListener('visibilitychange', this._vis);
 			this._schedule();
 		} catch (err) {
+			if (this._startRequest !== request) return;
 			const keepStream = err && err.name !== 'NotAllowedError' && err.name !== 'NotFoundError' && this.stream;
 			if (!keepStream) this.stop();
 			err.handsLoadFailed = !!keepStream;
 			throw err;
+		} finally {
+			if (this._startRequest === request) this._startRequest = null;
 		}
 	}
 
@@ -284,6 +297,7 @@ export class HandTracker {
 	}
 
 	stop() {
+		this._startRequest = null;
 		this.running = false;
 		clearTimeout(this._timer);
 		document.removeEventListener('visibilitychange', this._vis);

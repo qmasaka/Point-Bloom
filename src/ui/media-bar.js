@@ -3,18 +3,18 @@ import { iconButton } from './ui-kit.js';
 import { icon } from './icons.js';
 
 const fmt = (t) => {
-	t = Math.max(0, t || 0);
-	const m = Math.floor(t / 60);
-	const s = t - m * 60;
+	const tenths = Math.max(0, Math.round((t || 0) * 10));
+	const m = Math.floor(tenths / 600);
+	const s = (tenths - m * 600) / 10;
 	return `${m}:${s.toFixed(1).padStart(4, '0')}`;
 };
 
 export function createMediaBar(app, host) {
 	const mc = app.media;
 	const pm = mc.live;
-	const isOn = () => (pm.kind === 'video' && pm.el ? pm.playing && !pm.el.paused : pm.playing);
+	const isOn = () => (pm.kind === 'video' && pm.el && !pm.isRec ? pm.playing && !pm.el.paused : pm.playing);
 	const eng = () => app.ui.effectsEngine;
-	const videoShown = () => (pm.kind === 'video' || pm.kind === 'rec') && mc.present && (eng()?.curKey || eng()?.state.source) === 'media';
+	const videoShown = () => (pm.kind === 'video' || pm.kind === 'rec') && mc.present && String(eng()?.curKey || eng()?.state.source).startsWith('media');
 	const morphOn = () => app.ui.workspace === 'fx' && eng()?.active && (eng().playlist?.length || 0) >= 2 && !(videoShown() && eng().state.morphCfg.mode !== 'timer');
 	const mcfg = () => eng().state.morphCfg;
 	const slot = () => Math.max(0.5, mcfg().interval || 4);
@@ -67,19 +67,19 @@ export function createMediaBar(app, host) {
 	seek.addEventListener('pointercancel', endScrub);
 	seek.addEventListener('change', endScrub);
 	seek.addEventListener('input', () => {
+		const v = parseFloat(seek.value);
 		if (morphOn()) {
-			mSeek(parseFloat(seek.value));
-			paint();
+			mSeek(v);
+			paint(v);
 			return;
 		}
-		seek.style.setProperty('--p', (parseFloat(seek.value) / Math.max(0.1, pm.duration)) * 100 + '%');
 		if (!scrubbing) {
 			wasPlaying = pm.playing;
 			pm.pause();
-			pm.seek(parseFloat(seek.value));
+			pm.seek(v);
 			if (wasPlaying) pm.play();
-		} else pm.seek(parseFloat(seek.value));
-		paint();
+		} else pm.seek(v);
+		paint(v);
 	});
 	const total = h('span', { class: 'mb-time mb-total' }, '0:00.0');
 	const loop = iconButton({ icon: 'repeat', title: 'Повторять', pressed: pm.loop, onClick: () => { pm.setLoop(!pm.loop); sync(); } });
@@ -97,75 +97,101 @@ export function createMediaBar(app, host) {
 	function switchView(v) {
 		pm.setView(v);
 		const eng = app.ui.effectsEngine;
-		if (app.ui.workspace === 'fx') eng.setSource('media');
+		if (app.ui.workspace === 'fx') eng.setSource(mc.activeKey());
 		else mc.rebuild({ frame: false });
 		sync();
 	}
-	function paint() {
+	let lastTime = '', lastTotal = '', lastPlay = null, lastMute = null, lastMode = '';
+	function paint(overrideTime = null) {
 		if (morphOn()) {
 			const T = mTotal();
-			time.textContent = fmt(mTime());
-			total.textContent = fmt(T);
+			const cur = overrideTime != null ? overrideTime : mTime();
+			const ts = fmt(cur), tot = fmt(T);
+			if (ts !== lastTime) { lastTime = ts; time.textContent = ts; }
+			if (tot !== lastTotal) { lastTotal = tot; total.textContent = tot; }
 			seek.max = T;
-			seek.style.setProperty('--p', Math.min(100, (mTime() / T) * 100) + '%');
+			seek.style.setProperty('--p', Math.min(100, (cur / T) * 100) + '%');
 			const n = eng().playlist.length;
 			seek.style.setProperty('--ticks', n);
 			el.classList.add('is-morph');
 			return;
 		}
 		el.classList.remove('is-morph');
-		time.textContent = fmt(pm.time);
-		total.textContent = fmt(pm.duration);
-		seek.max = Math.max(0.1, pm.duration);
-		seek.style.setProperty('--p', Math.min(100, (pm.time / Math.max(0.1, pm.duration)) * 100) + '%');
+		const cur = overrideTime != null ? overrideTime : pm.time;
+		const dur = Math.max(0.1, pm.duration);
+		const ts = fmt(cur), tot = fmt(pm.duration);
+		if (ts !== lastTime) { lastTime = ts; time.textContent = ts; }
+		if (tot !== lastTotal) { lastTotal = tot; total.textContent = tot; }
+		seek.max = dur;
+		seek.style.setProperty('--p', Math.min(100, (cur / dur) * 100) + '%');
 	}
 	function sync() {
 		if (morphOn()) {
 			el.hidden = false;
 			const p = mPlaying();
-			play.innerHTML = '<span class="ic-wrap">' + icon(p ? 'pause' : 'play', 18) + '</span>';
-			play.dataset.tip = p ? 'Остановить смену форм' : 'Менять формы по времени';
-			play.classList.toggle('is-paused', !p);
+			if (lastMode !== 'morph' || lastPlay !== p) {
+				lastMode = 'morph';
+				lastPlay = p;
+				play.innerHTML = '<span class="ic-wrap">' + icon(p ? 'pause' : 'play', 18) + '</span>';
+				play.dataset.tip = p ? 'Остановить смену форм' : 'Менять формы по времени';
+				play.classList.toggle('is-paused', !p);
+			}
 			mute.hidden = loop.hidden = mode.hidden = rec.hidden = true;
 			paint();
+			watch();
 			return;
 		}
 		loop.hidden = false;
 		const vid = (pm.kind === 'video' || pm.kind === 'rec') && mc.present;
 		el.hidden = !vid;
-		if (!vid) return;
-		play.innerHTML = '<span class="ic-wrap">' + icon(pm.playing ? 'pause' : 'play', 18) + '</span>';
-		play.dataset.tip = pm.playing ? 'Пауза' : 'Играть';
-		play.classList.toggle('is-paused', !pm.playing);
+		if (!vid) {
+			watch();
+			return;
+		}
+		const playing = isOn();
+		if (lastMode !== 'vid' || lastPlay !== playing) {
+			lastMode = 'vid';
+			lastPlay = playing;
+			play.innerHTML = '<span class="ic-wrap">' + icon(playing ? 'pause' : 'play', 18) + '</span>';
+			play.dataset.tip = playing ? 'Пауза' : 'Играть';
+			play.classList.toggle('is-paused', !playing);
+		}
 		loop.setAttribute('aria-pressed', String(pm.loop));
 		mute.hidden = pm.kind !== 'video';
-		mute.innerHTML = '<span class="ic-wrap">' + icon(pm.muted ? 'speaker-slash' : 'speaker-high', 18) + '</span>';
-		mute.dataset.tip = pm.muted ? 'Включить звук видео' : 'Выключить звук видео';
+		if (lastMute !== pm.muted) {
+			lastMute = pm.muted;
+			mute.innerHTML = '<span class="ic-wrap">' + icon(pm.muted ? 'speaker-slash' : 'speaker-high', 18) + '</span>';
+			mute.dataset.tip = pm.muted ? 'Включить звук видео' : 'Выключить звук видео';
+		}
 		bLive.setAttribute('aria-checked', String(pm.view === 'live'));
 		bRec.setAttribute('aria-checked', String(pm.view === 'rec'));
 		mode.hidden = !pm.rec || pm.kind === 'rec';
 		rec.hidden = pm.kind !== 'video';
 		rec.classList.toggle('is-rec', pm.recording);
 		paint();
+		watch();
 	}
 	app.bus.on('media', sync);
-	app.bus.on('fx', () => {
-		sync();
-		watch();
-	});
+	app.bus.on('fx', sync);
 	let timer = 0;
 	const tick = () => {
-		if (pm.recording) return;
+		if (document.hidden || pm.recording) return;
+		const running = morphOn() ? mPlaying() : isOn();
 		if (!scrubbing) seek.value = morphOn() ? mTime() : pm.time;
+		if (!running) {
+			sync();
+			return;
+		}
 		paint();
 	};
 	const watch = () => {
-		if (el.hidden && timer) {
+		const need = !el.hidden && !document.hidden && (morphOn() ? mPlaying() : isOn());
+		if (!need && timer) {
 			clearInterval(timer);
 			timer = 0;
-		} else if (!el.hidden && !timer) timer = setInterval(tick, 150);
+		} else if (need && !timer) timer = setInterval(tick, 150);
 	};
-	app.bus.on('media', watch);
+	document.addEventListener('visibilitychange', watch);
 	watch();
 	return { sync, el, toggle };
 }

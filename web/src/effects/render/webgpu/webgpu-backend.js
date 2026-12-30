@@ -51,21 +51,21 @@ this.trail = new WebGPUTrail(this.gpu.device, this.gpu.format);
 this.surface = new WebGPUSurface(this.gpu.device, this.gpu.format);
 this.meshes = { links: new WebGPUMesh(this.pts, 'links'), scope: new WebGPUMesh(this.pts, 'scope') };
 this.hasHistory = false;
-this.gpu.device.lost.then((info) => {
-this.lost = true;
-if (info && info.reason !== 'destroyed') markGpuBad('устройство потеряно: ' + (info.message || info.reason));
-});
+this.gpu.backend = this;
+this.lost = this.gpu.lost;
 e._glDormant = true;
 }
 async prepare() {
 try {
 await Promise.all([this.pts.prepare(), this.post.prepare()]);
 } catch (e) {
+if (this.lost || this.gpu.backend !== this) return;
 this.lost = true;
 markGpuBad('не собрались шейдеры: ' + (e && e.message ? e.message : e), true);
 return;
 }
-setTimeout(() => {
+if (this.lost || this.gpu.backend !== this) return;
+this.goodTimer = setTimeout(() => {
 if (!this.lost) markGpuGood();
 }, 60000);
 this._syncCloud();
@@ -164,10 +164,9 @@ const e = this.engine;
 const pts = this.pts;
 const sh = e.shared;
 const S = this.sync;
-for (const [key, tex] of [['experimentField', sh.uExperimentField.value], ['experimentShapes', sh.uExperimentShapes.value]]) {
+for (const [key, tex] of [['experimentField', sh.uExperimentField.value], ['experimentShapes', sh.uExperimentShapes.value], ['slimeTex', sh.uSlime.value.x > 0 ? sh.uSlimeTex.value : null]]) {
 if (!tex || (S[key]?.tex === tex && S[key].version === tex.version)) continue;
-const row = key === 'experimentShapes' && S[key]?.tex === tex ? e._experimentShapes?.dirtyRow ?? null : null;
-pts.setExperimentTexture(key, tex.image, row);
+pts.setExperimentTexture(key, tex.image);
 S[key] = { tex, version: tex.version };
 }
 const spec = e.specTex;
@@ -194,16 +193,17 @@ pts.setAtlas(atlas.image);
 }
 const fr = sh.uFrTex.value;
 if (fr && fr.isDataArrayTexture && fr.image.data && (S.fr !== fr || S.frVer !== fr.version)) {
+const { data, width, height, depth } = fr.image;
+const layers = S.fr === fr && fr.layerUpdates?.size ? fr.layerUpdates : null;
+pts.setFrames(data, width, height, depth, layers);
 S.fr = fr;
 S.frVer = fr.version;
-pts.setFrames(fr.image.data, fr.image.width, fr.image.height, fr.image.depth);
+fr.clearLayerUpdates?.();
 }
 const hero = e.hero;
-if (hero && hero.visible) {
-const ht = sh.uHeroTex.value;
-const v = ht && ht.image;
-if (v && v.videoWidth && v.readyState >= 2) pts.setHeroSource(v, v.videoWidth, v.videoHeight);
-}
+const v = hero?.visible ? sh.uHeroTex.value?.image : null;
+if (v?.videoWidth && v.readyState >= 2) pts.setHeroSource(v, v.videoWidth, v.videoHeight);
+else pts.setHeroSource(null);
 this._syncScreen();
 }
 _syncScreen() {
@@ -214,6 +214,7 @@ if (sh.uScr.value.x > 0.001) {
 const img = sh.uScrTex.value?.image;
 if (img && img.videoWidth && img.readyState >= 2) pts.setScreenSource(img, img.videoWidth, img.videoHeight);
 else if (img && img.complete && img.naturalWidth) pts.setScreenSource(img, img.naturalWidth, img.naturalHeight);
+else pts.setScreenSource(null);
 const dep = sh.uScrDep.value;
 if (sh.uScrD.value.x > 1.5 && dep?.image?.data && (S.scrDep !== dep || S.scrDepVer !== dep.version)) {
 S.scrDep = dep;
@@ -229,11 +230,12 @@ S.scrMemVer = mem.version;
 pts.setScreenMemory(mem.image.data, W, mem.image.height, d ? [Math.floor(d[0] / W), Math.ceil(d[1] / W)] : null);
 mem.userData.dirty = null;
 }
-}
+} else pts.setScreenSource(null);
 const slit = sh.uSlitTex.value;
-if (sh.uSlit.value.x > 0.001 && slit?.isDataArrayTexture && slit.image.data && (S.slit !== slit || S.slitVer !== slit.version)) {
+const useHistory = sh.uSlit.value.x > 0.001 || sh.uTsplit.value.x > 0.001 || sh.uMrel.value.x > 0.001;
+if (useHistory && slit?.isDataArrayTexture && slit.image.data && (S.slit !== slit || S.slitVer !== slit.version)) {
 const im = slit.image;
-const layers = S.slit === slit && slit.layerUpdates?.size ? [...slit.layerUpdates] : null;
+const layers = S.slit === slit && slit.version === S.slitVer + 1 && slit.layerUpdates?.size ? slit.layerUpdates : null;
 S.slit = slit;
 S.slitVer = slit.version;
 pts.setSlit(im.data, im.width, im.height, im.depth, layers);
@@ -311,24 +313,48 @@ return;
 const gpuReady = !this.lost && this.pts.ready(true) && this.post.ready('out');
 const wantGl = !gpuReady || this._glOnly();
 if (wantGl) this.wakeGl();
+const wasGl = this.useGl;
 this.useGl = wantGl && this.glWarm && e._fxCovered();
 if (this.useGl) {
+this._glBlank = false;
 this.stats.gl++;
-this.sync.slit = null;
+if (!wasGl) {
+for (const [key, tex] of [['fr', e.shared.uFrTex.value], ['slit', e.shared.uSlitTex.value]]) {
+if (tex?.isDataArrayTexture) {
+for (let k = 0; k < tex.image.depth; k++) tex.addLayerUpdate(k);
+tex.needsUpdate = true;
+}
+this.sync[key] = null;
+}
+this.pts.setScreenSource(null);
+this.pts.setHeroSource(null);
+}
 this.canvas.style.visibility = 'hidden';
 e.points.visible = true;
 this.gl.hook(renderer, scene, camera);
 return;
 }
 if (!gpuReady) {
+this._glBlank = false;
 e.points.visible = false;
 renderer.setRenderTarget(null);
 renderer.render(scene, camera);
 return;
 }
 e.points.visible = false;
+const vp = e.app.viewport;
+const needGl = vp.grid.visible || !!e._materialRoot?.visible || vp.root.visible || vp.selBox.visible || !!vp.splatView?.group.visible;
+const glSz = vp.canvas.width + 'x' + vp.canvas.height;
+if (needGl) {
+this._glBlank = false;
 renderer.setRenderTarget(null);
 renderer.render(scene, camera);
+} else if (!this._glBlank || this._glSize !== glSz) {
+this._glBlank = true;
+this._glSize = glSz;
+renderer.setRenderTarget(null);
+renderer.clear();
+}
 if (e._materialHideSource) {
 this.canvas.style.visibility = 'hidden';
 this.hasHistory = false;
@@ -362,7 +388,7 @@ list.push(this._inst(sh.pts, camera, { uTOff: su.uTOff.value, uGhost: su.uGhost.
 list.push(this._inst(e.points, camera, { uTOff: e.material.uniforms.uTOff.value, uGhost: e.material.uniforms.uGhost.value, main: true }));
 for (const g of e.ghosts) {
 if (!g.visible) continue;
-list.push(this._inst(g, camera, { uTOff: g.material.uniforms.uTOff.value, uGhost: g.material.uniforms.uGhost.value, uHero: g.material.uniforms.uHero.value }));
+list.push(this._inst(g, camera, { echo: true, uTOff: g.material.uniforms.uTOff.value, uGhost: g.material.uniforms.uGhost.value, uHero: g.material.uniforms.uHero.value }));
 }
 const hero = e.hero;
 if (hero && hero.visible) {
@@ -380,21 +406,25 @@ const useAb = ab > 0.01 || e._gradeOn();
 const dm = L.datamosh;
 const mosh = dm && dm.on ? e._moshParams(dm) : null;
 const useMosh = !!(mosh && mosh.on);
+const generative = e._generativePost();
+const liquid = generative.liquid(h);
+const raster = generative.raster(h);
 if (this.canvas.width !== w) this.canvas.width = w;
 if (this.canvas.height !== h) this.canvas.height = h;
 const D = this.gpu.device;
 const post = this.post;
 const enc = D.createCommandEncoder();
 const size = [w, h];
-if (!useFb && !useBloom && !useAb && !useMosh) {
+if (!useFb && !useBloom && !useAb && !useMosh && !liquid && !raster) {
 this.hasHistory = false;
+post.liquidOff();
 post.moshOff();
 this._scene(enc, pts.ctx.getCurrentTexture().createView(), size, false, list, common, camera);
 D.queue.submit([enc.finish()]);
 pts.pickMap();
 return;
 }
-if (!pts.ready(add, true) || (useFb && !post.ready('fb')) || (useMosh && !(post.ready('mv') && post.ready('mosh') && post.mipPipeline))) {
+if (!pts.ready(add, true) || (useFb && !post.ready('fb')) || (useMosh && !(post.ready('mv') && post.ready('mosh') && post.mipPipeline)) || (liquid && !post.ready('liquid')) || (raster && !(post.ready('cells') && post.ready('raster')))) {
 this._scene(enc, pts.ctx.getCurrentTexture().createView(), size, false, list, common, camera);
 D.queue.submit([enc.finish()]);
 pts.pickMap();
@@ -435,7 +465,11 @@ src = pong.createView();
 } else {
 this.hasHistory = false;
 }
-post.run(enc, 'out', pts.ctx.getCurrentTexture().createView(), size, { uBloom: bloom, uAberration: ab, uSat: e.state.look.sat ?? 1, uMerge: e.state.look.merge || 0, uMergeR: e.state.look.mergeR ?? 0.4, uRes: size, uExposure: common.uExposure, uTone: common.uTone }, { uTex: src });
+if (liquid) src = post.liquidStep(enc, src, liquid, size);
+else post.liquidOff();
+if (raster) src = post.rasterStep(enc, src, raster, size);
+const splatAlpha = !add && shared.uSplat.value.x > 0.5;
+post.run(enc, splatAlpha ? 'outSplat' : 'out', pts.ctx.getCurrentTexture().createView(), size, { uBloom: bloom, uAberration: ab, uSat: e.state.look.sat ?? 1, uMerge: e.state.look.merge || 0, uMergeR: e.state.look.mergeR ?? 0.4, uRes: size, uSplatAlpha: splatAlpha ? 1 : 0, uExposure: common.uExposure, uTone: common.uTone }, { uTex: src });
 D.queue.submit([enc.finish()]);
 pts.pickMap();
 }
@@ -467,6 +501,8 @@ if (m.sync(obj.geometry)) m.draw(enc, view, rt);
 }
 }
 dispose() {
+if (this.gpu.backend === this) this.gpu.backend = null;
+clearTimeout(this.goodTimer);
 const e = this.engine;
 const vp = e.app.viewport;
 vp.renderHook = null;

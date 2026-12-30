@@ -11,10 +11,14 @@ const vh = () => (window.visualViewport ? window.visualViewport.height : window.
 const minH = () => (root.classList.contains('fx-mode') ? MIN_FX : MIN);
 const heights = () => (vh() < 520 ? { min: minH(), mid: Math.round(vh() * 0.58), full: Math.round(vh() - 56) } : { min: minH(), mid: Math.round(vh() * 0.46), full: Math.round(vh() - 124) });
 let sheetPx = MIN;
+let wsH = ws.clientHeight;
+let frameActive = false;
 const syncShift = () => {
 const on = mq.matches && !root.classList.contains('fx-focus');
+if (!on && !frameActive) return;
+frameActive = on;
 const base = heights()[root.classList.contains('fx-mode') ? 'mid' : 'min'];
-app.viewport?.setViewFrame(on ? sheetPx / 2 : 0, on ? ws.clientHeight - base : 0);
+app.viewport?.setViewFrame(on ? sheetPx / 2 : 0, on ? wsH - base : 0);
 };
 const setH = (px) => {
 sheetPx = Math.round(px);
@@ -24,6 +28,7 @@ syncShift();
 function setState(s) {
 state = s;
 root.dataset.sheet = s;
+wsH = ws.clientHeight;
 setH(heights()[s]);
 }
 function makeHandle() {
@@ -37,7 +42,8 @@ if (e.target.closest('.sheet-switch')) return;
 drag = true;
 moved = false;
 sy = e.clientY;
-sh = parseFloat(getComputedStyle(root).getPropertyValue('--sheet-h')) || heights()[state];
+wsH = ws.clientHeight;
+sh = sheetPx || heights()[state];
 hd.setPointerCapture(e.pointerId);
 ws.classList.add('dragging');
 });
@@ -53,8 +59,9 @@ if (!drag) return;
 drag = false;
 ws.classList.remove('dragging');
 const H = heights();
+if (!moved && e.type === 'pointercancel') return setState(state);
 if (!moved) return setState(state === 'min' ? 'mid' : state === 'mid' ? 'full' : 'min');
-const cur = parseFloat(getComputedStyle(root).getPropertyValue('--sheet-h'));
+const cur = sheetPx;
 setState(Object.entries(H).sort((a, b) => Math.abs(a[1] - cur) - Math.abs(b[1] - cur))[0][0]);
 };
 hd.addEventListener('pointerup', end);
@@ -120,6 +127,10 @@ setTimeout(() => app.viewport.resize(), 50);
 }
 }
 mq.addEventListener('change', apply);
-window.visualViewport?.addEventListener('resize', () => mq.matches && !ws.classList.contains('dragging') && setH(heights()[state]));
+window.visualViewport?.addEventListener('resize', () => {
+if (!mq.matches || ws.classList.contains('dragging')) return;
+wsH = ws.clientHeight;
+setH(heights()[state]);
+});
 apply();
 }

@@ -1,5 +1,5 @@
 import { h } from '../../core/util.js';
-import { section, field, slider, fxSlider, segmented, select, switchRow, numberField } from '../ui-kit.js';
+import { section, field, fxSlider, segmented, select, switchRow, numberField } from '../ui-kit.js';
 import { BACKGROUNDS } from '../../scene/viewport.js';
 export const DISPLAY_MODES = [
 { value: 'material', label: 'Материал', icon: 'palette', title: 'Текстуры и материалы (1)' },
@@ -20,7 +20,7 @@ const flat = switchRow('Плоское затенение', { value: s.flat, onC
 const ovRows = {};
 for (const [key, label, hint] of [
 ['grid', 'Сетка', 'Плоскость пола и шаг сетки'],
-['axes', 'Оси координат', 'Красная линия X, синяя Z'],
+['axes', 'Оси координат', 'Красная линия X, зелёная Y'],
 ['bbox', 'Рамка выделения', 'Габаритный бокс выбранного объекта'],
 ]) {
 ovRows[key] = switchRow(label, { value: s.overlays[key], onChange: (v) => { s.overlays[key] = v; app.display.apply(); app.viewport.updateSelectionBox(); save(); } }, hint);
@@ -84,7 +84,7 @@ const legend = h(
 ['Вращение', 'СКМ или Alt + ЛКМ'],
 ['Сдвиг', 'Shift + СКМ или ПКМ'],
 ['Масштаб', 'Колесо или Ctrl + СКМ'],
-['Виды', '1, 3, 7 и Ctrl для обратных'],
+['Виды', 'Num 1, 3, 7 и Ctrl для обратных'],
 ['Центр на точке', 'Двойной клик по модели'],
 ].map(([a, b]) => h('div', { class: 'help-row' }, h('span', {}, a), h('span', { class: 'help-keys' }, b)))
 );
@@ -99,15 +99,31 @@ const capSeg = segmented({ cls: 'seg-tight', options: [{ value: 0, label: 'Бе�
 const fps = switchRow('Показывать FPS', { value: s.render.fps, onChange: (v) => { s.render.fps = v; app.ui.refreshFps(); save(); } });
 const secPerf = section('Производительность', { key: 'v-perf', open: false }, autoQ.el, field('Лимит кадров', capSeg.el, { wide: true }), fps.el);
 root.append(secDisplay.el, secLight.el, secCamera.el, secNav.el, secSnap.el, secPerf.el);
+const FLAT_MODES = ['solid', 'normals'];
 const sync = () => {
 swButtons.forEach((x, k) => x.setAttribute('aria-checked', String(k === s.render.bg)));
 flat.set(s.flat);
+flat.el.hidden = !FLAT_MODES.includes(s.display);
 for (const k of Object.keys(ovRows)) ovRows[k].set(s.overlays[k]);
+tone.set(s.render.tone);
+exposure.set(s.render.exposure);
+env.set(s.render.env);
+head.set(s.render.headlight);
+fov.set(s.render.fov);
 ortho.set(app.nav.ortho);
+autoPersp.set(nav.autoPersp);
+for (const k of Object.keys(rows)) rows[k].set(nav[k]);
 snapOn.set(s.snap.on);
+snapMove.set(s.snap.move);
+snapRot.set(s.snap.rotate);
+snapScale.set(s.snap.scale);
+autoQ.set(s.render.autoQuality);
+capSeg.set(s.render.fpsCap);
+fps.set(s.render.fps);
 };
 app.bus.on('view', sync);
 app.bus.on('viewmode', () => ortho.set(app.nav.ortho));
 app.bus.on('tool', () => snapOn.set(s.snap.on));
+sync();
 return { sync };
 }

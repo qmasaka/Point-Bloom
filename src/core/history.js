@@ -4,20 +4,41 @@ export class History {
 		this.undoStack = [];
 		this.redoStack = [];
 		this.limit = 200;
+		this.replaying = false;
+	}
+
+	replay(fn) {
+		const was = this.replaying;
+		this.replaying = true;
+		try {
+			fn();
+		} finally {
+			this.replaying = was;
+		}
 	}
 
 	push(cmd, execute = false) {
-		if (execute) cmd.redo();
+		if (this.replaying) {
+			if (execute) cmd.redo();
+			return;
+		}
+		if (execute) this.replay(() => cmd.redo());
 		this.undoStack.push(cmd);
 		if (this.undoStack.length > this.limit) this.undoStack.shift();
 		this.redoStack.length = 0;
 		this.emit();
 	}
 
+	mergeTarget(match, ms = 900) {
+		if (this.replaying || this.redoStack.length) return null;
+		const top = this.undoStack[this.undoStack.length - 1];
+		return top && performance.now() - top.t < ms && match(top) ? top : null;
+	}
+
 	undo() {
 		const c = this.undoStack.pop();
 		if (!c) return null;
-		c.undo();
+		this.replay(() => c.undo());
 		this.redoStack.push(c);
 		this.emit();
 		return c;
@@ -26,7 +47,7 @@ export class History {
 	redo() {
 		const c = this.redoStack.pop();
 		if (!c) return null;
-		c.redo();
+		this.replay(() => c.redo());
 		this.undoStack.push(c);
 		this.emit();
 		return c;

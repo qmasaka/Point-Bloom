@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
-import { insideSegment, mediaBounds, seededRandom } from './material-volume.js';
+import { insideSegment, seededRandom } from './material-volume.js';
 const TAU = Math.PI * 2;
 const MIX = new THREE.Color();
 const PIXEL = new THREE.Color();
@@ -30,25 +30,30 @@ const FLOW_SPEED = 0.17;
 export const GROW_TIME = 9;
 const HOLD_TIME = 4;
 const FADE_TIME = 2.5;
-export function growthCycle(now, started, speed, repeat) {
-const elapsed = Math.max(0, now - started) * speed;
+export function growthCycle(elapsed, repeat) {
 const grow = GROW_TIME;
 if (repeat !== 'loop') return { reveal: Math.min(1.2, elapsed / grow), fade: 1 };
 const u = elapsed % (grow + HOLD_TIME + FADE_TIME);
 const out = (u - grow - HOLD_TIME) / FADE_TIME;
-return { reveal: Math.min(1.2, u / grow), fade: 1 - Math.min(1, Math.max(0, out)) ** 2 };
+const f = clamp(out, 0, 1);
+return { reveal: Math.min(1.2, u / grow), fade: 1 - f * f * (3 - 2 * f) };
 }
-const PULSE_PERIOD = 1 / 30;
+const PULSE_PERIOD = 1 / 60;
 const PULSE_TABLE = Float32Array.from({ length: 256 }, (_, i) => Math.exp(-(i / 255) * 7));
-export function pulseMaterial(part, now, strength, speed, cycle, video) {
+export function pulseMaterial(part, now, { pulse: strength = 0.7, glow: brightness = 1, repeat = 'loop' }, video) {
 if (!part?.flow) return;
 const refresh = !!video && part.videoVersion !== video.version;
-if (!refresh && part.lastPulse !== undefined && now - part.lastPulse < PULSE_PERIOD) return;
+const changed = part.strength !== strength || part.brightness !== brightness || part.repeat !== repeat;
+if (!refresh && !changed && part.lastPulse !== undefined && now - part.lastPulse < PULSE_PERIOD - 0.001) return;
 part.lastPulse = now;
+part.strength = strength;
+part.brightness = brightness;
+part.repeat = repeat;
+const cycle = growthCycle(part.elapsed, repeat);
 if (refresh) part.videoVersion = video.version;
 const reach = 1.6 * strength;
 const floor = 1 - strength * 0.55;
-const travel = now * speed * FLOW_SPEED;
+const travel = part.elapsed * FLOW_SPEED;
 for (const [kind, flow] of Object.entries(part.flow)) {
 const base = part.base[kind];
 const object = part.parts[kind];
@@ -76,10 +81,10 @@ for (let i = 0; i < count; i++) {
 const j = i * 4;
 let d = flow[j + 1] + travel - flow[j];
 d -= Math.floor(d);
-let k = floor + reach * PULSE_TABLE[(d * 255) | 0];
+let k = (floor + reach * PULSE_TABLE[(d * 255) | 0]) * brightness;
 if (cycle) {
 const age = cycle.reveal - flow[j + 2];
-k = age <= 0 ? 0 : (k + 2.2 * (age < 0.3 ? Math.exp(-age * 26) : 0)) * Math.min(1, age * 14) * cycle.fade;
+k = age <= 0 ? 0 : (k + 2.2 * brightness * (age < 0.3 ? Math.exp(-age * 26) : 0)) * Math.min(1, age * 14) * cycle.fade;
 }
 const o = i * 3;
 const r = base[o] * k, g = base[o + 1] * k, b = base[o + 2] * k;
@@ -138,6 +143,37 @@ PIXEL.setRGB(feed.rgba[k] / 255, feed.rgba[k + 1] / 255, feed.rgba[k + 2] / 255,
 return color.lerp(PIXEL.multiplyScalar(layer.bright).addScalar(0.012), layer.mix * 0.91);
 };
 }
+const distanceSq = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+class PointGrid {
+constructor(min, max, cell) {
+this.min = min;
+this.cell = cell;
+this.size = max.map((v, k) => Math.max(1, Math.floor((v - min[k]) / cell) + 1));
+this.cells = new Map();
+}
+_at(p, k) {
+return clamp(Math.floor((p[k] - this.min[k]) / this.cell), 0, this.size[k] - 1);
+}
+add(p, value) {
+const id = (this._at(p, 2) * this.size[1] + this._at(p, 1)) * this.size[0] + this._at(p, 0);
+const list = this.cells.get(id);
+if (list) list.push(value);
+else this.cells.set(id, [value]);
+}
+near(p, visit) {
+const [w, h, d] = this.size;
+const x = this._at(p, 0), y = this._at(p, 1), z = this._at(p, 2);
+for (let cz = Math.max(0, z - 1); cz <= Math.min(d - 1, z + 1); cz++) {
+for (let cy = Math.max(0, y - 1); cy <= Math.min(h - 1, y + 1); cy++) {
+for (let cx = Math.max(0, x - 1); cx <= Math.min(w - 1, x + 1); cx++) {
+const list = this.cells.get((cz * h + cy) * w + cx);
+if (list) for (const value of list) if (visit(value)) return true;
+}
+}
+}
+return false;
+}
+}
 export function drawInners(draw, volume, layer, palette, removed, screen) {
 const random = seededRandom(0x517e51);
 const { min, max, inside } = volume;
@@ -158,7 +194,7 @@ strands: Math.round(layer.strands ?? 3),
 twist: layer.twist ?? 2,
 spread: layer.spread ?? 0.85,
 prune: layer.prune ?? 0.5,
-glow: (layer.glow ?? 1) * (layer.tone === 'video' ? 1.8 : 1),
+glow: layer.tone === 'video' ? 1.8 : 1,
 hue: layer.hue ?? 0,
 tone: layer.tone ?? 'grow',
 };
@@ -203,17 +239,25 @@ if (!attractors.length) return;
 const reach = space * (0.09 + o.reach * 0.2 + (1 - complexity) * 0.04);
 const kill = space * 0.03;
 const bite = space * 0.017;
-const cell = reach;
-const key = (x, y, z) => x + ',' + y + ',' + z;
-const grid = new Map();
+const gap = bite * 0.6;
+const hunters = new PointGrid(min, max, reach);
+const branches = new PointGrid(min, max, gap);
+attractors.forEach(({ p }, i) => hunters.add(p, i));
+const nearest = new Int32Array(attractors.length).fill(-1);
+const nearestSq = new Float64Array(attractors.length).fill(reach * reach);
 const nodes = [];
 const addNode = (p, parent, iteration) => {
 const index = nodes.length;
 nodes.push({ p, parent, iteration, weight: 1, leaf: true });
 if (parent >= 0) nodes[parent].leaf = false;
-const k = key(Math.floor(p[0] / cell), Math.floor(p[1] / cell), Math.floor(p[2] / cell));
-if (!grid.has(k)) grid.set(k, []);
-grid.get(k).push(index);
+branches.add(p, index);
+hunters.near(p, (i) => {
+const d = distanceSq(attractors[i].p, p);
+if (d < nearestSq[i]) {
+nearestSq[i] = d;
+nearest[i] = index;
+}
+});
 return index;
 };
 const roots = o.roots;
@@ -231,35 +275,23 @@ let used = 0;
 for (let round = 1; round <= rounds && nodes.length < limit; round++) {
 const pulls = new Map();
 let any = false;
-for (const attractor of attractors) {
-if (!attractor.alive) continue;
-const [x, y, z] = attractor.p;
-const cx = Math.floor(x / cell), cy = Math.floor(y / cell), cz = Math.floor(z / cell);
-let nearest = -1, best = reach;
-for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
-const list = grid.get(key(cx + dx, cy + dy, cz + dz));
-if (!list) continue;
-for (const n of list) {
-const q = nodes[n].p;
-const d = Math.hypot(q[0] - x, q[1] - y, q[2] - z);
-if (d < best) {
-best = d;
-nearest = n;
-}
-}
-}
-if (nearest < 0) continue;
+for (let i = 0; i < attractors.length; i++) {
+const attractor = attractors[i];
+const n = nearest[i];
+if (!attractor.alive || n < 0) continue;
+const best = Math.sqrt(nearestSq[i]);
 if (best < kill) {
 attractor.alive = false;
 continue;
 }
 any = true;
-const q = nodes[nearest].p;
-const pull = pulls.get(nearest) || [0, 0, 0];
+const [x, y, z] = attractor.p;
+const q = nodes[n].p;
+let pull = pulls.get(n);
+if (!pull) pulls.set(n, (pull = [0, 0, 0]));
 pull[0] += (x - q[0]) / best;
 pull[1] += (y - q[1]) / best;
 pull[2] += (z - q[2]) / best;
-pulls.set(nearest, pull);
 }
 if (!any) break;
 used = round;
@@ -270,26 +302,13 @@ const q = nodes[n].p;
 const jitter = (random() - 0.5) * 0.35;
 const b = vertex(q[0] + (pull[0] / m + jitter) * bite, q[1] + (pull[1] / m + jitter) * bite, q[2] + (pull[2] / m - jitter) * bite);
 if (!insideSegment(open, q, b)) continue;
-const bx = Math.floor(b[0] / cell), by = Math.floor(b[1] / cell), bz = Math.floor(b[2] / cell);
-let crowded = false;
-for (let dx = -1; dx <= 1 && !crowded; dx++) for (let dy = -1; dy <= 1 && !crowded; dy++) for (let dz = -1; dz <= 1 && !crowded; dz++) {
-const list = grid.get(key(bx + dx, by + dy, bz + dz));
-if (!list) continue;
-for (const o of list) {
-if (o === n) continue;
-const w = nodes[o].p;
-if (Math.hypot(w[0] - b[0], w[1] - b[1], w[2] - b[2]) < bite * 0.6) {
-crowded = true;
-break;
-}
-}
-}
-if (crowded) continue;
+if (branches.near(b, (k) => k !== n && distanceSq(nodes[k].p, b) < gap * gap)) continue;
 addNode(b, n, round);
 }
 }
 for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i].parent >= 0) nodes[nodes[i].parent].weight += nodes[i].weight;
-const heaviest = Math.max(...nodes.map((n) => n.weight));
+let heaviest = 1;
+for (let i = 0; i < nodes.length; i++) if (nodes[i].weight > heaviest) heaviest = nodes[i].weight;
 const total = Math.max(1, used);
 let tips = 0;
 for (const node of nodes) {
@@ -314,21 +333,41 @@ glow(node.p, tone, 0.8 + random() * 0.6, 0, birth);
 const growNetwork = () => {
 const count = Math.round(90 + layer.density * 520);
 const separation = space * 0.62 / Math.cbrt(count);
+const sep2 = separation * separation;
+const sepGrid = new PointGrid(min, max, separation);
 const points = [];
 for (let attempt = 0; attempt < count * 14 && points.length < count; attempt++) {
 const p = place();
 if (!p) continue;
-if (points.every((q) => Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) > separation)) points.push(p);
+if (!sepGrid.near(p, (j) => distanceSq(points[j], p) <= sep2)) {
+const idx = points.length;
+points.push(p);
+sepGrid.add(p, idx);
+}
 }
 if (points.length < 2) return;
 const neighbours = o.links;
 const reachMax = separation * 3.6;
+const reach2 = reachMax * reachMax;
+const nearGrid = new PointGrid(min, max, reachMax);
+for (let i = 0; i < points.length; i++) nearGrid.add(points[i], i);
 const edges = new Map();
 const adjacent = points.map(() => []);
-points.forEach((p, i) => {
-const order = points.map((q, j) => [Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]), j]).filter(([d, j]) => j !== i && d < reachMax).sort((a, b) => a[0] - b[0]).slice(0, neighbours);
-for (const [, j] of order) {
-const a = Math.min(i, j), b = Math.max(i, j);
+const cands = [];
+for (let i = 0; i < points.length; i++) {
+const p = points[i];
+cands.length = 0;
+nearGrid.near(p, (j) => {
+if (j === i) return false;
+const d2 = distanceSq(points[j], p);
+if (d2 < reach2) cands.push([d2, j]);
+return false;
+});
+cands.sort((a, b) => a[0] - b[0]);
+const lim = Math.min(neighbours, cands.length);
+for (let ci = 0; ci < lim; ci++) {
+const j = cands[ci][1];
+const a = i < j ? i : j, b = i < j ? j : i;
 const id = a * 100000 + b;
 if (edges.has(id)) continue;
 let clear = true;
@@ -341,19 +380,21 @@ edges.set(id, [a, b]);
 adjacent[a].push(b);
 adjacent[b].push(a);
 }
-});
+}
 const depth = new Array(points.length).fill(-1);
 let farthest = 1;
 const queue = [];
 const visit = (start, offset) => {
 depth[start] = offset;
+queue.length = 0;
 queue.push(start);
-while (queue.length) {
-const n = queue.shift();
+let head = 0;
+while (head < queue.length) {
+const n = queue[head++];
 for (const m of adjacent[n]) {
 if (depth[m] >= 0) continue;
 depth[m] = depth[n] + 1;
-farthest = Math.max(farthest, depth[m]);
+if (depth[m] > farthest) farthest = depth[m];
 queue.push(m);
 }
 }
@@ -365,7 +406,6 @@ const tones = points.map(() => random());
 const nodeLight = 0.35 + o.tips * 1.1;
 const bow = 0.04 + o.bow * 0.5;
 for (const [a, b] of edges.values()) {
-const p = points[a], q = points[b];
 const [first, second] = depth[a] <= depth[b] ? [a, b] : [b, a];
 const from = points[first], to = points[second];
 const length = Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
@@ -407,17 +447,15 @@ const on = open(min[0] + (x - 0.5) * cell, min[1] + (y - 0.5) * cell, min[2] + (
 solid[at(x, y, z)] = on ? 1 : 0;
 dist[at(x, y, z)] = on ? 1e9 : 0;
 }
-const ox = [], oy = [], oz = [], ow = [], ob = [];
+const planeStep = nx * ny;
+const step = [], ow = [], ob = [];
 for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
 if (!dx && !dy && !dz) continue;
-ox.push(dx);
-oy.push(dy);
-oz.push(dz);
+step.push(dx + nx * dy + planeStep * dz);
 ow.push(Math.hypot(dx, dy, dz));
 ob.push(dz < 0 || (dz === 0 && (dy < 0 || (dy === 0 && dx < 0))));
 }
-const neighbourCount = ox.length;
-const planeStep = nx * ny;
+const neighbourCount = step.length;
 for (const forward of [true, false]) {
 for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
 const x = forward ? i : nx - 1 - i, y = forward ? j : ny - 1 - j, z = forward ? k : nz - 1 - k;
@@ -426,9 +464,7 @@ if (!solid[here]) continue;
 let best = dist[here];
 for (let n = 0; n < neighbourCount; n++) {
 if (ob[n] !== forward) continue;
-const X = x + ox[n], Y = y + oy[n], Z = z + oz[n];
-if (X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) continue;
-const value = dist[X + nx * Y + planeStep * Z] + ow[n];
+const value = dist[here + step[n]] + ow[n];
 if (value < best) best = value;
 }
 dist[here] = best;
@@ -493,12 +529,9 @@ while (keys.length) {
 const key = keys[0];
 const v = pop();
 if (key > cost[v]) continue;
-const x = v % nx, y = Math.floor(v / nx) % ny, z = Math.floor(v / (nx * ny));
 for (let q = 0; q < neighbourCount; q++) {
-const X = x + ox[q], Y = y + oy[q], Z = z + oz[q];
-if (X < 0 || Y < 0 || Z < 0 || X >= nx || Y >= ny || Z >= nz) continue;
-const n = X + nx * Y + planeStep * Z;
-if (!solid[n]) continue;
+const n = v + step[q];
+if (!solid[n] || cost[n] <= key) continue;
 const w = ow[q];
 const middle = (dist[v] + dist[n]) * 0.5;
 const next = key + w * (1 + 30 * Math.max(0, 1 - middle / thickest) ** 6);

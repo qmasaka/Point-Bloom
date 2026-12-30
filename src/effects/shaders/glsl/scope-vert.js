@@ -23,6 +23,26 @@ varying float vA;
 varying float vSide;
 ` + common + `
 void main() {
+	bool rv = uScope.y > 1.5;
+	float cm = rv ? uScope.y - 2.0 : uScope.y;
+	float sp = rv ? 1.0 - aSeg : aSeg;
+	if (uScopeP.w > 1.5) sp = fract(sp * uScopeP.w);
+	float age = uScope.z - sp;
+	if (aSeg < 0.0 || age < 0.0 || sp < uScopeP.z) {
+		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+		vA = 0.0;
+		vC = vec3(0.0);
+		vSide = 0.0;
+		return;
+	}
+	float lit = (cm < 0.5 ? 1.0 : exp(-age * 4.0 / max(uScope.w, 0.02))) * uScopeP.y;
+	vA = lit * uScope.x * min(1.0, uScope.x * 2.0) * uScopeLB;
+	if (vA < 0.002) {
+		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+		vC = vec3(0.0);
+		vSide = 0.0;
+		return;
+	}
 	vec3 bA, bB;
 	float mA, mB;
 	gDepth = aDepth;
@@ -30,18 +50,15 @@ void main() {
 	vec3 pA = fxDisplace(aOrigin, aTarget, aIdx, bA, mA);
 	gDepth = aDepthB;
 	vec3 pB = fxDisplace(aOriginB, aTargetB, aIdxB, bB, mB);
-	bool rv = uScope.y > 1.5;
-	float cm = rv ? uScope.y - 2.0 : uScope.y;
-	float sp = rv ? 1.0 - aSeg : aSeg;
-	if (uScopeP.w > 1.5) sp = fract(sp * uScopeP.w);
-	float age = uScope.z - sp;
-	float lit = age < 0.0 || aSeg < 0.0 ? 0.0 : (cm < 0.5 ? 1.0 : exp(-age * 4.0 / max(uScope.w, 0.02))) * uScopeP.y;
-	vA = lit * step(uScopeP.z, sp) * uScope.x * min(1.0, uScope.x * 2.0) * uScopeLB;
-	vC = uScopeC * (1.0 + exp(-max(age, 0.0) * 45.0) * uScopeQ.z * 2.0);
+	vC = uScopeC * (1.0 + exp(-age * 45.0) * uScopeQ.z * 2.0);
 	vSide = aSide;
 	mat4 mvp = projectionMatrix * modelViewMatrix;
 	vec4 cA = mvp * vec4(pA, 1.0);
 	vec4 cB = mvp * vec4(pB, 1.0);
+	if (cA.w < 0.02 || cB.w < 0.02) {
+		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+		return;
+	}
 	vec2 sA = cA.xy / cA.w;
 	vec2 sB = cB.xy / cB.w;
 	vec2 dir = (sB - sA) * vec2(uRes.x / uRes.y, 1.0);

@@ -130,6 +130,7 @@ t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
 return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 }
+const plainFloats = (attr, size) => (attr && !attr.isInterleavedBufferAttribute && attr.itemSize === size && attr.array instanceof Float32Array ? attr.array : null);
 export async function sampleSurface(entries, count, { seed = 1337, onProgress, anim = false, rigid = false } = {}) {
 const rng = mulberry32(seed);
 const parts = [];
@@ -144,26 +145,31 @@ const T = Math.floor((idx ? idx.count : pos.count) / 3);
 if (T === 0) continue;
 const e = mesh.matrixWorld.elements;
 const wp = new Float32Array(pos.count * 3);
+const posArr = plainFloats(pos, 3);
 for (let i = 0; i < pos.count; i++) {
-const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+const x = posArr ? posArr[i * 3] : pos.getX(i);
+const y = posArr ? posArr[i * 3 + 1] : pos.getY(i);
+const z = posArr ? posArr[i * 3 + 2] : pos.getZ(i);
 wp[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
 wp[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
 wp[i * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
 }
-const tri = (t, k) => (idx ? idx.getX(t * 3 + k) : t * 3 + k);
+const idxArr = idx && !idx.isInterleavedBufferAttribute ? idx.array : null;
+const tri = idxArr ? (t, k) => idxArr[t * 3 + k] : idx ? (t, k) => idx.getX(t * 3 + k) : (t, k) => t * 3 + k;
 const cum = new Float64Array(T);
 let acc = 0;
 for (let t = 0; t < T; t++) {
 const a = tri(t, 0) * 3, b = tri(t, 1) * 3, c = tri(t, 2) * 3;
 const ux = wp[b] - wp[a], uy = wp[b + 1] - wp[a + 1], uz = wp[b + 2] - wp[a + 2];
 const vx = wp[c] - wp[a], vy = wp[c + 1] - wp[a + 1], vz = wp[c + 2] - wp[a + 2];
-acc += 0.5 * Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+const cx0 = uy * vz - uz * vy, cy0 = uz * vx - ux * vz, cz0 = ux * vy - uy * vx;
+acc += 0.5 * Math.sqrt(cx0 * cx0 + cy0 * cy0 + cz0 * cz0);
 cum[t] = acc;
 }
 if (acc <= 0) continue;
 let triMat = null;
 if (g.groups.length) {
-triMat = new Uint8Array(T);
+triMat = new Uint16Array(T);
 for (const grp of g.groups) {
 const t0 = Math.floor(grp.start / 3);
 const t1 = Math.min(T, Math.floor((grp.start + grp.count) / 3));
@@ -184,12 +190,16 @@ remaining -= p.n;
 const positions = new Float32Array(count * 3);
 const colors = new Float32Array(count * 3);
 const normals = new Float32Array(count * 3);
-const A_ = anim ? { parts: parts.map((q) => ({ mesh: q.mesh, skinned: q.skinned })), part: new Uint8Array(count), bp: new Float32Array(count * 3), bi: new Uint16Array(count * 4), bw: new Float32Array(count * 4), bn: new Float32Array(count * 3) } : null;
+const A_ = anim ? { parts: parts.map((q) => ({ mesh: q.mesh, skinned: q.skinned })), part: new Uint16Array(count), bp: new Float32Array(count * 3), bi: new Uint16Array(count * 4), bw: new Float32Array(count * 4), bn: new Float32Array(count * 3) } : null;
 let w = 0;
 const vc = [1, 1, 1];
 const tmpC = [0, 0, 0];
 for (const p of parts) {
 const { wp, tri, cum, T, uv, nrm, vcol, nm } = p;
+const nrmArr = plainFloats(nrm, 3);
+const uvArr = plainFloats(uv, 2);
+const pa = p.g.attributes.position;
+const paArr = plainFloats(pa, 3);
 for (let s = 0; s < p.n; s++, w++) {
 const r = rng() * p.area;
 let lo = 0, hi = T - 1;
@@ -210,9 +220,9 @@ positions[o + 1] = A * wp[a + 1] + B * wp[b + 1] + C * wp[c + 1];
 positions[o + 2] = A * wp[a + 2] + B * wp[b + 2] + C * wp[c + 2];
 let nx, ny, nz;
 if (nrm) {
-const lx = A * nrm.getX(i0) + B * nrm.getX(i1) + C * nrm.getX(i2);
-const ly = A * nrm.getY(i0) + B * nrm.getY(i1) + C * nrm.getY(i2);
-const lz = A * nrm.getZ(i0) + B * nrm.getZ(i1) + C * nrm.getZ(i2);
+const lx = nrmArr ? A * nrmArr[a] + B * nrmArr[b] + C * nrmArr[c] : A * nrm.getX(i0) + B * nrm.getX(i1) + C * nrm.getX(i2);
+const ly = nrmArr ? A * nrmArr[a + 1] + B * nrmArr[b + 1] + C * nrmArr[c + 1] : A * nrm.getY(i0) + B * nrm.getY(i1) + C * nrm.getY(i2);
+const lz = nrmArr ? A * nrmArr[a + 2] + B * nrmArr[b + 2] + C * nrmArr[c + 2] : A * nrm.getZ(i0) + B * nrm.getZ(i1) + C * nrm.getZ(i2);
 nx = nm[0] * lx + nm[3] * ly + nm[6] * lz;
 ny = nm[1] * lx + nm[4] * ly + nm[7] * lz;
 nz = nm[2] * lx + nm[5] * ly + nm[8] * lz;
@@ -221,23 +231,24 @@ const ux = wp[b] - wp[a], uy = wp[b + 1] - wp[a + 1], uz = wp[b + 2] - wp[a + 2]
 const vx = wp[c] - wp[a], vy = wp[c + 1] - wp[a + 1], vz = wp[c + 2] - wp[a + 2];
 nx = uy * vz - uz * vy; ny = uz * vx - ux * vz; nz = ux * vy - uy * vx;
 }
-const nl = Math.hypot(nx, ny, nz) || 1;
+const nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
 normals[o] = nx / nl; normals[o + 1] = ny / nl; normals[o + 2] = nz / nl;
-const u = uv ? A * uv.getX(i0) + B * uv.getX(i1) + C * uv.getX(i2) : 0;
-const v = uv ? A * uv.getY(i0) + B * uv.getY(i1) + C * uv.getY(i2) : 0;
+const u = uv ? (uvArr ? A * uvArr[i0 * 2] + B * uvArr[i1 * 2] + C * uvArr[i2 * 2] : A * uv.getX(i0) + B * uv.getX(i1) + C * uv.getX(i2)) : 0;
+const v = uv ? (uvArr ? A * uvArr[i0 * 2 + 1] + B * uvArr[i1 * 2 + 1] + C * uvArr[i2 * 2 + 1] : A * uv.getY(i0) + B * uv.getY(i1) + C * uv.getY(i2)) : 0;
 if (vcol) {
 vc[0] = A * vcol.getX(i0) + B * vcol.getX(i1) + C * vcol.getX(i2);
 vc[1] = A * vcol.getY(i0) + B * vcol.getY(i1) + C * vcol.getY(i2);
 vc[2] = A * vcol.getZ(i0) + B * vcol.getZ(i1) + C * vcol.getZ(i2);
 }
 if (A_) {
-const pa = p.g.attributes.position;
-const lx = A * pa.getX(i0) + B * pa.getX(i1) + C * pa.getX(i2);
-const ly = A * pa.getY(i0) + B * pa.getY(i1) + C * pa.getY(i2);
-const lz = A * pa.getZ(i0) + B * pa.getZ(i1) + C * pa.getZ(i2);
+const lx = paArr ? A * paArr[a] + B * paArr[b] + C * paArr[c] : A * pa.getX(i0) + B * pa.getX(i1) + C * pa.getX(i2);
+const ly = paArr ? A * paArr[a + 1] + B * paArr[b + 1] + C * paArr[c + 1] : A * pa.getY(i0) + B * pa.getY(i1) + C * pa.getY(i2);
+const lz = paArr ? A * paArr[a + 2] + B * paArr[b + 2] + C * paArr[c + 2] : A * pa.getZ(i0) + B * pa.getZ(i1) + C * pa.getZ(i2);
 A_.part[w] = p.pi;
 if (nrm) {
-const nx0 = A * nrm.getX(i0) + B * nrm.getX(i1) + C * nrm.getX(i2), ny0 = A * nrm.getY(i0) + B * nrm.getY(i1) + C * nrm.getY(i2), nz0 = A * nrm.getZ(i0) + B * nrm.getZ(i1) + C * nrm.getZ(i2);
+const nx0 = nrmArr ? A * nrmArr[a] + B * nrmArr[b] + C * nrmArr[c] : A * nrm.getX(i0) + B * nrm.getX(i1) + C * nrm.getX(i2);
+const ny0 = nrmArr ? A * nrmArr[a + 1] + B * nrmArr[b + 1] + C * nrmArr[c + 1] : A * nrm.getY(i0) + B * nrm.getY(i1) + C * nrm.getY(i2);
+const nz0 = nrmArr ? A * nrmArr[a + 2] + B * nrmArr[b + 2] + C * nrmArr[c + 2] : A * nrm.getZ(i0) + B * nrm.getZ(i1) + C * nrm.getZ(i2);
 let bx = nx0, by = ny0, bz = nz0;
 if (p.skinned) {
 const be0 = p.mesh.bindMatrix.elements;
@@ -245,7 +256,7 @@ bx = be0[0] * nx0 + be0[4] * ny0 + be0[8] * nz0;
 by = be0[1] * nx0 + be0[5] * ny0 + be0[9] * nz0;
 bz = be0[2] * nx0 + be0[6] * ny0 + be0[10] * nz0;
 }
-const bl = Math.hypot(bx, by, bz) || 1;
+const bl = Math.sqrt(bx * bx + by * by + bz * bz) || 1;
 A_.bn[o] = bx / bl; A_.bn[o + 1] = by / bl; A_.bn[o + 2] = bz / bl;
 }
 if (p.skinned) {
@@ -310,7 +321,7 @@ if (anim) {
 const skinned = !!(mesh.isSkinnedMesh && g.attributes.skinIndex && mesh.skeleton);
 const pi = animParts.length;
 animParts.push({ mesh, skinned });
-const part = new Uint8Array(n).fill(pi), bp = new Float32Array(n * 3), bi = new Uint16Array(n * 4), bw = new Float32Array(n * 4), bn = new Float32Array(n * 3);
+const part = new Uint16Array(n).fill(pi), bp = new Float32Array(n * 3), bi = new Uint16Array(n * 4), bw = new Float32Array(n * 4), bn = new Float32Array(n * 3);
 const be = skinned ? mesh.bindMatrix.elements : null;
 const si = g.attributes.skinIndex, sw = g.attributes.skinWeight;
 for (let i = 0; i < n; i++) {
@@ -352,7 +363,7 @@ return out;
 };
 const out = { positions: cat(P), colors: cat(C), normals: cat(N), count: total };
 if (anim && animParts.some((q) => q.skinned)) {
-const part = new Uint8Array(total), bp = new Float32Array(total * 3), bi = new Uint16Array(total * 4), bw = new Float32Array(total * 4), bn = new Float32Array(total * 3);
+const part = new Uint16Array(total), bp = new Float32Array(total * 3), bi = new Uint16Array(total * 4), bw = new Float32Array(total * 4), bn = new Float32Array(total * 3);
 let o = 0;
 for (const a of AN) {
 part.set(a.part, o); bp.set(a.bp, o * 3); bi.set(a.bi, o * 4); bw.set(a.bw, o * 4); bn.set(a.bn, o * 3);

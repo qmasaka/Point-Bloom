@@ -242,12 +242,21 @@ export function dropSpecks(m, cols, rows, min) {
 			const i = stack[--top];
 			comp.push(i);
 			const c = i % cols;
-			const nb = [c > 0 ? i - 1 : -1, c < cols - 1 ? i + 1 : -1, i >= cols ? i - cols : -1, i + cols < m.length ? i + cols : -1];
-			for (const j of nb) {
-				if (j >= 0 && m[j] && !seen[j]) {
-					seen[j] = 1;
-					stack[top++] = j;
-				}
+			if (c > 0 && m[i - 1] && !seen[i - 1]) {
+				seen[i - 1] = 1;
+				stack[top++] = i - 1;
+			}
+			if (c < cols - 1 && m[i + 1] && !seen[i + 1]) {
+				seen[i + 1] = 1;
+				stack[top++] = i + 1;
+			}
+			if (i >= cols && m[i - cols] && !seen[i - cols]) {
+				seen[i - cols] = 1;
+				stack[top++] = i - cols;
+			}
+			if (i + cols < m.length && m[i + cols] && !seen[i + cols]) {
+				seen[i + cols] = 1;
+				stack[top++] = i + cols;
 			}
 		}
 		if (comp.length < min) for (const i of comp) m[i] = 0;

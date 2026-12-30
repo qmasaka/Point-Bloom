@@ -22,17 +22,26 @@ this.stream = null;
 this._timer = null;
 }
 async start() {
-if (this.running) return;
+if (this.running || this._startRequest) return;
+const request = this._startRequest = {};
 try {
-this.stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: 'user' } });
-this.video.srcObject = this.stream;
+const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: 'user' } });
+if (this._startRequest !== request) {
+stream.getTracks().forEach((t) => t.stop());
+return;
+}
+this.stream = this.video.srcObject = stream;
 await this.video.play();
+if (this._startRequest !== request) return;
 this.running = true;
 this.bg = null;
 this._tick();
 } catch (err) {
+if (this._startRequest !== request) return;
 this.stop();
 throw err;
+} finally {
+if (this._startRequest === request) this._startRequest = null;
 }
 }
 _tick() {
@@ -108,6 +117,7 @@ c.stroke();
 }
 }
 stop() {
+this._startRequest = null;
 this.running = false;
 clearTimeout(this._timer);
 if (this.stream) {

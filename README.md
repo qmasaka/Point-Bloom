@@ -79,18 +79,21 @@ All frames were made in the app itself on the demo model from `samples/`.
 
 The idea comes from TouchDesigner POPs: a chain of independent operators over a point cloud. Every effect has its own settings and its own sound reaction (bass, mid, high, beat; smooth or threshold).
 
+Hold `Shift` while dragging an effect slider for finer adjustments. Double-click the slider or focus it and press `Enter` to type a value. Press `Enter` to apply it or `Escape` to cancel.
+
 | Group | Effects |
 |---|---|
 | **Video** | Depth volume, Pixel sort, Storyboard, Motion trail, Slit-scan, Color split, Motion relief |
-| **Motion** | Swirls and flow, Gravity, Deform |
+| **Generative** | Attractor, Ferrofluid, Slime mold, Octree, Foam, Streamer, Rutt-Etra, Discharges, Raster, Liquid trail |
+| **Motion** | Swirls and flow, Gravity |
 | **Sound and rhythm** | Spectrum, Waves, Blast, Beat growth, Sound sand (Chladni figures), Oscilloscope |
 | **Destruction** | Decay (all at once, or crumbling to the music into pieces that fall to the floor), Take apart, Dissolve |
 | **Digital** | Voxels, Glitch, Datamosh |
 | **Graphics** | Shadow on the wall, Slice, Time trails, Echo, Tracking frames |
 | **Control** | Cursor, Brush (watercolor on the shape), Hands (camera) |
-| **Experiments** | Hyperspace, Screen, Inners (growing branches, a neural network, a skeleton), Absorption, Pattern (colonies growing over the surface), Parallax (a different look of the shape from each side). Scars is a brush, Phase is a morph transition, and Fractal is in the Lab. |
+| **Experiments** | Hyperspace, Screen, Inners (growing branches, a neural network, a skeleton), Absorption, Pattern (colonies growing over the surface). Scars is a brush, Phase is a morph transition, and Fractal is in the Lab. |
 
-See the [experiments guide](docs/EXPERIMENTS.md) for controls and implementation details (in Russian).
+See the [experiments guide](docs/EXPERIMENTS.md) and the [generative effects guide](docs/GENERATIVE.md) for controls and implementation details (in Russian).
 
 #### Morphing
 

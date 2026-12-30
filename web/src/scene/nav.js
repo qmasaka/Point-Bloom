@@ -11,7 +11,6 @@ bottom: { yaw: 0, pitch: HALF_PI, label: 'Снизу' },
 };
 const easeOut = (t) => 1 - Math.pow(1 - t, 3);
 const tmpV = new THREE.Vector3();
-const tmpQ = new THREE.Quaternion();
 const qYaw = new THREE.Quaternion();
 const qPitch = new THREE.Quaternion();
 const qRoll = new THREE.Quaternion();
@@ -119,6 +118,7 @@ const TAU = Math.PI * 2;
 const dyaw = ((((dest.yaw - from.yaw + Math.PI) % TAU) + TAU) % TAU) - Math.PI;
 dest.yaw = from.yaw + dyaw;
 if (ms <= 0) {
+this.tween = null;
 this.target.copy(dest.target);
 this.yaw = dest.yaw;
 this.pitch = dest.pitch;
@@ -137,7 +137,9 @@ const e = easeOut(t);
 this.target.lerpVectors(tw.from.target, tw.to.target, e);
 this.yaw = tw.from.yaw + (tw.to.yaw - tw.from.yaw) * e;
 this.pitch = tw.from.pitch + (tw.to.pitch - tw.from.pitch) * e;
-this.distance = Math.exp(Math.log(tw.from.distance) + (Math.log(tw.to.distance) - Math.log(tw.from.distance)) * e);
+const dFrom = Math.max(tw.from.distance, 1e-7);
+const dTo = Math.max(tw.to.distance, 1e-7);
+this.distance = Math.exp(Math.log(dFrom) + (Math.log(dTo) - Math.log(dFrom)) * e);
 this.applyCamera();
 if (t >= 1) this.tween = null;
 return true;
@@ -154,7 +156,7 @@ this.app.bus.emit('viewmode');
 resetView() {
 this.setOrtho(false);
 this.animateTo({ yaw: 0.7, pitch: -0.45 });
-this.frameAll(false);
+this.frameAll();
 }
 fitDistance(radius) {
 const half = THREE.MathUtils.degToRad(this.app.settings.render.fov) / 2;
@@ -214,25 +216,28 @@ this.applyCamera();
 zoom(factor, cx, cy) {
 this.cancelTween();
 const { min, max } = this.limits;
-const d0 = this.distance;
+const d0 = Math.max(this.distance, 1e-7);
 const d1 = clamp(d0 * factor, min, max);
 const k = d1 / d0;
 if (this.settings.zoomToCursor && cx !== undefined) {
 const rect = screenRect(this.dom);
+if (rect.width > 0 && rect.height > 0) {
 const nx = ((cx - rect.left) / rect.width) * 2 - 1;
 const ny = -(((cy - rect.top) / rect.height) * 2 - 1);
 const fov = THREE.MathUtils.degToRad(this.app.settings.render.fov);
 const halfH = d0 * Math.tan(fov / 2);
 const halfW = halfH * (rect.width / rect.height);
 const right = tmpV.set(1, 0, 0).applyQuaternion(this.q).multiplyScalar(nx * halfW);
-const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.q).multiplyScalar(ny * halfH);
+const up = (this._upTmp || (this._upTmp = new THREE.Vector3())).set(0, 1, 0).applyQuaternion(this.q).multiplyScalar(ny * halfH);
 this.target.addScaledVector(right.add(up), 1 - k);
+}
 }
 this.distance = d1;
 this.applyCamera();
 }
 orbitStep(dYaw, dPitch) {
-this.animateTo({ yaw: this.yaw + dYaw, pitch: clamp(this.pitch + dPitch, -HALF_PI, HALF_PI) }, 160);
+const from = this.tween ? this.tween.to : this;
+this.animateTo({ yaw: from.yaw + dYaw, pitch: clamp(from.pitch + dPitch, -HALF_PI, HALF_PI) }, 160);
 if (this.ortho && this.autoOrtho && this.settings.autoPersp) this.setOrtho(false);
 }
 axisView() {
@@ -340,9 +345,9 @@ try {
 this.dom.releasePointerCapture(e.pointerId);
 } catch (err) {
 }
+if (this.pointers.size === 0) this.vp.container.classList.remove('nav-orbit', 'nav-pan', 'nav-zoom');
 if (!d) return;
 if (this.pointers.size === 0) {
-this.vp.container.classList.remove('nav-orbit', 'nav-pan', 'nav-zoom');
 if ((d.mode === 'pending' || d.mode === 'click') && !d.moved && d.button === 0 && e.type === 'pointerup') {
 this.app.bus.emit('click', e);
 }

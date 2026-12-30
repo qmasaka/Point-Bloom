@@ -1,6 +1,8 @@
+import { generativeBody, generativeHead } from './generative.js';
 export const common = `
 precision highp float;
 uniform float uTime;
+uniform vec4 uMotionTime;
 uniform float uTOff;
 uniform float uMorph;
 uniform vec4 uMorphS;
@@ -27,6 +29,7 @@ float gScopeD = 0.0;
 uniform vec4 uScope, uScopeP, uScopeQ;
 uniform vec3 uScopeC;
 float gDepth = 0.5;
+float gVoxelLight = 1.0;
 
 float gMorphLT = 1.0;
 float gCrumbleLive = 0.0;
@@ -130,18 +133,52 @@ float snoise(vec3 v) {
 	return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
 }
 
-vec3 curlNoise(vec3 p) {
-	const float e = 0.08;
-	float n1 = snoise(p + vec3(e, 0.0, 0.0));
-	float n2 = snoise(p - vec3(e, 0.0, 0.0));
-	float n3 = snoise(p + vec3(0.0, e, 0.0));
-	float n4 = snoise(p - vec3(0.0, e, 0.0));
-	float n5 = snoise(p + vec3(0.0, 0.0, e));
-	float n6 = snoise(p - vec3(0.0, 0.0, e));
-	return normalize(vec3((n4 - n3) - (n6 - n5), (n6 - n5) - (n2 - n1), (n2 - n1) - (n4 - n3)) + 1e-5);
+vec3 curlNoise(vec3 v) {
+	const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+	const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+	vec3 i = floor(v + dot(v, C.yyy));
+	vec3 x0 = v - i + dot(i, C.xxx);
+	vec3 g = step(x0.yzx, x0.xyz);
+	vec3 l = 1.0 - g;
+	vec3 i1 = min(g.xyz, l.zxy);
+	vec3 i2 = max(g.xyz, l.zxy);
+	vec3 x1 = x0 - i1 + C.xxx;
+	vec3 x2 = x0 - i2 + C.yyy;
+	vec3 x3 = x0 - D.yyy;
+	i = mod289(i);
+	vec4 p = permute(permute(permute(i.z + vec4(0.0, i1.z, i2.z, 1.0)) + i.y + vec4(0.0, i1.y, i2.y, 1.0)) + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+	float n_ = 0.142857142857;
+	vec3 ns = n_ * D.wyz - D.xzx;
+	vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+	vec4 x_ = floor(j * ns.z);
+	vec4 y_ = floor(j - 7.0 * x_);
+	vec4 x = x_ * ns.x + ns.yyyy;
+	vec4 y = y_ * ns.x + ns.yyyy;
+	vec4 h = 1.0 - abs(x) - abs(y);
+	vec4 b0 = vec4(x.xy, y.xy);
+	vec4 b1 = vec4(x.zw, y.zw);
+	vec4 s0 = floor(b0) * 2.0 + 1.0;
+	vec4 s1 = floor(b1) * 2.0 + 1.0;
+	vec4 sh = -step(h, vec4(0.0));
+	vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+	vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+	vec3 p0 = vec3(a0.xy, h.x);
+	vec3 p1 = vec3(a0.zw, h.y);
+	vec3 p2 = vec3(a1.xy, h.z);
+	vec3 p3 = vec3(a1.zw, h.w);
+	vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+	p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+	vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+	vec4 m2 = m * m;
+	vec4 m3 = m2 * m;
+	vec4 m4 = m2 * m2;
+	vec4 px = vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+	vec3 gr = m4.x * p0 + m4.y * p1 + m4.z * p2 + m4.w * p3 - 8.0 * (m3.x * px.x * x0 + m3.y * px.y * x1 + m3.z * px.z * x2 + m3.w * px.w * x3);
+	return normalize(vec3(gr.z - gr.y, gr.x - gr.z, gr.y - gr.x) + vec3(1e-5));
 }
 float hash11(float p) { return fract(sin(p * 127.1) * 43758.5453); }
 float hit2(bool b) { return b ? 1.0 : 0.0; }
+` + generativeHead + `
 
 void contactAt(vec3 c, float st, vec3 base, vec3 rad, inout vec3 pos) {
 	vec3 dd = base - c;
@@ -205,14 +242,17 @@ vec3 hueRot(vec3 c, float a) {
 	return c * cos(a) + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - cos(a));
 }
 
+float sliceCoord(vec3 b) {
+	float axCode = mod(uSlice.w, 10.0);
+	float c = axCode < 0.5 ? b.y : (axCode < 1.5 ? b.x : (axCode < 2.5 ? b.z : (b.x + b.y) * 0.707));
+	return clamp((c + 1.2) / 2.4, 0.0, 1.0);
+}
+
 float sliceK(vec3 b) {
 	if (uSlice.x < 0.001) return 0.0;
-	float axCode = mod(uSlice.w, 10.0);
 	float nLines = max(1.0, floor(uSlice.w / 10.0));
-	float c = axCode < 0.5 ? b.y : (axCode < 1.5 ? b.x : (axCode < 2.5 ? b.z : (b.x + b.y) * 0.707));
-	float v = clamp((c + 1.2) / 2.4, 0.0, 1.0);
-	float coord = mod(v * nLines - uSlice.y * nLines, 1.0);
-	return (1.0 - smoothstep(uSlice.z * 0.4, uSlice.z, abs(coord - 0.5))) * uSlice.x;
+	float d = abs(fract(sliceCoord(b) * nLines - uSlice.y + 0.5) - 0.5);
+	return (1.0 - smoothstep(uSlice.z * 0.4, uSlice.z, d)) * uSlice.x;
 }
 
 float disK(vec3 b, float idx) {
@@ -474,9 +514,8 @@ float dzone(float x) {
 }
 
 vec3 depthShape(vec3 b) {
-	float t = uTime - uTOff;
+	float depthT = uMotionTime.w - uTOff * uDepth.z;
 	float A = uDepth.x;
-	float sp = uDepth.z;
 	float dn = uDepthP.y > 0.0 ? gDepth : 1.0 - gDepth;
 	float fo = uDepthP.y > 0.0 ? uDepth.w : 1.0 - uDepth.w;
 	float dd = dzone(dn - fo);
@@ -492,11 +531,11 @@ vec3 depthShape(vec3 b) {
 		b.z += dzone(dq - fo) * A * 1.5;
 	} else {
 
-		float p = 0.5 - 0.5 * cos(t * sp * 0.6);
+		float p = 0.5 - 0.5 * cos(depthT * 0.6);
 		b.z += dd * A * 1.2 * (0.6 + 0.4 * p * p * (3.0 - 2.0 * p));
 	}
 
-	float a = t * sp * 0.8;
+	float a = depthT * 0.8;
 	b.xy += vec2(cos(a), sin(a) * 0.55) * dd * uDepthP.z * A * 0.4;
 	return b;
 }
@@ -537,10 +576,34 @@ float chF(vec3 q, float n, float m) {
 	if (uFlat > 0.5) return f;
 	return f + cos(n * q.y) * cos(m * q.z) - cos(m * q.y) * cos(n * q.z) + cos(n * q.z) * cos(m * q.x) - cos(m * q.z) * cos(n * q.x);
 }
+float chFG(vec3 q, float n, float m, out vec3 g) {
+	vec3 cn = cos(n * q);
+	vec3 sn = sin(n * q);
+	vec3 cm = cos(m * q);
+	vec3 sm = sin(m * q);
+	float f = cn.x * cm.y - cm.x * cn.y;
+	g = vec3(-n * sn.x * cm.y + m * sm.x * cn.y, -m * cn.x * sm.y + n * cm.x * sn.y, 0.0);
+	if (uFlat > 0.5) return f;
+	f += cn.y * cm.z - cm.y * cn.z + cn.z * cm.x - cm.z * cn.x;
+	g.x += -m * cn.z * sm.x + n * cm.z * sn.x;
+	g.y += -n * sn.y * cm.z + m * sm.y * cn.z;
+	g.z = -m * cn.y * sm.z + n * cm.y * sn.z - n * sn.z * cm.x + m * sm.z * cn.x;
+	return f;
+}
 float chField(vec3 q) {
 	if (uCh.y < 0.001) return chF(q, uChA.x, uChA.y);
 	if (uCh.y > 0.999) return chF(q, uChA.z, uChA.w);
 	return mix(chF(q, uChA.x, uChA.y), chF(q, uChA.z, uChA.w), uCh.y);
+}
+float chFieldGrad(vec3 q, out vec3 g) {
+	if (uCh.y < 0.001) return chFG(q, uChA.x, uChA.y, g);
+	if (uCh.y > 0.999) return chFG(q, uChA.z, uChA.w, g);
+	vec3 g1;
+	vec3 g2;
+	float f1 = chFG(q, uChA.x, uChA.y, g1);
+	float f2 = chFG(q, uChA.z, uChA.w, g2);
+	g = mix(g1, g2, uCh.y);
+	return mix(f1, f2, uCh.y);
 }
 
 vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float maskV) {
@@ -562,16 +625,20 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		float sc = uMorphS.y;
 		int sty = int(uMorphS.x + 0.5);
 		vec3 mid = (aOrigin + aTarget) * 0.5;
-		vec3 cn = curlNoise(mid * 1.8 + vec3(0.0, t * 0.3, 0.0));
+		vec3 cn = vec3(0.0);
+		if (sty <= 5 || sty == 10 || sty == 11 || sty > 15) {
+			cn = curlNoise(mid * 1.8 + vec3(0.0, t * 0.3, 0.0));
+		}
 		float hA = hash11(aIdx * 5.31);
 		float hB = hash11(aIdx * 7.77);
 		float hC = hash11(aIdx * 2.13);
 		float flightK = sin(e * PI);
-
-		vec3 ctrl = mid + cn * sc * 0.9;
-		if (sty == 3) ctrl = mid + cn * sc * 0.3;
 		float om = 1.0 - e;
-		base = om * om * aOrigin + 2.0 * om * e * ctrl + e * e * aTarget;
+
+		if (sty <= 1 || sty == 3 || sty > 15) {
+			vec3 ctrl = mid + cn * sc * (sty == 3 ? 0.3 : 0.9);
+			base = om * om * aOrigin + 2.0 * om * e * ctrl + e * e * aTarget;
+		}
 		if (sty == 0) {
 
 			float fq = pow(flightK, 1.2);
@@ -602,13 +669,15 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 
 			float H = (0.45 + 0.85 * hA) * sc;
 			vec3 cloud = aOrigin + vec3(0.0, H, 0.0) + (cn * (0.5 + 0.7 * hB) + (vec3(hA, hC, hB) - 0.5) * 0.45) * sc * 0.8;
-			float k1 = clamp(e / 0.5, 0.0, 1.0);
-			float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
-			float u1 = 1.0 - pow(1.0 - k1, 2.4);
-			float u2 = 1.0 - pow(1.0 - k2, 2.0);
-			vec3 p1 = mix(aOrigin, cloud, u1) + curlNoise(aOrigin * 2.0 + vec3(0.0, t * 0.4, 0.0)) * 0.12 * sc * sin(k1 * PI);
-			vec3 p2 = mix(cloud, aTarget, u2) + curlNoise(cloud * 1.5 + vec3(t * 0.3, 0.0, 0.0)) * 0.1 * sc * sin(k2 * PI) * (1.0 - k2);
-			base = e < 0.5 ? p1 : p2;
+			if (e < 0.5) {
+				float k1 = clamp(e / 0.5, 0.0, 1.0);
+				float u1 = 1.0 - pow(1.0 - k1, 2.4);
+				base = mix(aOrigin, cloud, u1) + curlNoise(aOrigin * 2.0 + vec3(0.0, t * 0.4, 0.0)) * 0.12 * sc * sin(k1 * PI);
+			} else {
+				float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
+				float u2 = 1.0 - pow(1.0 - k2, 2.0);
+				base = mix(cloud, aTarget, u2) + curlNoise(cloud * 1.5 + vec3(t * 0.3, 0.0, 0.0)) * 0.1 * sc * sin(k2 * PI) * (1.0 - k2);
+			}
 		}
 		if (sty == 5) {
 
@@ -618,17 +687,21 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			float rr5 = sqrt(hB) * R5;
 			float hh5 = pow(max(0.0, 1.0 - rr5 / R5), 0.85) * 0.85 * (0.7 + 0.3 * hC);
 			vec3 heap = vec3(uCen.x + cos(an5) * rr5, fl5 + hh5, uCen.z + sin(an5) * rr5);
-			float k1 = clamp(e / 0.5, 0.0, 1.0);
-			float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
-			float fall = k1 * k1;
-			float slide = 1.0 - pow(1.0 - k1, 2.0);
-			vec3 p1 = vec3(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));
-			p1.xz += (vec2(hA, hC) - 0.5) * 0.06 * sin(k1 * PI);
-			float gr = k2 * k2 * (3.0 - 2.0 * k2);
-			vec3 p2 = mix(heap, aTarget, gr);
-			p2.y += 0.3 * sc * sin(k2 * PI) * (0.4 + hA);
-			p2 += cn * 0.12 * sin(k2 * PI);
-			base = e < 0.5 ? p1 : p2;
+			if (e < 0.5) {
+				float k1 = clamp(e / 0.5, 0.0, 1.0);
+				float fall = k1 * k1;
+				float slide = 1.0 - pow(1.0 - k1, 2.0);
+				vec3 p1 = vec3(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));
+				p1.xz += (vec2(hA, hC) - 0.5) * 0.06 * sin(k1 * PI);
+				base = p1;
+			} else {
+				float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
+				float gr = k2 * k2 * (3.0 - 2.0 * k2);
+				vec3 p2 = mix(heap, aTarget, gr);
+				p2.y += 0.3 * sc * sin(k2 * PI) * (0.4 + hA);
+				p2 += cn * 0.12 * sin(k2 * PI);
+				base = p2;
+			}
 		}
 		if (sty == 2) {
 
@@ -638,32 +711,39 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			float h3 = hC;
 			vec3 dx = normalize(vec3(aOrigin.x, 0.0, aOrigin.z) + vec3(h1 - 0.5, 0.0, h2 - 0.5) * 0.9 + vec3(1e-3, 0.0, 0.0));
 			float spd = (0.35 + h3 * 1.1) * sc;
-			float vy0 = (0.5 + h2 * 1.3) * sc;
-			float te = clamp(lt / 0.45, 0.0, 1.0);
-			float tau = te * 1.6;
 			float gy = fl + h1 * 0.03;
-			vec3 pl = aOrigin;
-			pl.xz += dx.xz * spd * (1.0 - exp(-3.52)) * 1.4;
-			pl.y = gy;
-			vec3 pf = aOrigin;
-			pf.xz += dx.xz * spd * (1.0 - exp(-2.2 * tau)) * 1.4;
-			float g2 = 2.1;
-			float disc = vy0 * vy0 + 4.0 * g2 * max(aOrigin.y - gy, 0.0);
-			float tL = (vy0 + sqrt(disc)) / (2.0 * g2);
-			float yb = aOrigin.y + vy0 * tau - g2 * tau * tau;
-			if (tau > tL) {
-				float vI = vy0 - 2.0 * g2 * tL;
-				float v1 = -0.3 * vI;
-				float tb = tau - tL;
-				yb = tb < v1 / g2 ? gy + v1 * tb - g2 * tb * tb : gy;
+			if (lt < 0.45) {
+				float vy0 = (0.5 + h2 * 1.3) * sc;
+				float te = clamp(lt / 0.45, 0.0, 1.0);
+				float tau = te * 1.6;
+				vec3 pf = aOrigin;
+				pf.xz += dx.xz * spd * (1.0 - exp(-2.2 * tau)) * 1.4;
+				float g2 = 2.1;
+				float disc = vy0 * vy0 + 4.0 * g2 * max(aOrigin.y - gy, 0.0);
+				float tL = (vy0 + sqrt(disc)) / (2.0 * g2);
+				float yb = aOrigin.y + vy0 * tau - g2 * tau * tau;
+				if (tau > tL) {
+					float vI = vy0 - 2.0 * g2 * tL;
+					float v1 = -0.3 * vI;
+					float tb = tau - tL;
+					yb = tb < v1 / g2 ? gy + v1 * tb - g2 * tb * tb : gy;
+				}
+				pf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));
+				base = pf;
+			} else {
+				vec3 pl = aOrigin;
+				pl.xz += dx.xz * spd * (1.0 - exp(-3.52)) * 1.4;
+				pl.y = gy;
+				if (lt < 0.58) {
+					base = pl;
+				} else {
+					float tg = clamp((lt - 0.58) / 0.42, 0.0, 1.0);
+					float eg = tg * tg * (3.0 - 2.0 * tg);
+					vec3 c2 = (pl + aTarget) * 0.5 + vec3(0.0, 0.5 + 0.6 * h2, 0.0) + cn * 0.2 * sc;
+					float og = 1.0 - eg;
+					base = og * og * pl + 2.0 * og * eg * c2 + eg * eg * aTarget;
+				}
 			}
-			pf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));
-			float tg = clamp((lt - 0.58) / 0.42, 0.0, 1.0);
-			float eg = tg * tg * (3.0 - 2.0 * tg);
-			vec3 c2 = (pl + aTarget) * 0.5 + vec3(0.0, 0.5 + 0.6 * h2, 0.0) + cn * 0.2 * sc;
-			float og = 1.0 - eg;
-			vec3 pg = og * og * pl + 2.0 * og * eg * c2 + eg * eg * aTarget;
-			base = lt < 0.45 ? pf : (lt < 0.58 ? pl : pg);
 		}
 		if (sty == 6) {
 
@@ -719,46 +799,57 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			float dz = 1.6 * max(sc, 0.3);
 			vec3 RA = aOrigin + vec3(0.0, 0.0, (gDepth - 0.5) * dz * uMorphD.x);
 			vec3 RB = aTarget + vec3(0.0, 0.0, (gDepth - 0.5) * dz * uMorphD.y);
-			float k1 = clamp(e / 0.3, 0.0, 1.0);
-			float k2 = clamp((e - 0.3) / 0.4, 0.0, 1.0);
-			float k3 = clamp((e - 0.7) / 0.3, 0.0, 1.0);
-			k1 = k1 * k1 * (3.0 - 2.0 * k1);
-			k2 = k2 * k2 * (3.0 - 2.0 * k2);
-			k3 = k3 * k3 * (3.0 - 2.0 * k3);
-			vec3 c10 = (RA + RB) * 0.5 + vec3(0.0, 0.0, (0.3 + gDepth) * 0.7 * sc) + cn * 0.25 * sc;
-			float o10 = 1.0 - k2;
-			vec3 mid10 = o10 * o10 * RA + 2.0 * o10 * k2 * c10 + k2 * k2 * RB;
-			if (e < 0.3) base = mix(aOrigin, RA, k1);
-			else if (e < 0.7) base = mid10;
-			else base = mix(RB, aTarget, k3);
+			if (e < 0.3) {
+				float k1 = clamp(e / 0.3, 0.0, 1.0);
+				k1 = k1 * k1 * (3.0 - 2.0 * k1);
+				base = mix(aOrigin, RA, k1);
+			} else if (e < 0.7) {
+				float k2 = clamp((e - 0.3) / 0.4, 0.0, 1.0);
+				k2 = k2 * k2 * (3.0 - 2.0 * k2);
+				vec3 c10 = (RA + RB) * 0.5 + vec3(0.0, 0.0, (0.3 + gDepth) * 0.7 * sc) + cn * 0.25 * sc;
+				float o10 = 1.0 - k2;
+				base = o10 * o10 * RA + 2.0 * o10 * k2 * c10 + k2 * k2 * RB;
+			} else {
+				float k3 = clamp((e - 0.7) / 0.3, 0.0, 1.0);
+				k3 = k3 * k3 * (3.0 - 2.0 * k3);
+				base = mix(RB, aTarget, k3);
+			}
 		}
 		if (sty == 11) {
 
 			vec3 head = vec3(uCen.x, uYR.y + 0.45, uCen.z);
-			vec3 nozzle = aTarget + vec3(0.0, 0.22, 0.0);
-			float k1 = clamp(e / 0.55, 0.0, 1.0);
-			float k2 = clamp((e - 0.55) / 0.45, 0.0, 1.0);
-			vec3 g11 = mix(aOrigin, head, k1 * k1 * (3.0 - 2.0 * k1)) + cn * 0.15 * sc * sin(k1 * PI);
-			float o11 = 1.0 - k2;
-			vec3 p11 = o11 * o11 * head + 2.0 * o11 * k2 * vec3(nozzle.x, head.y, nozzle.z) + k2 * k2 * nozzle;
-			p11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));
-			base = e < 0.55 ? g11 : p11;
+			if (e < 0.55) {
+				float k1 = clamp(e / 0.55, 0.0, 1.0);
+				base = mix(aOrigin, head, k1 * k1 * (3.0 - 2.0 * k1)) + cn * 0.15 * sc * sin(k1 * PI);
+			} else {
+				vec3 nozzle = aTarget + vec3(0.0, 0.22, 0.0);
+				float k2 = clamp((e - 0.55) / 0.45, 0.0, 1.0);
+				float o11 = 1.0 - k2;
+				vec3 p11 = o11 * o11 * head + 2.0 * o11 * k2 * vec3(nozzle.x, head.y, nozzle.z) + k2 * k2 * nozzle;
+				base = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));
+			}
 		}
 		if (sty == 12) {
 
 			float a12 = hA * 6.2831853 + t * 2.4;
 			vec3 ring = uCen + vec3(cos(a12), sin(a12), 0.0) * (0.32 + 0.06 * hB) * (0.6 + 0.4 * sc);
-			float k1 = clamp(e / 0.5, 0.0, 1.0);
-			float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
-			vec3 qa = aOrigin - uCen;
-			vec3 qb = aTarget - uCen;
-			float sw1 = k1 * k1 * 5.0;
-			float sw2 = (1.0 - k2) * (1.0 - k2) * 5.0;
-			vec3 ra = uCen + vec3(qa.x * cos(sw1) - qa.y * sin(sw1), qa.x * sin(sw1) + qa.y * cos(sw1), qa.z);
-			vec3 rb = uCen + vec3(qb.x * cos(sw2) - qb.y * sin(sw2), qb.x * sin(sw2) + qb.y * cos(sw2), qb.z);
-			vec3 p1 = mix(ra, ring, k1 * k1 * (3.0 - 2.0 * k1));
-			vec3 p2 = mix(ring, rb, k2 * k2 * (3.0 - 2.0 * k2));
-			base = e < 0.5 ? p1 : p2;
+			if (e < 0.5) {
+				float k1 = clamp(e / 0.5, 0.0, 1.0);
+				vec3 qa = aOrigin - uCen;
+				float sw1 = k1 * k1 * 5.0;
+				float c1 = cos(sw1);
+				float s1 = sin(sw1);
+				vec3 ra = uCen + vec3(qa.x * c1 - qa.y * s1, qa.x * s1 + qa.y * c1, qa.z);
+				base = mix(ra, ring, k1 * k1 * (3.0 - 2.0 * k1));
+			} else {
+				float k2 = clamp((e - 0.5) / 0.5, 0.0, 1.0);
+				vec3 qb = aTarget - uCen;
+				float sw2 = (1.0 - k2) * (1.0 - k2) * 5.0;
+				float c2 = cos(sw2);
+				float s2 = sin(sw2);
+				vec3 rb = uCen + vec3(qb.x * c2 - qb.y * s2, qb.x * s2 + qb.y * c2, qb.z);
+				base = mix(ring, rb, k2 * k2 * (3.0 - 2.0 * k2));
+			}
 		}
 		if (sty == 13) {
 
@@ -818,8 +909,8 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		vec3 chq = (pos - uCen) * chk;
 		vec3 chn = uFlat > 0.5 ? vec3(0.0, 0.0, 1.0) : (dot(gNormal, gNormal) > 0.01 ? normalize(gNormal) : rad);
 		for (int ci = 0; ci < 4; ci++) {
-			float cf = chField(chq);
-			vec3 cg = vec3(chField(chq + vec3(0.02, 0.0, 0.0)) - cf, chField(chq + vec3(0.0, 0.02, 0.0)) - cf, chField(chq + vec3(0.0, 0.0, 0.02)) - cf) / 0.02;
+			vec3 cg;
+			float cf = chFieldGrad(chq, cg);
 			cg -= chn * dot(cg, chn);
 			vec3 cst = -cf * cg / max(dot(cg, cg), 0.01);
 			float csl = length(cst);
@@ -858,26 +949,27 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		}
 	}
 	if (uWave.x > 0.001) {
+		float waveT = uWave.z - uTOff * uWaveP.x;
 		float wv = 0.0;
 		if (uWaveP.y < 0.5) {
-			wv = sin(distance(base, uWaveSrc.xyz) * uWave.y * 2.0 - t * 3.0 * uWaveP.x);
+			wv = sin(distance(base, uWaveSrc.xyz) * uWave.y * 2.0 - waveT * 3.0);
 		} else if (uWaveP.y < 1.5) {
 			float age = uTime - uWaveP.w;
 			if (age > 0.0) {
 				float d = distance(base, uWaveSrc.xyz);
-				float ring = age * uWaveP.x * 1.3;
+				float ring = uWave.w * 1.3;
 				wv = sin((d - ring) * uWave.y * 2.6) * exp(-abs(d - ring) * 2.5) * exp(-age * uWaveP.z);
 			}
 		} else if (uWaveP.y < 2.5) {
 			vec3 wd = vec3(cos(uWaveSrc.w), 0.0, sin(uWaveSrc.w));
-			wv = sin(dot(base, wd) * uWave.y * 2.0 - t * 3.0 * uWaveP.x);
+			wv = sin(dot(base, wd) * uWave.y * 2.0 - waveT * 3.0);
 		} else if (uWaveP.y < 3.5) {
 
 			float yw = clamp((base.y - uYR.x) / max(uYR.y - uYR.x, 1e-4), 0.0, 1.0);
-			wv = sin(atan(base.z - uCen.z, base.x - uCen.x) * 3.0 + yw * uWave.y * 1.3 - t * 3.0 * uWaveP.x);
+			wv = sin(atan(base.z - uCen.z, base.x - uCen.x) * 3.0 + yw * uWave.y * 1.3 - waveT * 3.0);
 		} else {
 
-			wv = sin(base.y * uWave.y * 2.0 - t * 3.0 * uWaveP.x);
+			wv = sin(base.y * uWave.y * 2.0 - waveT * 3.0);
 		}
 		pos += rad * wv * uWave.x * 0.14 * (1.0 + 1.5 * uFlat);
 	}
@@ -895,21 +987,23 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			pos.y += texture2D(uSpecTex, vec2(xs, 0.5)).r * uSpec.x * 0.8 * (0.35 + 0.65 * y01s);
 		}
 	}
-	float pe = uPulse.x;
-	if (uPulseP.x > 0.5) {
-		float age = uTime - uPulseP.z - length(base) * uPulseP.y;
-		float env = age > 0.0 ? exp(-age * 3.2 * uPulseP.w) * smoothstep(0.0, 0.04, age) : 0.0;
-		float age2 = age - 0.2;
-		env += age2 > 0.0 ? 0.55 * exp(-age2 * 3.2 * uPulseP.w) * smoothstep(0.0, 0.04, age2) : 0.0;
-		pe = uPulse.x * env * 1.6;
-		if (uPulseP.x > 1.5) {
-			pos.y *= 1.0 + pe * 0.2;
-			pos.xz *= 1.0 - pe * 0.11;
-			pe = 0.0;
+	if (uPulse.x > 0.001) {
+		float pe = uPulse.x;
+		if (uPulseP.x > 0.5) {
+			float age = uTime - uPulseP.z - length(base) * uPulseP.y;
+			float env = age > 0.0 ? exp(-age * 3.2 * uPulseP.w) * smoothstep(0.0, 0.04, age) : 0.0;
+			float age2 = age - 0.2;
+			env += age2 > 0.0 ? 0.55 * exp(-age2 * 3.2 * uPulseP.w) * smoothstep(0.0, 0.04, age2) : 0.0;
+			pe = uPulse.x * env * 1.6;
+			if (uPulseP.x > 1.5) {
+				pos.y *= 1.0 + pe * 0.2;
+				pos.xz *= 1.0 - pe * 0.11;
+				pe = 0.0;
+			}
 		}
+		pos += rad * pe * 0.28 * (1.0 + 1.5 * uFlat);
+		pos *= 1.0 + pe * 0.1;
 	}
-	pos += rad * pe * 0.28 * (1.0 + 1.5 * uFlat);
-	pos *= 1.0 + pe * 0.1;
 	if (uBlast.x > 0.001) {
 		float age = uTime - uBlast.w;
 		if (age > 0.0) {
@@ -920,10 +1014,11 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		}
 	}
 	if (uFlow.x > 0.001) {
-		vec3 fc = curlNoise(base * uFlow.y + vec3(0.0, t * uFlow.z * 0.1, 0.0));
+		float flowT = uMotionTime.y - uTOff * uFlow.z;
+		vec3 fc = curlNoise(base * uFlow.y + vec3(0.0, flowT * 0.1, 0.0));
 		vec3 tg = normalize(fc - rad * dot(fc, rad) + vec3(1e-4));
 		tg = tg * cos(uFlow.w) + cross(rad, tg) * sin(uFlow.w);
-		float ph = t * uFlow.z + hash11(aIdx * 5.3) * 6.2831;
+		float ph = flowT + hash11(aIdx * 5.3) * 6.2831;
 		pos += tg * sin(ph) * uFlow.x * 0.24;
 	}
 	if (uMark.x > 3.5 && uMark.x < 5.5) {
@@ -1021,7 +1116,7 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		pos.xz += vec2(sin(t * 1.2 + yG * 5.0), cos(t * 0.9 + yG * 4.0)) * 0.018 * uGrowP.y * gGrow * (0.3 + yG);
 	}
 
-	{
+	if (uJelP.z > 0.001) {
 		for (int ji = 0; ji < 3; ji++) {
 			float jage = uTime - uJel[ji].w;
 			if (jage < 0.0 || jage > 7.0) continue;
@@ -1034,6 +1129,7 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		}
 	}
 	if (uGrav.x > 0.001) {
+		float gravT = uMotionTime.z - uTOff * uGrav.z;
 		vec3 gq = pos - uGravP.xyz;
 		float gr = length(gq) + 1e-3;
 		float gin = 1.0 - smoothstep(uGravP.w * 0.7, uGravP.w * 1.7, gr);
@@ -1048,23 +1144,23 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		float lz = dot(gq, e2);
 		if (uGrav.y < 0.5) {
 
-			float ph0 = t * uGrav.z * 0.45;
+			float ph0 = gravT * 0.45;
 			float ang = ga * (ph0 * 0.8 + 1.3 * sin(ph0 * 0.6) / (0.5 + gr));
 			float ca = cos(ang);
 			float sa = sin(ang);
 			float nx = lx * ca - lz * sa;
 			float nz = lx * sa + lz * ca;
 			float az = atan(nz, nx);
-			lh = lh * (1.0 - uGrav.w * ga) + 0.07 * gr * sin(az * 2.0 + t * 0.4) * ga;
+			lh = lh * (1.0 - uGrav.w * ga) + 0.07 * gr * sin(az * 2.0 + gravT * 0.4) * ga;
 
-			float arm = sin(2.0 * az - 3.4 * log(gr + 0.15) + t * 0.25);
+			float arm = sin(2.0 * az - 3.4 * log(gr + 0.15) + gravT * 0.25);
 			float ar = 1.0 + 0.2 * arm * ga * uGrav.w;
 			lx = nx * ar;
 			lz = nz * ar;
 		} else if (uGrav.y < 1.5) {
 
 			float h1 = hash11(aIdx * 91.7);
-			float ph = fract(t * 0.16 * uGrav.z + h1);
+			float ph = fract(gravT * 0.16 + h1);
 			float sg = h1 > 0.5 ? 1.0 : -1.0;
 			float r0 = max(gr, 0.08);
 			if (ph < 0.8 || uGravT.w < 0.01) {
@@ -1082,7 +1178,7 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			} else {
 				float u = (ph - 0.8) / 0.2;
 				float len = uGravT.w * (0.4 + h1 * 0.9) * u * u * ga;
-				float az0 = atan(lz, lx) + t * 2.0;
+				float az0 = atan(lz, lx) + gravT * 2.0;
 				lx = cos(az0) * 0.05 * (1.0 - u * 0.5);
 				lz = sin(az0) * 0.05 * (1.0 - u * 0.5);
 				lh = sg * (0.08 + len);
@@ -1093,7 +1189,7 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 			float ringN = floor(rr0 * 5.0);
 			float rr1 = mix(rr0, (ringN + 0.5) / 5.0, ga * 0.85);
 			float dirR = mod(ringN, 2.0) < 0.5 ? 1.0 : -1.0;
-			float az1 = atan(lz, lx) + dirR * t * uGrav.z * (0.25 + 0.5 / (0.4 + rr1)) * ga;
+			float az1 = atan(lz, lx) + dirR * gravT * (0.25 + 0.5 / (0.4 + rr1)) * ga;
 			lx = cos(az1) * rr1;
 			lz = sin(az1) * rr1;
 			lh = lh * (1.0 - uGrav.w * ga);
@@ -1101,25 +1197,25 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 
 			vec3 q = e1 * lx + up * lh + e2 * lz;
 			vec3 ax = normalize(vec3(hash11(aIdx * 13.1) - 0.5, hash11(aIdx * 7.7) - 0.5, hash11(aIdx * 3.3) - 0.5) + vec3(1e-3));
-			float ang = t * uGrav.z * (0.7 + 1.6 / (gr + 0.3)) * ga * (0.6 + 0.8 * hash11(aIdx * 5.9));
+			float ang = gravT * (0.7 + 1.6 / (gr + 0.3)) * ga * (0.6 + 0.8 * hash11(aIdx * 5.9));
 			q = q * cos(ang) + cross(ax, q) * sin(ang) + ax * dot(ax, q) * (1.0 - cos(ang));
-			q *= 1.0 + uGravT.z * 0.3 * ga * sin(t * 0.8 + aIdx * 40.0);
+			q *= 1.0 + uGravT.z * 0.3 * ga * sin(gravT * 0.8 + aIdx * 40.0);
 			lx = dot(q, e1);
 			lh = dot(q, up);
 			lz = dot(q, e2);
 		} else {
 
 			float sd = aIdx * 61.0;
-			float ang = 0.14 * uGrav.z * t * ga;
+			float ang = 0.14 * gravT * ga;
 			float ca = cos(ang);
 			float sa = sin(ang);
 			float nx = lx * ca - lz * sa;
 			float nz = lx * sa + lz * ca;
 			float amp = 0.4 + uGravT.z * 1.2;
-			lx = nx + ga * 0.12 * amp * sin(t * 0.55 * uGrav.z + sd * 1.3);
-			lz = nz + ga * 0.12 * amp * cos(t * 0.5 * uGrav.z + sd * 0.8);
-			lh += ga * 0.2 * amp * sin(t * 0.7 * uGrav.z + sd);
-			float br = 1.0 + 0.2 * amp * ga * (0.5 + 0.5 * sin(t * 0.35 * uGrav.z + sd * 0.4));
+			lx = nx + ga * 0.12 * amp * sin(gravT * 0.55 + sd * 1.3);
+			lz = nz + ga * 0.12 * amp * cos(gravT * 0.5 + sd * 0.8);
+			lh += ga * 0.2 * amp * sin(gravT * 0.7 + sd);
+			float br = 1.0 + 0.2 * amp * ga * (0.5 + 0.5 * sin(gravT * 0.35 + sd * 0.4));
 			lx *= br;
 			lz *= br;
 			lh *= br;
@@ -1127,40 +1223,40 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 		pos = uGravP.xyz + e1 * lx + up * lh + e2 * lz;
 	}
 	if (uCurl.x > 0.001) {
-
-		float ca = pow(uCurl.x, 1.45) * 0.055;
-		float thr = snoise(base * 1.8 + t * 0.3) * 0.5 + 0.5;
-		float det = smoothstep(0.35, 0.85, thr + min(uCurl.x, 1.0) * 0.12);
-		vec3 cn = curlNoise(base * uCurl.y + vec3(t * 0.4, t * 0.3, t * 0.5) * uCurlP.x) * det * ca;
+		float curlT = uMotionTime.x - uTOff * uCurlP.x;
 		if (uCurlP.z > 1.5) {
-
 			float yc = clamp((base.y - uYR.x) / max(uYR.y - uYR.x, 1e-4), 0.0, 1.0);
 			float band = floor(yc * 8.0 + 0.001);
 			float sg = mod(band, 2.0) < 0.5 ? 1.0 : -1.0;
-			float ang = sg * sin(t * uCurlP.x * 0.7 + band * 0.8) * min(uCurl.x, 2.0) * 0.55;
+			float ang = sg * sin(curlT * 0.7 + band * 0.8) * min(uCurl.x, 2.0) * 0.55;
 			vec3 q = pos - uCen;
 			float cs = cos(ang);
 			float sn = sin(ang);
 			q.xz = vec2(q.x * cs - q.z * sn, q.x * sn + q.z * cs);
 			pos = uCen + q;
-			cn = vec3(0.0);
-		} else if (uCurlP.z > 0.5) {
-			vec3 fd = vec3(cos(uCurlP.y), 0.35, sin(uCurlP.y));
-			float ph = 0.5 + 0.5 * sin(t * uCurlP.x * 0.7 + hash11(aIdx * 3.7) * 6.2831);
-			cn += fd * ph * det * ca * 0.9;
+		} else {
+			float ca = pow(uCurl.x, 1.45) * 0.055;
+			float thr = snoise(base * 1.8 + curlT * 0.3) * 0.5 + 0.5;
+			float det = smoothstep(0.35, 0.85, thr + min(uCurl.x, 1.0) * 0.12);
+			vec3 cn = curlNoise(base * uCurl.y + vec3(0.4, 0.3, 0.5) * curlT) * det * ca;
+			if (uCurlP.z > 0.5) {
+				vec3 fd = vec3(cos(uCurlP.y), 0.35, sin(uCurlP.y));
+				float ph = 0.5 + 0.5 * sin(curlT * 0.7 + hash11(aIdx * 3.7) * 6.2831);
+				cn += fd * ph * det * ca * 0.9;
+			}
+			pos += cn;
 		}
-		pos += cn;
 	}
 	if (uGlitch.x > 0.001) {
 		float yg = clamp((base.y - uYR.x) / max(uYR.y - uYR.x, 1e-4), 0.0, 1.0);
-		float spd = uGlitchP.y;
+		float glitchT = uGlitch.w - uTOff * uGlitchP.y;
 
-		float cyc = t * spd * 1.1;
+		float cyc = glitchT * 1.1;
 		float bst = step(0.55, hash11(floor(cyc) * 3.17 + 1.3)) * (1.0 - smoothstep(0.0, 0.4, fract(cyc)));
 		gBurst = bst;
 		float I = uGlitch.x * (0.55 + (0.5 + uGlitchP.w * 1.6) * bst);
 		float gm = uGlitchP.z;
-		float tick = floor(t * 10.0 * spd);
+		float tick = floor(glitchT * 10.0);
 		bool hit = false;
 		if (gm < 0.5) {
 
@@ -1202,36 +1298,51 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 
 		gDrop = step(hash11(aIdx * 3.7 + tick), uGlitch.z * 0.4 * bst * uGlitch.x) * hit2(hit);
 	}
-	if (uVoxel.x > 0.01) {
+	if (uVoxel.x > 0.001) {
+		float voxelT = uVoxel.y - uTOff * uVoxelP.y;
 		float vm = uVoxelP.x;
 		float amp = uVoxelP.w;
-		float g = mix(0.3, mix(0.035, 0.07, uFlat), clamp(uVoxel.x, 0.0, 1.0)) * uVoxelP.z;
-		if (vm > 1.5 && vm < 2.5) g *= 1.0 + 0.35 * sin(t * uVoxelP.y * 2.0);
-		vec3 cell = floor(pos / g);
-		vec3 q = (cell + 0.5) * g;
+		float g = mix(0.155, 0.17, uFlat) * uVoxelP.z;
+		float fill = uVoxel.z;
+		float strength = 1.0 - (1.0 - uVoxel.x) * (1.0 - uVoxel.x);
+		vec3 cell = floor((pos - uCen) / g + 0.5);
+		vec3 q = uCen + cell * g;
 		if (vm > 0.5 && vm < 1.5) {
 			float h2 = hash11(dot(cell, vec3(12.9, 78.2, 37.7)));
-			q.y += (h2 - 0.5) * g * 2.0 * amp * sin(t * uVoxelP.y * 1.5 + h2 * 6.2831);
+			q.y += (h2 - 0.5) * g * 2.0 * amp * sin(voxelT * 1.5 + h2 * 6.2831);
+		} else if (vm > 1.5 && vm < 2.5) {
+			float breath = sin(voxelT * 2.0 - length(cell) * 0.37);
+			fill *= 0.78 + 0.22 * breath;
+			q += cell * g * 0.055 * breath;
 		} else if (vm > 2.5 && vm < 3.5) {
 
-			q.y += sin(dot(cell.xz, vec2(0.7, 0.5)) * 0.55 - t * uVoxelP.y * 2.0) * g * 1.6 * amp;
+			q.y += sin(dot(cell.xz, vec2(0.7, 0.5)) * 0.55 - voxelT * 2.0) * g * 1.6 * amp;
 		} else if (vm > 3.5 && vm < 4.5) {
 
-			float stp = g * 2.0 * max(amp, 0.3);
-			q.y = (floor((pos.y - uYR.x) / stp) + 0.5) * stp + uYR.x;
+			float stp = g * (1.0 + 1.5 * amp);
+			q.y = floor((pos.y - uCen.y) / stp + 0.5) * stp + uCen.y;
 		} else if (vm > 4.5) {
 
 			vec3 hv = vec3(hash11(dot(cell, vec3(12.9, 78.2, 37.7))), hash11(dot(cell, vec3(39.3, 11.1, 52.7))), hash11(dot(cell, vec3(7.7, 91.3, 23.9)))) - 0.5;
-			q += hv * g * 3.0 * amp * (0.5 + 0.5 * sin(t * uVoxelP.y * 2.0 + hv.x * 12.0));
+			q += hv * g * 3.0 * amp * (0.5 + 0.5 * sin(voxelT * 2.0 + hv.x * 12.0));
 		}
 
 		q.z += uFlat * (gLum - 0.5) * g * 9.0;
-		pos = mix(pos, q, smoothstep(0.0, 0.25, uVoxel.x));
+		vec3 seed = genHash3(vec3(aIdx * 347.0, aIdx * 19.0, 3.7));
+		float face = floor(seed.x * 6.0);
+		float side = mod(face, 2.0) * 2.0 - 1.0;
+		vec2 uv = clamp((seed.yz - 0.5) * 2.32, vec2(-1.0), vec2(1.0));
+		vec3 tile = face < 2.0 ? vec3(side, uv) : face < 4.0 ? vec3(uv.x, side, uv.y) : vec3(uv, side);
+		q += tile * (0.5 * g * fill);
+		float faceLight = face < 2.0 ? 0.64 - side * 0.18 : face < 4.0 ? 0.81 + side * 0.43 : 0.72 + side * 0.18;
+		float edge = smoothstep(0.88, 1.0, max(abs(uv.x), abs(uv.y)));
+		gVoxelLight = mix(1.0, faceLight + edge * 0.36, strength * smoothstep(0.0, 0.4, fill));
+		pos = mix(pos, q, strength);
 	}
 	if (uJitter.x > 0.001) {
 		pos += vec3(sin(t * 17.0 + aIdx * 91.0), sin(t * 13.0 + aIdx * 57.0), sin(t * 11.0 + aIdx * 33.0)) * uJitter.x * 0.03;
 	}
-	if (uHyp.x > 0.001) {
+` + generativeBody + `	if (uHyp.x > 0.001) {
 		float hw;
 		vec3 hp = hyperWarp(pos, uCen, 1.25 / max(uHyp.w, 0.05), uHyp.z, uHyp.y - uTOff * uHypP.w, hw);
 		float hk = min(uHyp.x, 1.0);

@@ -143,6 +143,37 @@ export async function fillTextureFromFile(tex, file) {
 	return tex;
 }
 
+function imageBytes({ data, width, height }) {
+	const pixels = width * height;
+	const isByte = data instanceof Uint8Array || data instanceof Uint8ClampedArray;
+	if (isByte && data.length === pixels * 4) return new Uint8ClampedArray(data.buffer, data.byteOffset, data.length);
+	const channels = Math.max(1, Math.floor(data.length / pixels));
+	const read = data instanceof Float32Array ? (i) => data[i] * 255 : data instanceof Uint16Array ? (i) => THREE.DataUtils.fromHalfFloat(data[i]) * 255 : (i) => data[i];
+	const out = new Uint8ClampedArray(pixels * 4);
+	for (let p = 0; p < pixels; p++) {
+		const from = p * channels;
+		const to = p * 4;
+		out[to] = read(from);
+		out[to + 1] = channels > 2 ? read(from + 1) : out[to];
+		out[to + 2] = channels > 2 ? read(from + 2) : out[to];
+		out[to + 3] = channels > 3 ? read(from + 3) : 255;
+	}
+	return out;
+}
+
+function drawSourceTo(ctx, img, w, h) {
+	if (img && img.data && img.width && img.height) {
+		const tmp = document.createElement('canvas');
+		tmp.width = img.width;
+		tmp.height = img.height;
+		const tctx = tmp.getContext('2d');
+		tctx.putImageData(new ImageData(imageBytes(img), img.width, img.height), 0, 0);
+		ctx.drawImage(tmp, 0, 0, w, h);
+		return;
+	}
+	ctx.drawImage(img, 0, 0, w, h);
+}
+
 export function thumbnail(tex, size = 72) {
 	if (!tex || !tex.image) return null;
 	const ud = tex.userData;
@@ -155,7 +186,7 @@ export function thumbnail(tex, size = 72) {
 	c.width = Math.max(1, Math.round(w * k));
 	c.height = Math.max(1, Math.round(h * k));
 	const ctx = c.getContext('2d');
-	ctx.drawImage(tex.image, 0, 0, c.width, c.height);
+	drawSourceTo(ctx, tex.image, c.width, c.height);
 	ud.thumb = c.toDataURL('image/png');
 	ud.thumbVersion = tex.version;
 	return ud.thumb;
@@ -198,12 +229,13 @@ export function hasAlphaChannel(tex) {
 	if (ext === 'jpg' || ext === 'jpeg' || ext === 'bmp') return false;
 	const w = img.width || img.naturalWidth;
 	const h = img.height || img.naturalHeight;
+	if (!w || !h) return false;
 	const k = Math.min(1, 512 / Math.max(w, h));
 	const c = document.createElement('canvas');
 	c.width = Math.max(1, Math.round(w * k));
 	c.height = Math.max(1, Math.round(h * k));
 	const ctx = c.getContext('2d', { willReadFrequently: true });
-	ctx.drawImage(img, 0, 0, c.width, c.height);
+	drawSourceTo(ctx, img, c.width, c.height);
 	const d = ctx.getImageData(0, 0, c.width, c.height).data;
 	let semi = 0, clear = 0;
 	const n = d.length / 4;
@@ -241,17 +273,18 @@ export function mergeAlphaIntoBaseColor(map, alphaMap) {
 	if (!map || !map.image || !alphaMap || !alphaMap.image) return null;
 	const w = map.image.width || map.image.naturalWidth;
 	const h = map.image.height || map.image.naturalHeight;
+	if (!w || !h) return null;
 	const c = document.createElement('canvas');
 	c.width = w;
 	c.height = h;
 	const ctx = c.getContext('2d', { willReadFrequently: true });
-	ctx.drawImage(map.image, 0, 0, w, h);
+	drawSourceTo(ctx, map.image, w, h);
 	const base = ctx.getImageData(0, 0, w, h);
 	const a = document.createElement('canvas');
 	a.width = w;
 	a.height = h;
 	const actx = a.getContext('2d', { willReadFrequently: true });
-	actx.drawImage(alphaMap.image, 0, 0, w, h);
+	drawSourceTo(actx, alphaMap.image, w, h);
 	const al = actx.getImageData(0, 0, w, h).data;
 	let semi = 0;
 	for (let i = 0; i < base.data.length; i += 4) {
@@ -274,13 +307,14 @@ export function mergeAlphaIntoBaseColor(map, alphaMap) {
 
 export function heightToNormalMap(height, strength = 2) {
 	const img = height.image;
-	const w = img.width || img.naturalWidth;
-	const h = img.height || img.naturalHeight;
+	const w = img && (img.width || img.naturalWidth);
+	const h = img && (img.height || img.naturalHeight);
+	if (!w || !h) return null;
 	const c = document.createElement('canvas');
 	c.width = w;
 	c.height = h;
 	const ctx = c.getContext('2d', { willReadFrequently: true });
-	ctx.drawImage(img, 0, 0, w, h);
+	drawSourceTo(ctx, img, w, h);
 	const src = ctx.getImageData(0, 0, w, h).data;
 	const out = ctx.createImageData(w, h);
 	const L = (x, y) => {

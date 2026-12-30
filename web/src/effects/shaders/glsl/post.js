@@ -37,6 +37,7 @@ uniform float uAberration;
 uniform float uSat;
 uniform float uMerge;
 uniform float uMergeR;
+uniform float uSplatAlpha;
 uniform vec2 uRes;
 varying vec2 vUv;
 void main() {
@@ -46,31 +47,28 @@ void main() {
 
 	vec4 baseCol;
 	if (uAberration > 0.001) {
+		vec4 mid = texture2D(uTex, vUv);
 		float r = texture2D(uTex, vUv + shift).r;
-		float g = texture2D(uTex, vUv).g;
 		float b = texture2D(uTex, vUv - shift).b;
-		float a = texture2D(uTex, vUv).a;
-		baseCol = vec4(r, g, b, a);
+		baseCol = vec4(r, mid.g, b, mid.a);
 	} else {
 		baseCol = texture2D(uTex, vUv);
 	}
 
 	if (uMerge > 0.01) {
-		vec2 mTexel = 1.0 / uRes;
-		float mRad = 1.5 + uMergeR * 9.0;
+		vec2 mStep = (1.5 + uMergeR * 9.0) / uRes;
 		vec4 mAcc = baseCol * 1.5;
 		vec2 mGrad = vec2(0.0);
 		float mW = 1.5;
+		vec2 mDir = vec2(1.0, 0.0);
 		for (int i = 0; i < 20; i++) {
-			float fi = float(i);
-			float ang = fi * 2.399963;
-			float rn = sqrt((fi + 0.5) / 20.0);
-			vec2 mDir = vec2(cos(ang), sin(ang));
-			vec4 mS = texture2D(uTex, vUv + mDir * rn * mRad * mTexel);
+			float rn = sqrt((float(i) + 0.5) * 0.05);
+			vec4 mS = texture2D(uTex, vUv + mDir * (rn * mStep));
 			float wgt = 1.0 - 0.7 * rn;
 			mAcc += mS * wgt;
 			mGrad += mDir * rn * mS.a * wgt;
 			mW += wgt;
+			mDir = vec2(mDir.x * -0.73736888 - mDir.y * 0.67549029, mDir.x * 0.67549029 + mDir.y * -0.73736888);
 		}
 		mAcc /= mW;
 		mGrad /= mW;
@@ -82,7 +80,7 @@ void main() {
 		vec3 mCol = mix(mBlur, mSharp, smoothstep(0.25, 0.85, baseCol.a));
 		float mEdge = smoothstep(0.08, 0.4, mCov) * (1.0 - smoothstep(0.5, 0.92, mCov));
 		vec3 mN = normalize(vec3(-mGrad * 5.0, 1.0));
-		float mLit = dot(mN, normalize(vec3(-0.4, 0.55, 0.75)));
+		float mLit = dot(mN, vec3(-0.3950918, 0.5432513, 0.7407972));
 		float mSpec = pow(max(mLit, 0.0), 22.0);
 		mCol *= 1.0 + (mLit - 0.75) * 0.55 * mEdge * min(uMerge, 1.0);
 		mCol += mSpec * 0.45 * mEdge * min(uMerge, 1.0);
@@ -90,23 +88,22 @@ void main() {
 		baseCol = vec4(mCol * mA, mA);
 	}
 	if (uBloom > 0.01) {
-		vec2 texel = 1.0 / uRes;
-		vec4 bloom = vec4(0.0);
-		float rad = 3.2;
-		bloom += texture2D(uTex, vUv + vec2(-rad, -rad) * texel);
-		bloom += texture2D(uTex, vUv + vec2( rad, -rad) * texel);
-		bloom += texture2D(uTex, vUv + vec2(-rad,  rad) * texel);
-		bloom += texture2D(uTex, vUv + vec2( rad,  rad) * texel);
-		bloom += texture2D(uTex, vUv + vec2( 0.0, -rad * 1.4) * texel);
-		bloom += texture2D(uTex, vUv + vec2( 0.0,  rad * 1.4) * texel);
-		bloom += texture2D(uTex, vUv + vec2(-rad * 1.4, 0.0) * texel);
-		bloom += texture2D(uTex, vUv + vec2( rad * 1.4, 0.0) * texel);
-		bloom *= 0.125;
-		baseCol.rgb += bloom.rgb * uBloom * 0.85;
+		vec2 tRad = vec2(3.2) / uRes;
+		vec2 tDia = tRad * 1.4;
+		vec4 bloom = texture2D(uTex, vUv + vec2(-tRad.x, -tRad.y));
+		bloom += texture2D(uTex, vUv + vec2( tRad.x, -tRad.y));
+		bloom += texture2D(uTex, vUv + vec2(-tRad.x,  tRad.y));
+		bloom += texture2D(uTex, vUv + vec2( tRad.x,  tRad.y));
+		bloom += texture2D(uTex, vUv + vec2( 0.0, -tDia.y));
+		bloom += texture2D(uTex, vUv + vec2( 0.0,  tDia.y));
+		bloom += texture2D(uTex, vUv + vec2(-tDia.x, 0.0));
+		bloom += texture2D(uTex, vUv + vec2( tDia.x, 0.0));
+		baseCol.rgb += bloom.rgb * (uBloom * 0.10625);
 	}
 
 	float lumP = dot(baseCol.rgb, vec3(0.3, 0.59, 0.11));
 	if (abs(uSat - 1.0) > 0.001) baseCol.rgb = mix(vec3(lumP), baseCol.rgb, uSat);
+	if (uSplatAlpha > 0.5 && baseCol.a > 0.0 && baseCol.a < 1.0) baseCol.rgb /= baseCol.a;
 	gl_FragColor = baseCol;
 	#include <tonemapping_fragment>
 	#include <colorspace_fragment>
@@ -124,6 +121,7 @@ varying vec2 vUv;
 float cc[5];
 vec2 oo[5];
 vec2 cuv;
+vec2 invRes;
 float lodL;
 float featCur(vec2 uv) {
 	vec4 s = textureLod(uCur, uv, lodL);
@@ -134,20 +132,22 @@ float featPrev(vec2 uv) {
 	return dot(s.rgb, vec3(0.299, 0.587, 0.114)) + 0.5 * s.a;
 }
 float sad(vec2 mv) {
+	vec2 base = cuv - mv * invRes;
 	float e = 0.0;
-	for (int i = 0; i < 5; i++) e += abs(cc[i] - featPrev(cuv + (oo[i] - mv) / uRes));
+	for (int i = 0; i < 5; i++) e += abs(cc[i] - featPrev(base + oo[i]));
 	return e;
 }
 void main() {
 	vec2 blockC = (floor(gl_FragCoord.xy) + 0.5) * uBlock;
-	cuv = blockC / uRes;
+	invRes = vec2(1.0) / uRes;
+	cuv = blockC * invRes;
 	vec2 mv = vec2(0.0);
 	if (uSceneMix > 0.001 && uHasPrev > 0.5) {
 
 		lodL = log2(max(uBlock * 0.6, 1.0));
-		float q = uBlock * 0.28;
-		oo[0] = vec2(0.0); oo[1] = vec2(q, q); oo[2] = vec2(-q, q); oo[3] = vec2(q, -q); oo[4] = vec2(-q, -q);
-		for (int i = 0; i < 5; i++) cc[i] = featCur(cuv + oo[i] / uRes);
+		vec2 q = vec2(uBlock * 0.28) * invRes;
+		oo[0] = vec2(0.0); oo[1] = vec2(q.x, q.y); oo[2] = vec2(-q.x, q.y); oo[3] = vec2(q.x, -q.y); oo[4] = vec2(-q.x, -q.y);
+		for (int i = 0; i < 5; i++) cc[i] = featCur(cuv + oo[i]);
 		float step0 = max(1.0, uBlock * 0.5);
 		float e0 = sad(vec2(0.0));
 		vec2 best = vec2(0.0);
@@ -256,12 +256,16 @@ void main() {
 		mv += jit * stale;
 	}
 	vec2 d = mv / uRes;
-	float cs = uChroma * 0.6;
-	vec4 pr = texture2D(uMoshPrev, suv - d * (1.0 + cs));
-	vec4 pg = texture2D(uMoshPrev, suv - d);
-	vec4 pb = texture2D(uMoshPrev, suv - d * (1.0 - cs));
-	vec4 pred = vec4(pr.r, pg.g, pb.b, pg.a);
-	vec4 predSrc = texture2D(uPrevSrc, vUv - d);
+	vec4 pred;
+	if (uChroma > 0.001) {
+		float cs = uChroma * 0.6;
+		vec4 pr = texture2D(uMoshPrev, suv - d * (1.0 + cs));
+		vec4 pg = texture2D(uMoshPrev, suv - d);
+		vec4 pb = texture2D(uMoshPrev, suv - d * (1.0 - cs));
+		pred = vec4(pr.r, pg.g, pb.b, pg.a);
+	} else {
+		pred = texture2D(uMoshPrev, suv - d);
+	}
 
 	float cLum = dot(cur.rgb, vec3(0.3, 0.59, 0.11));
 	float keepBg = (1.0 - uVoid) * (1.0 - smoothstep(0.012, 0.07, cLum));
@@ -271,6 +275,7 @@ void main() {
 		gl_FragColor = clamp(mix(mix(cur, tr, hold), cur, keepBg), 0.0, 6.0);
 		return;
 	}
+	vec4 predSrc = texture2D(uPrevSrc, vUv - d);
 	vec4 dec = pred + (cur - predSrc) * uResid;
 	float m = clamp((1.0 - hold) * 1.6 - r * 0.6, 0.0, 1.0) * (1.0 - stale);
 

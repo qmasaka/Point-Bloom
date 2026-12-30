@@ -23,7 +23,7 @@ for (let i = 0; i < src.length; i++) out.set(s.subarray(src[i] * 8, src[i] * 8 +
 return out;
 }
 export function fitCount(c, n) {
-if (c.count === n) return c;
+if (!c.count || c.count === n) return c;
 const pos = new Float32Array(n * 3), nor = new Float32Array(n * 3), col = new Float32Array(n * 3);
 const src = new Int32Array(n);
 for (let i = 0; i < n; i++) {
@@ -38,6 +38,7 @@ col[i * 3 + k] = c.colors[j * 3 + k] ?? 1;
 return { positions: pos, normals: nor, colors: col, count: n, anim: reorderAnim(c.anim, src), norm: c.norm, splat: reorderSplat(c.splat, src) };
 }
 export function normalizeCloud(c) {
+if (!c.count) return c;
 const p = c.positions;
 let minx = Infinity, miny = Infinity, minz = Infinity, maxx = -Infinity, maxy = -Infinity, maxz = -Infinity;
 for (let i = 0; i < p.length; i += 3) {

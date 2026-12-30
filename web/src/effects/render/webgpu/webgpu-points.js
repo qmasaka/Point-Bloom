@@ -88,6 +88,7 @@ this.frameData = new Float32Array(FRAME_BYTES / 4);
 const D = this.device;
 this.texVersion = 0;
 this.insts = [];
+this._vfc = new Map();
 this.sampler = D.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
 this.specTex = D.createTexture({ size: [64, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 this.pieceTex = D.createTexture({ size: [256, 1], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -102,6 +103,7 @@ this.sortTex = this._tex2d(1, 1, 'rg32float');
 this.experimentField = this._tex2d(1, 1, 'rgba32float');
 this.experimentShapes = this._tex2d(1, 1, 'rgba32float');
 this.splatTex = this._tex2d(1, 1, 'rgba32float');
+this.slimeTex = this._tex2d(1, 1, 'rgba32float');
 D.queue.writeTexture({ texture: this.scrTex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
 const C = GPUShaderStage.COMPUTE;
 const V = GPUShaderStage.VERTEX;
@@ -152,6 +154,7 @@ t(21, 'unfilterable-float'),
 t(22, 'unfilterable-float'),
 t(23, 'unfilterable-float'),
 t(24, 'unfilterable-float'),
+t(25, 'unfilterable-float'),
 ];
 }
 texEntries() {
@@ -169,6 +172,7 @@ return [
 { binding: 22, resource: this.experimentField.createView() },
 { binding: 23, resource: this.experimentShapes.createView() },
 { binding: 24, resource: this.splatTex.createView() },
+{ binding: 25, resource: this.slimeTex.createView() },
 ];
 }
 _resize(key, w, h, format, external) {
@@ -277,14 +281,8 @@ this.device.queue.writeTexture({ texture: this.specTex }, bytes, { bytesPerRow: 
 setPieces(floats) {
 this.device.queue.writeTexture({ texture: this.pieceTex }, floats, { bytesPerRow: 256 * 16 }, [256, 1]);
 }
-setFrames(data, cols, rows, n) {
-const cur = this.frTex;
-if (cur.width !== cols || cur.height !== rows || cur.depthOrArrayLayers !== n) {
-cur.destroy();
-this.frTex = this.device.createTexture({ size: [cols, rows, n], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-this.texVersion++;
-}
-this.device.queue.writeTexture({ texture: this.frTex }, data, { bytesPerRow: cols * 4, rowsPerImage: rows }, [cols, rows, n]);
+setFrames(data, cols, rows, n, layers = null) {
+this._writeArrayTexture('frTex', data, cols, rows, n, layers);
 }
 setAtlas(canvas) {
 const w = canvas.width;
@@ -304,11 +302,15 @@ setScreenSource(source, w, h) {
 this._external('scrTex', source, w, h);
 }
 _external(key, source, w, h) {
-if (!w || !h) return;
-const tex = this._resize(key, w, h, 'rgba8unorm-srgb', true);
-const isVideo = typeof source.currentTime === 'number';
 const sig = (this._extSig ||= {});
 const prev = sig[key];
+if (prev && prev.source !== source) {
+delete sig[key];
+if (!Object.values(sig).some((s) => s.source === prev.source)) this._stopVideo(prev.source);
+}
+if (!source || !w || !h) return;
+const tex = this._resize(key, w, h, 'rgba8unorm-srgb', true);
+const isVideo = typeof source.currentTime === 'number';
 const same = prev && prev.tex === tex && prev.source === source;
 if (same && !isVideo) return;
 if (same && isVideo) {
@@ -323,23 +325,29 @@ sig[key] = { tex, source, t: isVideo ? source.currentTime : 0 };
 }
 _videoFresh(video, key) {
 if (typeof video.requestVideoFrameCallback !== 'function') return undefined;
-const W = (this._vfc ||= new WeakMap());
-let st = W.get(video);
+let st = this._vfc.get(video);
 if (!st) {
-st = { n: 0, seen: {}, at: performance.now() };
-W.set(video, st);
+st = { n: 0, seen: {}, at: performance.now(), id: null };
+this._vfc.set(video, st);
 const on = () => {
+if (this._vfc.get(video) !== st) return;
 st.n++;
 st.at = performance.now();
-video.requestVideoFrameCallback(on);
+st.id = video.requestVideoFrameCallback(on);
 };
-video.requestVideoFrameCallback(on);
+st.id = video.requestVideoFrameCallback(on);
 return true;
 }
 if (!video.paused && performance.now() - st.at > 300) return undefined;
 if (st.seen[key] === st.n) return false;
 st.seen[key] = st.n;
 return true;
+}
+_stopVideo(video) {
+const st = this._vfc.get(video);
+if (!st) return;
+this._vfc.delete(video);
+video.cancelVideoFrameCallback?.(st.id);
 }
 setScreenDepth(data, w, h) {
 const tex = this._resize('scrDep', w, h, 'r8unorm');
@@ -353,10 +361,13 @@ if (r1 <= r0) return;
 this.device.queue.writeTexture({ texture: tex, origin: [0, r0] }, data, { offset: r0 * w * 4, bytesPerRow: w * 4 }, [w, r1 - r0]);
 }
 setSlit(data, cols, rows, M, layers = null) {
-let tex = this.slitTex;
+this._writeArrayTexture('slitTex', data, cols, rows, M, layers);
+}
+_writeArrayTexture(key, data, cols, rows, M, layers) {
+let tex = this[key];
 if (tex.width !== cols || tex.height !== rows || tex.depthOrArrayLayers !== M) {
 tex.destroy();
-tex = this.slitTex = this.device.createTexture({ size: [cols, rows, M], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+tex = this[key] = this.device.createTexture({ size: [cols, rows, M], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
 this.texVersion++;
 layers = null;
 }
@@ -369,11 +380,10 @@ setSort(data, w, h) {
 const tex = this._resize('sortTex', w, h, 'rg32float');
 this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
 }
-setExperimentTexture(key, image, row = null) {
+setExperimentTexture(key, image) {
 const { data, width, height } = image;
 const tex = this._resize(key, width, height, 'rgba32float');
-const start = row ?? 0;
-this.device.queue.writeTexture({ texture: tex, origin: [0, start] }, data, { offset: start * width * 16, bytesPerRow: width * 16 }, [width, row === null ? height : 1]);
+this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: width * 16 }, [width, height]);
 }
 async prepare({ salt = 0, mapShader = null } = {}) {
 const D = this.device;
@@ -508,14 +518,15 @@ const add = shared.uAdd.value > 0.5;
 const enc = opts.encoder || D.createCommandEncoder();
 const view = opts.view || this.ctx.getCurrentTexture().createView();
 const soft = !add && shared.uSplat?.value.x > 0.5;
-const pipeMain = (soft && this.pipelines['points-splat' + (rt ? '-rt' : '')]) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
+const pipeAlpha = this.pipelines['points-splat' + (rt ? '-rt' : '')];
+const pipeMain = (soft && pipeAlpha) || this.pipelines['points-' + (add ? 'add' : 'normal') + (rt ? '-rt' : '')];
 let first = !opts.noClear;
 let slot = 1;
 list.forEach((own, i) => {
 const layer = own.layer || 'main';
 const L = this.layers[layer];
 const computePipe = own.shadow ? this.pipelines.computeShadow : layer === 'hero' ? this.pipelines.computeHero : this.pipelines.compute;
-const pipe = own.shadow ? this.pipelines['shadow-' + own.shadow + (rt ? '-rt' : '')] : pipeMain;
+const pipe = own.shadow ? this.pipelines['shadow-' + own.shadow + (rt ? '-rt' : '')] : own.echo && !add ? pipeAlpha : pipeMain;
 if (!L || !computePipe) return;
 const main = own.main ?? (i === 0 && layer === 'main' && !own.shadow);
 const it = this._inst(main ? 0 : slot++);
@@ -588,10 +599,12 @@ idle() {
 return this.device.queue.onSubmittedWorkDone();
 }
 dispose() {
+for (const video of this._vfc.keys()) this._stopVideo(video);
+this._extSig = null;
 for (const L of Object.values(this.layers)) for (const b of Object.values(L.bufs)) b.destroy();
 this.layers = {};
 for (const it of this.insts) it.buf.destroy();
-for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex]) t.destroy();
+for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex, this.slimeTex]) t.destroy();
 this.dummyBuf.destroy();
 this.pick?.buf?.destroy();
 this.depth?.destroy();

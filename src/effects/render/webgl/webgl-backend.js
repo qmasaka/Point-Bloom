@@ -40,9 +40,12 @@ export class WebGLBackend extends RenderBackend {
 				renderer.setRenderTarget(null);
 				renderer.render(scene, camera);
 				this.post.hasHistory = false;
+				this.post.moshHist = false;
+				this.post.liquidHist = false;
 				return;
 			}
-			this.post.render(scene, camera, fb, bloom, ab, dm && dm.on ? e._moshParams(dm) : null, true, { sat: e.state.look.sat, merge: e.state.look.merge, mergeR: e.state.look.mergeR });
+			const splatAlpha = e.shared.uSplat.value.x > 0.5 && e.shared.uAdd.value < 0.5;
+			this.post.render(scene, camera, fb, bloom, ab, dm && dm.on ? e._moshParams(dm) : null, true, { sat: e.state.look.sat, merge: e.state.look.merge, mergeR: e.state.look.mergeR }, splatAlpha, e._generativePost());
 		} finally {
 			if (points) points.visible = visible;
 		}

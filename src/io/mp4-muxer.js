@@ -93,7 +93,8 @@ export class Mp4Muxer {
 		if (!v.desc) throw new Error('кодер не отдал описание видео (avcC/hvcC)');
 		const tracks = [v];
 		if (this.hasAudio) tracks.push(this.audio);
-		const base = Math.min(...v.samples.map((s) => s.ts));
+		let base = v.samples[0].ts;
+		for (const s of v.samples) base = Math.min(base, s.ts);
 		for (const t of tracks) {
 			for (const s of t.samples) s.ts -= base;
 			if (t !== v) t.samples = t.samples.filter((s) => s.ts >= 0);
@@ -133,7 +134,8 @@ export class Mp4Muxer {
 		const scale = t.scale;
 		const toT = (us) => Math.round((us * scale) / 1e6);
 		const pts = S.map((s) => toT(s.ts));
-		const p0 = Math.min(...pts);
+		let p0 = pts[0];
+		for (const p of pts) p0 = Math.min(p0, p);
 		for (let i = 0; i < pts.length; i++) pts[i] -= p0;
 		const delay = Math.round((p0 / scale) * movieScale);
 		const sorted = [...pts].sort((a, b) => a - b);

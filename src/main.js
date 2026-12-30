@@ -32,7 +32,7 @@ function revealApp() {
 	window.addEventListener('drop', early, { once: true, capture: true });
 	setTimeout(() => done(false), 4000);
 	const fonts = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
-	Promise.all([fonts, new Promise((r) => setTimeout(r, 450))]).then(() => requestAnimationFrame(() => requestAnimationFrame(() => done(true))));
+	Promise.race([fonts, new Promise((r) => setTimeout(r, 250))]).then(() => requestAnimationFrame(() => done(true)));
 }
 
 function showFatal(e) {
@@ -55,7 +55,14 @@ function showFatal(e) {
 import { iconsReady } from './ui/icons.js';
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-	window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+	const warmCache = (reg) => {
+		const urls = [new URL('./', location.href).href, ...performance.getEntriesByType('resource').map((r) => r.name)].filter((u) => u.startsWith('https:'));
+		reg.active?.postMessage({ type: 'warm', urls: [...new Set(urls)] });
+	};
+	window.addEventListener('load', () => {
+		navigator.serviceWorker.register('sw.js').catch(() => {});
+		navigator.serviceWorker.ready.then((reg) => setTimeout(() => warmCache(reg), 4000));
+	});
 }
 let installEvent = null;
 window.addEventListener('beforeinstallprompt', (e) => {

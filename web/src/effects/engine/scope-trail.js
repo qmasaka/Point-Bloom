@@ -95,8 +95,9 @@ a[q] = a[a.length - 1];
 a.pop();
 continue;
 }
-let d = d2(j, p);
-if (prev) d *= 1.25 - 0.25 * Math.max(-1, Math.min(1, ((T[ids[j] * 3] - p[0]) * prev[0] + (T[ids[j] * 3 + 1] - p[1]) * prev[1] + (T[ids[j] * 3 + 2] - p[2]) * prev[2]) / (Math.sqrt(d2(j, p)) * prev[3] + 1e-9)));
+const d0 = d2(j, p);
+let d = d0;
+if (prev) d *= 1.25 - 0.25 * Math.max(-1, Math.min(1, ((T[ids[j] * 3] - p[0]) * prev[0] + (T[ids[j] * 3 + 1] - p[1]) * prev[1] + (T[ids[j] * 3 + 2] - p[2]) * prev[2]) / (Math.sqrt(d0) * prev[3] + 1e-9)));
 cand.push([d, j]);
 }
 }
@@ -140,17 +141,18 @@ path.array[i] = 0;
 continue;
 }
 const rk = rank[best];
-const P = (j) => ids[ord[j]] * 3;
+const p0 = ids[best] * 3;
 let bt = 0, bj = -1;
-for (const nj of [rk - 1, rk + 1]) {
-if (nj < 0 || nj >= sc || brk[Math.max(rk, nj)]) continue;
-const p0 = ids[best] * 3, p1 = P(nj);
+for (let dir = -1; dir <= 1; dir += 2) {
+const nj = rk + dir;
+if (nj < 0 || nj >= sc || brk[nj > rk ? nj : rk]) continue;
+const p1 = ids[ord[nj]] * 3;
 const ex = T[p1] - T[p0], ey = T[p1 + 1] - T[p0 + 1], ez = T[p1 + 2] - T[p0 + 2];
 const l2 = ex * ex + ey * ey + ez * ez;
 if (l2 < 1e-12 || l2 > cut2) continue;
 const t = ((x - T[p0]) * ex + (y - T[p0 + 1]) * ey + (z - T[p0 + 2]) * ez) / l2;
 if (t > bt) {
-bt = Math.min(t, 1);
+bt = t > 1 ? 1 : t;
 bj = nj;
 }
 }
@@ -187,8 +189,9 @@ seg[q] = far ? -1 : l / L;
 }
 }
 const lg = new THREE.BufferGeometry();
-lg.setAttribute('position', new THREE.BufferAttribute(A.slice(), 3));
-lg.setAttribute('aOrigin', new THREE.BufferAttribute(A, 3));
+const posAttr = new THREE.BufferAttribute(A, 3);
+lg.setAttribute('position', posAttr);
+lg.setAttribute('aOrigin', posAttr);
 lg.setAttribute('aTarget', new THREE.BufferAttribute(TA, 3));
 lg.setAttribute('aOriginB', new THREE.BufferAttribute(B, 3));
 lg.setAttribute('aTargetB', new THREE.BufferAttribute(TB, 3));
@@ -239,6 +242,7 @@ lg.attributes.aTargetB.needsUpdate = true;
 }
 _scopeDropLine() {
 const l = this._scopeLine;
+this._scopePath = null;
 if (!l) return;
 l.parent?.remove(l);
 l.geometry.dispose();
@@ -279,8 +283,13 @@ const comet = S.mode === 'comet';
 u.uScope.value.set(amount, (comet ? 1 : 0) + (S.dir === 'back' ? 2 : 0), head, S.trail);
 u.uScopeP.value.set(S.dim, env, out, S.pens);
 u.uScopeQ.value.set(S.tint, S.thick, S.glow, S.spark);
-if (S.color === 'auto' || !S.color) u.uScopeC.value.copy(u.uP2.value);
-else u.uScopeC.value.set(S.color);
+if (S.color === 'auto' || !S.color) {
+u.uScopeC.value.copy(u.uP2.value);
+this._scopeColKey = null;
+} else if (this._scopeColKey !== S.color) {
+this._scopeColKey = S.color;
+u.uScopeC.value.set(S.color);
+}
 u.uScopeW.value = S.width;
 u.uScopeLB.value = S.line;
 const L = this._scopeLine;

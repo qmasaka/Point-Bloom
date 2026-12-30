@@ -12,7 +12,126 @@ const out = [];
 for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) out.push([(i - (cols - 1) / 2) * sx, (j - (rows - 1) / 2) * sy, i, j]);
 return out;
 };
+const cellSeeds = Array.from({ length: 9 }, (_, i) => [((i * 7.3) % 26) - 13, ((i * 11.9) % 20) - 10, i * 1.7]);
 const DRAW = {
+attractor: (c, t) => {
+let x = 0.9, y = 0, z = 0.6;
+for (let i = 0; i < 230; i++) {
+const h = 0.05;
+const dx = (z - 0.7) * x - 3.5 * y, dy = 3.5 * x + (z - 0.7) * y;
+z += (0.6 + 0.95 * z - (z * z * z) / 3 - (x * x + y * y) * (1 + 0.25 * z)) * h;
+x += dx * h;
+y += dy * h;
+const run = (i / 230 - t * 0.35) % 1;
+dot(c, x * 8, (0.55 - z) * 7 + y * 2.2, 0.9, 0.18 + 0.82 * (((run + 1) % 1) ** 4));
+}
+},
+ferro: (c, t) => {
+const pull = Math.sin(t * 1.4) * 8;
+for (let i = -7; i <= 7; i++) {
+const x = i * 1.8;
+const tall = 1.5 + 12 * Math.exp(-((x - pull) ** 2) / 32);
+for (let k = 0; k <= 7; k++) {
+const q = k / 7;
+const wide = 1.7 * (1 - q) ** 1.6;
+dot(c, x - wide / 2, 8 - q * tall, 0.9, 0.4 + 0.5 * q);
+dot(c, x + wide / 2, 8 - q * tall, 0.9, 0.25 + 0.7 * q);
+}
+}
+},
+slime: (c, t) => {
+const nodes = cellSeeds.map(([x, y, s]) => [x + Math.sin(t * 0.7 + s) * 1.6, y + Math.cos(t * 0.6 + s * 1.3) * 1.4]);
+nodes.forEach(([x, y], i) => {
+for (const j of [(i + 1) % 9, (i + 4) % 9]) {
+const [u, v] = nodes[j];
+for (let k = 0; k < 14; k++) {
+const q = k / 14;
+const bend = Math.sin(q * Math.PI) * Math.sin(i * 2.3 + j) * 2.4;
+const beat = Math.max(0, Math.sin((q - t * 0.8) * TAU + i)) ** 6;
+dot(c, x + (u - x) * q + bend, y + (v - y) * q - bend * 0.6, 0.8 + beat, 0.35 + 0.65 * beat);
+}
+}
+});
+},
+octree: (c, t) => {
+const box = (x, y, s, level) => {
+const cut = Math.sin(t * 1.3 + x * 0.45 + y * 0.7 + level) > (level ? 0.05 : -2);
+if (level < 3 && cut) {
+for (const [a, b] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) box(x + (a * s) / 4, y + (b * s) / 4, s / 2, level + 1);
+return;
+}
+c.globalAlpha = 0.45 + level * 0.18;
+c.lineWidth = 0.7;
+c.strokeStyle = c.fillStyle;
+c.strokeRect(x - s / 2 + 0.5, y - s / 2 + 0.5, s - 1, s - 1);
+};
+box(0, 0, 21, 0);
+},
+foam: (c, t) => {
+for (const [x0, y0, a] of grid(17, 13, 1.6, 1.6)) {
+let near = 1e9, next = 1e9, own = 0;
+cellSeeds.forEach(([x, y, s], i) => {
+const d = Math.hypot(x + Math.sin(t + s) * 1.8 - x0, y + Math.cos(t * 0.9 + s) * 1.8 - y0);
+if (d < near) {
+next = near;
+near = d;
+own = i;
+} else if (d < next) next = d;
+});
+const wall = Math.max(0, 1 - (next - near) / 1.7);
+dot(c, x0, y0, 0.9 + wall * 0.7, a >= 0 ? 0.14 + (own % 3) * 0.08 + wall * 0.75 : 0);
+}
+},
+peel: (c, t) => {
+const open = 0.5 - 0.5 * Math.cos(t * 1.1);
+for (let i = 0; i < 190; i++) {
+const q = i / 190;
+const a = q * TAU * 5.5 + t * 0.7;
+const wide = Math.sin(q * Math.PI) ** 0.6 * (5.5 + open * 4.5);
+const front = Math.sin(a);
+dot(c, Math.cos(a) * wide, (q - 0.5) * (14 + open * 7) + front * 1.5, 1.1 + front * 0.4, 0.45 + front * 0.4);
+}
+},
+rutt: (c, t) => {
+for (let j = 0; j < 9; j++) for (let i = 0; i < 27; i++) {
+const x = i - 13;
+const bump = Math.exp(-(x * x) / 26) * (3 + 2.4 * Math.sin(x * 0.7 + j * 0.8 + t * 1.8));
+const beam = Math.exp(-(((j / 9 - ((t * 0.4) % 1)) * 7) ** 2));
+dot(c, x, j * 2.2 - 6 - Math.max(0, bump), 0.9, 0.3 + bump * 0.08 + beam * 0.5);
+}
+},
+arcs: (c, t) => {
+const tick = Math.floor(t * 9);
+const noise = (i) => ((Math.sin((i + tick * 13.7) * 91.7) * 43758.5) % 1);
+for (const [x, y] of ring(16, 4.2)) dot(c, x, y, 1.1, 0.5);
+for (let k = 0; k < 3; k++) {
+const a = k * 2.1 + Math.floor(t * 2) * 1.3;
+let off = 0;
+for (let i = 0; i < 22; i++) {
+const r = 4.2 + i * 0.42;
+off += noise(i + k * 40) * 0.9;
+dot(c, Math.cos(a) * r - Math.sin(a) * off * 0.8, Math.sin(a) * r * 0.9 + Math.cos(a) * off * 0.8, 1.1 - i * 0.025, 1 - i * 0.028);
+}
+}
+},
+raster: (c, t) => {
+for (const [x, y] of grid(10, 8, 2.8, 2.8)) {
+const shade = Math.max(0, 1 - Math.hypot(x - Math.sin(t) * 4, y - Math.cos(t * 0.8) * 3) / 11);
+c.globalAlpha = 0.25 + shade * 0.75;
+if (shade > 0.66) {
+c.fillRect(x - 1, y - 0.35, 2, 0.7);
+c.fillRect(x - 0.35, y - 1, 0.7, 2);
+} else if (shade > 0.36) c.fillRect(x - 1, y - 0.35, 2, 0.7);
+else if (shade > 0.05) c.fillRect(x - 0.35, y - 0.35, 0.7, 0.7);
+}
+},
+liquid: (c, t) => {
+for (let k = 0; k < 9; k++) for (const [x, y, q] of ring(20, 3.4 + k * 0.95)) {
+const s = k * 0.22;
+const wx = Math.sin(y * 0.42 + t * 1.2 - s) * s * 3.2, wy = Math.cos(x * 0.38 - t - s) * s * 2.4;
+dot(c, x + wx, y * 0.85 + wy, 1.35 - k * 0.07, (1 - k / 9) * (0.55 + 0.45 * Math.sin(q * TAU * 2 + k)));
+}
+},
 inners: (c, t) => {
 const p = t * TAU / 4;
 for (let j = 0; j < 8; j++) for (let i = 0; i < 24; i++) {
@@ -68,17 +187,6 @@ const u = 0.55 * Math.sin(x * 0.62 + Math.sin(y * 0.54 + p) * 1.6);
 const v = 0.45 * Math.cos(y * 0.7 + Math.cos(x * 0.42 - p) * 2);
 const rim = Math.max(0, 1 - Math.abs(u + v - 0.18) * 2.6);
 dot(c, x, y - rim * 0.8, 0.85 + rim * 1.1, 0.22 + rim * 0.75);
-}
-},
-impossible: (c, t) => {
-const p = t * TAU / 4;
-for (let j = 0; j < 3; j++) for (let i = 0; i < 24; i++) {
-const a = i / 24 * TAU;
-const warp = 1 + 0.24 * Math.cos(a * 3 + p) + 0.17 * Math.cos(a * 4 - p);
-const x = Math.cos(a) * (8 + j * 1.4) * warp;
-const z = Math.sin(a) * (7 + j) * warp;
-const y = (j - 1) * 4.4;
-dot(c, x * Math.cos(p) + z * Math.sin(p), y + (z * Math.cos(p) - x * Math.sin(p)) * 0.38, j === 1 ? 1.6 : 1.1, 0.58 + 0.35 * Math.sin(a - p));
 }
 },
 causalWounds: (c, t) => {
@@ -574,27 +682,42 @@ canvas.style.height = H * K + 'px';
 const ctx = canvas.getContext('2d');
 let raf = 0;
 let t0 = 0;
+let color = getColor();
 const paint = (t) => {
 ctx.setTransform(dpr * K, 0, 0, dpr * K, 0, 0);
-drawPreview(ctx, id, t, getColor(), W, H);
-};
-const frame = (now) => {
-paint((now - t0) / 1000 + 0.7);
-raf = requestAnimationFrame(frame);
-};
-const start = () => {
-if (raf || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-t0 = performance.now();
-raf = requestAnimationFrame(frame);
+drawPreview(ctx, id, t, color, W, H);
 };
 const stop = () => {
 if (!raf) return;
 cancelAnimationFrame(raf);
 raf = 0;
-paint(0.9);
+window.removeEventListener('blur', stop);
+if (canvas.isConnected) paint(0.9);
+};
+const frame = (now) => {
+if (!canvas.isConnected || !card.isConnected || document.hidden || card.offsetParent === null) {
+stop();
+return;
+}
+paint((now - t0) / 1000 + 0.7);
+raf = requestAnimationFrame(frame);
+};
+const start = () => {
+if (raf || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+color = getColor();
+t0 = performance.now();
+window.addEventListener('blur', stop, { once: true });
+raf = requestAnimationFrame(frame);
 };
 card.addEventListener('pointerenter', start);
 card.addEventListener('pointerleave', stop);
+card.addEventListener('pointercancel', stop);
 paint(0.9);
-return { refresh: () => !raf && paint(0.9) };
+return {
+refresh: () => {
+color = getColor();
+if (!raf) paint(0.9);
+},
+stop,
+};
 }

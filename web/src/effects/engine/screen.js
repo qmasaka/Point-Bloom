@@ -41,46 +41,66 @@ if (f) this.screenLoad(f);
 });
 inp.click();
 }
+_cancelScreenLoad() {
+this._scrPending?.();
+this._scrPending = null;
+}
 screenLoad(file) {
+this._cancelScreenLoad();
 const url = URL.createObjectURL(file);
-const hadAudio = this.sourceType === 'video' && this._vidEl && this._vidEl === this._scrFile?.media;
+const isVideo = !file.type.startsWith('image/');
+const media = isVideo ? document.createElement('video') : new Image();
+if (isVideo) {
+media.muted = true;
+media.loop = true;
+media.playsInline = true;
+media.preload = 'auto';
+}
+const detach = () => {
+media.onloadeddata = media.onload = media.onerror = null;
+};
+const release = () => {
+detach();
+if (isVideo) media.pause();
+media.removeAttribute('src');
+if (isVideo) media.load();
+URL.revokeObjectURL(url);
+};
+const commit = () => {
+if (this._scrPending !== release) return;
+let tex;
+try {
+tex = this._screenTex(media, isVideo);
+} catch (e) {
+this._cancelScreenLoad();
+return;
+}
+detach();
+this._scrPending = null;
+const previous = this._scrFile;
+const hadAudio = this.sourceType === 'video' && this._vidEl && this._vidEl === previous?.media;
 if (hadAudio) this._disconnectVideo();
-this._scrFile?.dispose();
-if (file.type.startsWith('image/')) {
-const img = new Image();
-img.onload = () => {
-const tex = this._screenTex(img, false);
-this._scrFile = { el: { videoWidth: img.naturalWidth, videoHeight: img.naturalHeight }, media: img, tex, dispose: () => { tex.dispose(); URL.revokeObjectURL(url); } };
+previous?.dispose();
+const el = isVideo ? media : { videoWidth: media.naturalWidth, videoHeight: media.naturalHeight };
+this._scrFile = { el, media, tex, dispose: () => { tex.dispose(); release(); } };
 this._scrName = file.name;
 this.state.layers.vscreen.source = 'file';
-this.app.toast('Для «Экрана» выбрано: ' + file.name, 'ok', 2200);
+if (isVideo) media.play().catch(() => {});
 if (hadAudio) {
 this._vidEl = null;
-if (this.pm.kind === 'video') this.useVideoAudio().catch(() => {});
+if (isVideo || this.pm.kind === 'video') this.useVideoAudio(isVideo ? media : this.pm.el).catch(() => {});
 }
+this.app.toast('Для «Экрана» выбрано: ' + file.name, 'ok', 2200);
 this.app.viewport.invalidate();
 this.emit();
 };
-img.src = url;
-return;
-}
-const v = document.createElement('video');
-v.muted = true;
-v.loop = true;
-v.playsInline = true;
-v.preload = 'auto';
-v.src = url;
-v.addEventListener('loadeddata', () => {
-const tex = this._screenTex(v, true);
-this._scrFile = { el: v, media: v, tex, dispose: () => { v.pause(); tex.dispose(); URL.revokeObjectURL(url); } };
-this._scrName = file.name;
-this.state.layers.vscreen.source = 'file';
-v.play().catch(() => {});
-if (hadAudio) this.useVideoAudio(v).catch(() => {});
-this.app.toast('Для «Экрана» выбрано: ' + file.name, 'ok', 2200);
-this.app.viewport.invalidate();
-this.emit();
-});
+this._scrPending = release;
+if (isVideo) media.onloadeddata = commit;
+else media.onload = commit;
+media.onerror = () => {
+if (this._scrPending === release) this._cancelScreenLoad();
+};
+media.src = url;
 }
 _screenTick(u) {
 const L = this.state.layers.vscreen;

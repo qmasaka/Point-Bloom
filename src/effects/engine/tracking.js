@@ -6,13 +6,20 @@ import { FX_ACTIONS } from '../state/layers.js';
 import { makeCamMovable } from '../ui/fx-cam-float.js';
 
 export class TrackingPart {
+	get camOn() {
+		return !!(this.camTracker || this._camRequest);
+	}
+
 	async toggleMotionCam() {
-		if (this.camTracker && this.camTracker.running) {
+		if (!this.active) return;
+		if (this.camOn) {
 			this._stopCam();
 			this.app.toast('Камера выключена');
 			this.emit();
 			return;
 		}
+		const request = this._camRequest = {};
+		const current = () => this.active && this._camRequest === request;
 		this._camBusy = true;
 		this._mountCam(null, 'Включаю камеру…');
 		try {
@@ -23,37 +30,63 @@ export class TrackingPart {
 			this._mountCam(t);
 			try {
 				await t.start();
+				if (!current()) return;
 				this.app.toast('Камера включена: покажите ладонь', 'ok');
 			} catch (err) {
+				if (!current()) return;
 				if (!err.handsLoadFailed) throw err;
 				t.stop();
 				t = new MotionCamTracker((f) => this._onCamFrame(f));
 				this.camTracker = t;
 				this._mountCam(t);
 				await t.start();
+				if (!current()) return;
 				this.app.toast('Не удалось загрузить распознавание рук. Работает по движению в кадре', 'warn');
 			}
 			this._camPos = null;
 		} catch (err) {
+			if (!current()) return;
 			this._stopCam();
 			this.app.toast('Нет доступа к веб-камере: разрешите её в браузере', 'error');
+			this.emit();
+		} finally {
+			if (current()) {
+				this._camRequest = null;
+				this._camBusy = false;
+				this.emit();
+			}
 		}
-		this._camBusy = false;
-		this.emit();
 	}
 
 	_stopCam() {
-		if (this.camTracker) this.camTracker.stop();
+		this._camRequest = null;
+		this._camBusy = false;
+		this.camTracker?.stop();
+		this.camTracker = null;
 		this.state.layers.camTrack.on = false;
+		this._unmountCam();
+		this._releaseHandActions();
+	}
+
+	_unmountCam() {
+		this.camBox?._camCleanup?.();
 		this.camBox?.remove();
-		this.camBox = null;
+		this.camBox = this.camHint = null;
+	}
+
+	_releaseHandActions() {
+		this._handActionsOn = false;
+		if ((this._camT ?? -9) >= (this._moveT ?? -9) && this._camT != null) this.mouseOn = false;
+		this._camT = this._handsT = this._brushHand = undefined;
 		this._camActive = false;
+		this._handState?.clear();
+		this._grabs?.clear();
 		this._handPtrs = [];
 		this._hands = [];
 		this._stretchTarget = 1;
 		this._stretchBase = null;
 		this._spin = null;
-		this._handGrav = null;
+		this._handGrav = this._handSlice = null;
 		this._handDis = false;
 		for (const [id, was] of this._handFx || []) this.state.layers[id].on = was;
 		this._handFx = null;
@@ -69,7 +102,7 @@ export class TrackingPart {
 	}
 
 	_mountCam(tracker, status) {
-		this.camBox?.remove();
+		this._unmountCam();
 		this.camHint = document.createElement('div');
 		this.camHint.className = 'fx-cam-text';
 		this.camHint.textContent = status || 'Покажите ладонь перед камерой';
@@ -99,6 +132,8 @@ export class TrackingPart {
 		t.sens = cfg.sens;
 		t.smooth = cfg.smooth;
 		if (this.camBox) this.camBox.hidden = cfg.preview !== 'on';
+		if (!cfg.on) return;
+		this._handActionsOn = true;
 		if (f.kind === 'hands') return this._onHands(f, cfg);
 		const txt = f.active ? 'Движение найдено' : 'Помашите рукой перед камерой';
 		if (this.camHint && this.camHint.textContent !== txt) this.camHint.textContent = txt;
@@ -189,7 +224,10 @@ export class TrackingPart {
 			} else if (a === 'gravity') {
 				if (fl) grav = fl;
 			} else if (a.startsWith('fx:')) wantFx.add(a.slice(3));
-			else if (a === 'break') wantBreak = true;
+			else if (a === 'break') {
+				wantBreak = true;
+				wantFx.add('physics');
+			}
 			else if (a === 'dissolve') wantDis = true;
 			else if (a === 'brush') {
 				brushNow = true;

@@ -2,9 +2,9 @@
 	const S = (window.__smoke = { done: false, steps: [], errors: [], report: null });
 	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 	const q = (s, root = document) => [...root.querySelectorAll(s)];
-	const clickText = (sel, text) => {
-		const el = q(sel).find((e) => e.innerText && e.innerText.trim() === text);
-		if (!el) throw new Error('не найден элемент: ' + text);
+	const press = (sel) => {
+		const el = document.querySelector(sel);
+		if (!el) throw new Error('не найден элемент: ' + sel);
 		el.click();
 	};
 
@@ -97,13 +97,13 @@
 	(async () => {
 		try {
 			await sleep(1500);
-			await step('загрузка демо-модели', () => clickText('button, div', 'Demo model'), 2500);
+			await step('загрузка демо-модели', () => press('#btnEmptyDemo'), 2500);
 			const app = window.__app;
 			const fx = app.ui.effectsEngine;
 			await step(
 				'вход в «Эффекты»',
 				async () => {
-					clickText('[role=tab], button, div', 'Effects');
+					press('#modeSwitch [data-ws=fx]');
 					for (let i = 0; i < 400; i++) {
 						await sleep(50);
 						if (fx.active && fx.points && (fx.points.visible || (fx.backend && fx.backend.kind === 'webgpu' && fx.backend.canvas && !fx.backend.useGl))) return 'готово за ' + i * 50 + ' мс';
@@ -143,11 +143,11 @@
 				fx.state.look.bloom = 0;
 				fx.state.layers.feedback.on = false;
 			}, 2500);
-			await step('в редактор', () => clickText('[role=tab], button, div', 'Editor'), 2000);
+			await step('в редактор', () => press('#modeSwitch [data-ws=edit]'), 2000);
 			await step(
 				'снова в «Эффекты»',
 				async () => {
-					clickText('[role=tab], button, div', 'Effects');
+					press('#modeSwitch [data-ws=fx]');
 					for (let i = 0; i < 400; i++) {
 						await sleep(50);
 						if (fx.active && fx.points && (fx.points.visible || (fx.backend && fx.backend.kind === 'webgpu' && fx.backend.canvas && !fx.backend.useGl))) return 'готово за ' + i * 50 + ' мс';

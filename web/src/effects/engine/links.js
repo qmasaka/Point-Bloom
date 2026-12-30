@@ -29,7 +29,7 @@ z0 = Math.min(z0, T[p + 2]); z1 = Math.max(z1, T[p + 2]);
 }
 const ex = Math.max(x1 - x0, 0.01), ey = Math.max(y1 - y0, 0.01), ez = Math.max(z1 - z0, 0.01);
 const spacing = Math.sqrt((2 * (ex * ey + ey * ez + ex * ez)) / S);
-const cell = Math.min(R, Math.max(0.03, spacing * 1.5));
+const cell = Math.min(R, Math.max(0.03, spacing * 1.5, R / 4));
 const rings = Math.ceil(R / cell);
 const key = (x, y, z) => (x * 73856093) ^ (y * 19349663) ^ (z * 83492791);
 const grid = new Map();

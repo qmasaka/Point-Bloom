@@ -40,7 +40,6 @@ export class CrumblePart {
 
 	_crumbleTick(P, dt, u) {
 		const C = this._crumble ||= { times: new Float32Array(BINS).fill(-1), damage: 0, last: 0, phase: 'break', hold: 0, asm: 0 };
-		const level = this.levels || { bass: 0, mid: 0, high: 0, beat: 0 };
 		const heard = this._heardLevel(P);
 		if (C.phase === 'break') {
 			const rise = dt * (P.idle * 0.08 + heard * 0.35) * (P.pace ?? 1);

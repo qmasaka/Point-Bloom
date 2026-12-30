@@ -68,22 +68,23 @@ function importantSampler(count, score) {
 	let lo = Infinity;
 	let hi = -Infinity;
 	for (let i = 0; i < count; i++) {
-		const v = Math.log(Math.max(score(i), 1e-9));
-		vals[i] = v;
+		vals[i] = Math.log(Math.max(score(i), 1e-9));
+		const v = vals[i];
 		if (v < lo) lo = v;
 		if (v > hi) hi = v;
 	}
 	const k = (B - 1) / Math.max(1e-6, hi - lo);
-	for (let i = 0; i < count; i++) hist[Math.floor((vals[i] - lo) * k)]++;
+	const bin = (i) => Math.min(B - 1, Math.max(0, Math.floor((vals[i] - lo) * k) || 0));
+	for (let i = 0; i < count; i++) hist[bin(i)]++;
 	let cut = B;
 	let acc = 0;
 	while (cut > 0 && acc + hist[cut - 1] <= MAX_SPLATS) acc += hist[--cut];
 	const pick = [];
-	for (let i = 0; i < count; i++) if (Math.floor((vals[i] - lo) * k) >= cut) pick.push(i);
+	for (let i = 0; i < count; i++) if (bin(i) >= cut) pick.push(i);
 	const room = MAX_SPLATS - pick.length;
 	if (room > 0) {
 		const edge = [];
-		for (let i = 0; i < count; i++) if (Math.floor((vals[i] - lo) * k) === cut - 1) edge.push(i);
+		for (let i = 0; i < count; i++) if (bin(i) === cut - 1) edge.push(i);
 		const step = edge.length / Math.max(1, room);
 		for (let j = 0; j < room && j * step < edge.length; j++) pick.push(edge[Math.floor(j * step)]);
 		pick.sort((a, b) => a - b);
@@ -397,7 +398,7 @@ function splatNormals(pos, opa, axis, flat, n) {
 	const yLow = ys[Math.floor(ys.length * 0.02)] ?? 0;
 	const yHigh = ys[Math.floor(ys.length * 0.98)] ?? 1;
 	const ay = yLow - Math.max(1e-3, (yHigh - yLow) * 0.02);
-	const votes = splatViewVotes(pos, opa, axis, flat, n, cx, (yLow + yHigh) / 2, cz);
+	const votes = flat.includes(1) ? splatViewVotes(pos, opa, axis, flat, n, cx, (yLow + yHigh) / 2, cz) : null;
 	const out = new Float32Array(n * 3);
 	for (let i = 0; i < n; i++) {
 		const dx = pos[i * 3] - cx;
@@ -410,11 +411,13 @@ function splatNormals(pos, opa, axis, flat, n) {
 			nx = axis[i * 3];
 			ny = axis[i * 3 + 1];
 			nz = axis[i * 3 + 2];
-			const v = votes[i];
-			if (flat[i] === 1 && (v < 0 || (v === 0 && nx * dx + ny * dy + nz * dz < 0))) {
-				nx = -nx;
-				ny = -ny;
-				nz = -nz;
+			if (flat[i] === 1) {
+				const v = votes[i];
+				if (v < 0 || (v === 0 && nx * dx + ny * dy + nz * dz < 0)) {
+					nx = -nx;
+					ny = -ny;
+					nz = -nz;
+				}
 			}
 		}
 		const l = Math.hypot(nx, ny, nz);

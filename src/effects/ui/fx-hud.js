@@ -16,6 +16,7 @@ export class TrackerHud {
 		this.t = 0;
 		this.beatSeen = 0;
 		this._v = new THREE.Vector3();
+		this._prev = new THREE.Vector3();
 	}
 
 	_fit() {
@@ -135,7 +136,7 @@ export class TrackerHud {
 			} else if (it.offOk) {
 				off.multiplyScalar(Math.exp(-dt * 8));
 			}
-			const before = it.pos.clone();
+			const before = this._prev.copy(it.pos);
 			it.pos.lerp(it.target, 1 - Math.exp(-dt * Math.max(this.follow ? 20 : 0, 6.5 * sp)));
 			it.speed += (it.pos.distanceTo(before) / Math.max(dt, 1e-3) - it.speed) * 0.2;
 			it.touch += (1 - Math.min(1, it.pos.distanceTo(it.target) * 2.5) - it.touch) * 0.15;
@@ -152,7 +153,9 @@ export class TrackerHud {
 		const ctx = this.ctx;
 		if (!points || alpha < 0.02) return;
 		const dpx = [];
-		for (const it of this.items.slice(0, Math.round(cfg.count))) {
+		const limit = Math.min(this.items.length, Math.round(cfg.count));
+		for (let idx = 0; idx < limit; idx++) {
+			const it = this.items[idx];
 			const v = this._v.copy(it.pos);
 			if (it.off) v.add(it.off);
 			points.localToWorld(v);
@@ -177,7 +180,7 @@ export class TrackerHud {
 			const pairs = [];
 			const seen = new Set();
 			const add = (i, j) => {
-				const k = i < j ? i * 100 + j : j * 100 + i;
+				const k = i < j ? i * 1000 + j : j * 1000 + i;
 				if (i === j || seen.has(k)) return;
 				seen.add(k);
 				pairs.push([dpx[i], dpx[j]]);
@@ -299,18 +302,24 @@ export class TrackerHud {
 				const id = String(it.id).padStart(2, '0');
 				const pc = Math.round(it.conf * 100);
 				const kind = cfg.labelInfo || 'full';
-				const lines = {
-					full: [`ТОЧКА ${id}  ${pc}%`, `X ${it.pos.x.toFixed(2)}  Y ${it.pos.y.toFixed(2)}`, `V ${it.speed.toFixed(2)}  Z ${it.pos.z.toFixed(2)}`],
-					id: [`№ ${id}`],
-					conf: [`${id}  ${pc}%`],
-					coords: [`X ${it.pos.x.toFixed(2)}`, `Y ${it.pos.y.toFixed(2)}`, `Z ${it.pos.z.toFixed(2)}`],
-					speed: [`${id}`, `СКОРОСТЬ ${it.speed.toFixed(2)}`],
-					bars: [`${id}`, 'bar:' + it.conf, 'bar:' + Math.min(1, it.speed * 0.5)],
-					dist: [`${id}`, `ДО ЦЕНТРА ${it.pos.length().toFixed(2)}`],
-				}[kind] || [];
+				let lines;
+				if (kind === 'full') lines = [tr(`ТОЧКА ${id}  ${pc}%`), `X ${it.pos.x.toFixed(2)}  Y ${it.pos.y.toFixed(2)}`, `V ${it.speed.toFixed(2)}  Z ${it.pos.z.toFixed(2)}`];
+				else if (kind === 'id') lines = [`№ ${id}`];
+				else if (kind === 'conf') lines = [`${id}  ${pc}%`];
+				else if (kind === 'coords') lines = [`X ${it.pos.x.toFixed(2)}`, `Y ${it.pos.y.toFixed(2)}`, `Z ${it.pos.z.toFixed(2)}`];
+				else if (kind === 'speed') lines = [`${id}`, tr(`СКОРОСТЬ ${it.speed.toFixed(2)}`)];
+				else if (kind === 'bars') lines = [`${id}`, 'bar:' + it.conf, 'bar:' + Math.min(1, it.speed * 0.5)];
+				else if (kind === 'dist') lines = [`${id}`, tr(`ДО ЦЕНТРА ${it.pos.length().toFixed(2)}`)];
+				else lines = [];
 				const lh = fs + 2;
-				const boxH = lines.length * lh + 4;
-				const w0 = Math.max(60 * ls, ...lines.map((t) => (t.startsWith('bar:') ? 70 * ls : ctx.measureText(t).width))) + 8;
+				const boxH = lines.length * lh + 6;
+				let maxW = 60 * ls;
+				for (let i = 0; i < lines.length; i++) {
+					const t = lines[i];
+					const tw = t.startsWith('bar:') ? 70 * ls : ctx.measureText(t).width;
+					if (tw > maxW) maxW = tw;
+				}
+				const w0 = maxW + 8;
 				ctx.strokeStyle = rgba(c0, 0.5 * alpha);
 				ctx.beginPath();
 				ctx.moveTo(x1, y0);
@@ -318,21 +327,22 @@ export class TrackerHud {
 				ctx.stroke();
 				if (cfg.labelBg === 'on') {
 					ctx.fillStyle = `rgba(11,13,17,${0.55 * Math.min(1, alpha)})`;
-					ctx.fillRect(tx - 4, y0 - fs, w0, boxH);
+					ctx.fillRect(tx - 4, y0 - 7, w0, boxH);
 				}
-				lines.forEach((t, i) => {
+				for (let i = 0; i < lines.length; i++) {
+					const t = lines[i];
 					const yy = y0 - 5 + i * lh + (i ? 3 : 0);
 					if (t.startsWith('bar:')) {
 						const v = Math.max(0, Math.min(1, parseFloat(t.slice(4))));
 						ctx.fillStyle = rgba(c0, 0.25 * alpha);
-						ctx.fillRect(tx, yy - fs * 0.6, 64 * ls, fs * 0.45);
+						ctx.fillRect(tx, yy + fs * 0.25, 64 * ls, fs * 0.45);
 						ctx.fillStyle = rgba(c2, 0.9 * Math.min(1, alpha));
-						ctx.fillRect(tx, yy - fs * 0.6, 64 * ls * v, fs * 0.45);
-						return;
+						ctx.fillRect(tx, yy + fs * 0.25, 64 * ls * v, fs * 0.45);
+						continue;
 					}
 					ctx.fillStyle = rgba(c2, (i ? 0.78 : 1) * Math.min(1, alpha));
-					ctx.fillText(tr(t), tx, yy);
-				});
+					ctx.fillText(t, tx, yy);
+				}
 			}
 		}
 	}
@@ -456,7 +466,23 @@ export class TrackerHud {
 	}
 }
 
+const _rgbCache = new Map();
 function rgba(hex, a) {
-	const n = parseInt(hex.slice(1), 16);
-	return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${Math.max(0, Math.min(1, a))})`;
+	let rgb = _rgbCache.get(hex);
+	if (!rgb) {
+		if (typeof hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(hex)) {
+			const n = parseInt(hex.slice(1), 16);
+			rgb = `${n >> 16},${(n >> 8) & 255},${n & 255}`;
+		} else if (typeof hex === 'string' && /^#[0-9a-fA-F]{3}$/.test(hex)) {
+			const r = parseInt(hex[1] + hex[1], 16);
+			const g = parseInt(hex[2] + hex[2], 16);
+			const b = parseInt(hex[3] + hex[3], 16);
+			rgb = `${r},${g},${b}`;
+		} else {
+			rgb = '255,255,255';
+		}
+		if (_rgbCache.size > 256) _rgbCache.clear();
+		_rgbCache.set(hex, rgb);
+	}
+	return `rgba(${rgb},${Math.max(0, Math.min(1, a))})`;
 }

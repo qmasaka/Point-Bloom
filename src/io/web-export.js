@@ -23,7 +23,7 @@ export function embedSnippet({ glb = 'model.glb', usdz = null, poster = 'poster.
 	return `<script type="module" src="${MODEL_VIEWER_URL}"></script>\n<model-viewer ${attrs.join(' ')}></model-viewer>`;
 }
 
-function pageHtml({ title, bg, glb, usdz, poster, autoRotate, ar }) {
+function pageHtml({ title, bg, glb, poster, autoRotate, ar }) {
 	const attrs = [
 		`src="${glb}"`,
 		poster ? `poster="${poster}"` : '',
@@ -34,7 +34,6 @@ function pageHtml({ title, bg, glb, usdz, poster, autoRotate, ar }) {
 		'shadow-intensity="1"',
 		'environment-image="neutral"',
 		ar ? 'ar ar-modes="webxr scene-viewer quick-look"' : '',
-		ar && usdz ? `ios-src="${usdz}"` : '',
 	].filter(Boolean);
 	return `<!doctype html>
 <html lang="ru">
@@ -85,6 +84,16 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(FOV, 1, 0.001, 1000);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
+let renderFrame = 0;
+function requestRender() {
+	if (renderFrame) return;
+	renderFrame = requestAnimationFrame(() => {
+		renderFrame = 0;
+		controls.update();
+		renderer.render(scene, camera);
+	});
+}
+controls.addEventListener('change', requestRender);
 function sprite(shape) {
 	if (shape === 'square') return null;
 	const c = document.createElement('canvas');
@@ -101,13 +110,21 @@ function sprite(shape) {
 new GLTFLoader().load(${JSON.stringify(glb)}, (gltf) => {
 	scene.add(gltf.scene);
 	const k = 1 / Math.tan((FOV * Math.PI) / 360);
+	let hasMeshes = false;
 	gltf.scene.traverse((n) => {
+		if (n.isMesh) hasMeshes = true;
 		if (!n.isPoints) return;
 		const size = (n.userData && n.userData.pointSize) || 0.01;
 		const tex = sprite((n.userData && n.userData.pointShape) || 'circle');
 
 		n.material = new THREE.PointsMaterial({ size: size * k, vertexColors: !!n.geometry.attributes.color, sizeAttenuation: true, map: tex, alphaTest: tex ? 0.5 : 0, transparent: false });
 	});
+	if (hasMeshes) {
+		const fill = new THREE.HemisphereLight(0xffffff, 0xc4c4c4, 1.5);
+		const key = new THREE.DirectionalLight(0xffffff, 2);
+		key.position.set(3, 5, 4);
+		scene.add(fill, key);
+	}
 	const box = new THREE.Box3().setFromObject(gltf.scene);
 	const c = box.getCenter(new THREE.Vector3());
 	const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 1e-3);
@@ -115,16 +132,17 @@ new GLTFLoader().load(${JSON.stringify(glb)}, (gltf) => {
 	camera.position.copy(c).add(new THREE.Vector3(0, r * 0.35, r / Math.sin((FOV * Math.PI) / 360) * 0.9));
 	camera.far = r * 100;
 	camera.updateProjectionMatrix();
+	requestRender();
 });
 function resize() {
 	const w = window.innerWidth, h = window.innerHeight;
 	renderer.setSize(w, h, false);
 	camera.aspect = w / h;
 	camera.updateProjectionMatrix();
+	requestRender();
 }
 window.addEventListener('resize', resize);
 resize();
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
 </script>
 </body>
 </html>
@@ -175,7 +193,7 @@ async function makePoster(app, bg) {
 			ctx.fillStyle = BG[bg] || BG.dark;
 			ctx.fillRect(0, 0, W, H);
 		}
-		ctx.drawImage(r.domElement, 0, 0, W, H);
+		ctx.drawImage(vp.captureCanvas(), 0, 0, W, H);
 	} finally {
 		Object.assign(o, keepOverlays);
 		helper.visible = helperVisible;
@@ -213,22 +231,13 @@ export async function exportForWeb(app, o, progress) {
 	const glb = await exportModel(app, glbOpts, (t, p) => progress && progress(t, 0.08 + p * 0.5));
 	progress && progress('Делаю постер', 0.65);
 	const poster = await makePoster(app, w.bg);
-	let usdz = null;
-	if (false) {
-		progress && progress('Готовлю USDZ для iPhone', 0.75);
-		try {
-			usdz = await exportModel(app, { ...glbOpts, format: 'usdz' }, () => {});
-		} catch (e) {
-			warnings.push('USDZ для iPhone не создан: ' + (e.message || e));
-		}
-	}
 	const posterName = 'poster.' + poster.ext;
 	const common = { title, bg: w.bg, autoRotate: false, ar: false };
-	const info = { ...glb.info, format: 'web', glbBytes: glb.info.bytes, usdzBytes: usdz ? usdz.info.bytes : 0, ms: 0 };
+	const info = { ...glb.info, format: 'web', glbBytes: glb.info.bytes, ms: 0 };
 	let blob, filename, files;
 	const hasPoints = glb.info.points > 0;
-	const makePage = (glbRef, posterRef) => (hasPoints ? pointsPageHtml({ title, bg: w.bg, glb: glbRef }) : pageHtml({ ...common, glb: glbRef, poster: posterRef, usdz: usdz ? 'model.usdz' : null }));
-	const snippet = hasPoints ? '<iframe src="index.html" style="width:100%;height:480px;border:0" title="3D"></iframe>' : embedSnippet({ ...common, glb: 'model.glb', poster: posterName, usdz: usdz ? 'model.usdz' : null });
+	const makePage = (glbRef, posterRef) => (hasPoints ? pointsPageHtml({ title, bg: w.bg, glb: glbRef }) : pageHtml({ ...common, glb: glbRef, poster: posterRef }));
+	const snippet = hasPoints ? '<iframe src="index.html" style="width:100%;height:480px;border:0" title="3D"></iframe>' : embedSnippet({ ...common, glb: 'model.glb', poster: posterName });
 
 	if (w.single) {
 		progress && progress('Упаковываю в один файл', 0.85);
@@ -263,7 +272,6 @@ export async function exportForWeb(app, o, progress) {
 			{ name: 'model.glb', bytes: new Uint8Array(await glb.blob.arrayBuffer()) },
 			{ name: posterName, bytes: new Uint8Array(await poster.blob.arrayBuffer()) },
 		];
-		if (usdz) list.push({ name: 'model.usdz', bytes: new Uint8Array(await usdz.blob.arrayBuffer()) });
 		list.push({ name: 'README.txt', bytes: enc.encode(readme) });
 		blob = makeZip(list);
 		filename = `${name}-web.zip`;

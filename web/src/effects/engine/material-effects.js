@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
-import { FabricHistory, MaterialDrawing, drawFabric, drawInners, drawShell, growthCycle, makeScreenColor, pulseMaterial } from './material-drawing.js';
+import { FabricHistory, MaterialDrawing, drawFabric, drawInners, drawShell, makeScreenColor, pulseMaterial } from './material-drawing.js';
 import { MaterialVideo } from './material-video.js';
 import { makeVolume, mediaBounds } from './material-volume.js';
 let glowSprite = null;
@@ -40,13 +40,15 @@ return { parts, key: '', flow: null, base: null, wide: glowing };
 }
 function present(root, id, key, build, now = 0, stamp = '') {
 const part = root.userData[id] ||= makePart(root, id);
-if (build && part.key && part.key !== key && now - (part.built ?? -1) < 0.14) return Object.values(part.parts).some((x) => x.visible);
+if (build && part.key && part.stamp === stamp && part.key !== key && now - (part.built ?? -1) < 0.14) return Object.values(part.parts).some((x) => x.visible);
 if (!build || part.key !== key) {
 if (build) part.built = now;
 if (build && (part.stamp !== stamp || !part.key)) {
 part.stamp = stamp;
-part.started = now;
+part.elapsed = 0;
 }
+part.lastPulse = undefined;
+part.videoVersion = undefined;
 const draw = build && new MaterialDrawing();
 if (draw) build(draw);
 part.flow = {};
@@ -106,6 +108,7 @@ o.material?.dispose();
 this._materialRoot = null;
 this._materialVolumes = null;
 this._materialFabric = null;
+this._materialInnerVideo = null;
 this._materialHideSource = false;
 }
 _materialVolume(media) {
@@ -138,7 +141,7 @@ volume.version = (this._materialVolumeVer = (this._materialVolumeVer || 0) + 1);
 this._materialVolumes = { tag, volume, geo: this.geometry };
 return volume;
 }
-_materialTick(layers, now) {
+_materialTick(layers, now, dt) {
 const { inners, temporalFabric, vscreen } = layers;
 const points = this.points;
 this._materialHideSource = false;
@@ -169,23 +172,23 @@ if (!screen) this._materialScreen = null;
 screen?.read(activeScreen, now);
 const projection = screen && vscreen.mode === 'project' ? Math.floor(now * 12) : 0;
 const ghost = inners.on && inners.shell === 'ghost';
-const innerShape = [volume?.version, pal, inners.mode, inners.density, inners.complexity, inners.roots, inners.reach, inners.trunk, inners.tips, inners.links, inners.bow, inners.ribs, inners.strands, inners.twist, inners.spread, inners.prune, inners.glow, inners.hue, inners.tone,
+const innerShape = [this.cloudKey, inners.mode].join(':');
+const innerKey = [volume?.version, pal, inners.mode, inners.density, inners.complexity, inners.roots, inners.reach, inners.trunk, inners.tips, inners.links, inners.bow, inners.ribs, inners.strands, inners.twist, inners.spread, inners.prune, inners.hue, inners.tone,
 screen?.version, screen && vscreen.mode, screen && vscreen.scale, screen && vscreen.rotate, screen && vscreen.bright, screen && vscreen.mix, projection].join(':');
-const innerKey = innerShape;
 const hasInner = present(root, 'inners', innerKey, inners.on
 ? (draw) => drawInners(draw, volume, inners, palette, removed, screen && makeScreenColor(screen, vscreen, points, viewport, this.shared))
 : null, now, innerShape);
 const anim = this.app.anim;
-const cycle = growthCycle(now, root.userData.inners.started, inners.flow ?? 1, inners.repeat ?? 'loop');
 const colorFeed = hasInner && inners.tone === 'video' && media && this.pm.el ? (this._materialInnerVideo ||= new MaterialVideo()) : null;
 colorFeed?.read(this.pm.el, now);
 if (!colorFeed) this._materialInnerVideo = null;
 if (hasInner) {
 const inner = root.userData.inners;
+inner.elapsed += dt * (inners.flow ?? 1);
 inner.parts.points.material.size = 0.03 * (inners.bead ?? 1);
 inner.parts.nodes.material.size = 0.075 * (inners.bead ?? 1);
 const frame = colorFeed?.rgba ? { rgba: colorFeed.rgba, w: colorFeed.w, h: colorFeed.h, version: colorFeed.version, halfX: mediaBounds(colorFeed.aspect).x, halfY: mediaBounds(colorFeed.aspect).y } : null;
-pulseMaterial(inner, now, inners.pulse ?? 0.7, inners.flow ?? 1, cycle, frame);
+pulseMaterial(inner, this._time, inners, frame);
 }
 const attrs = this.geometry.attributes;
 present(root, 'shell', [ghost, pal, volume?.version, this.cloudKey, attrs.aTarget.count, Math.round(this.morph * 50), anim.has ? Math.floor(anim.time * 12) : 0, media ? Math.floor(now * 4) : 0].join(':'), ghost

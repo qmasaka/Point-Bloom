@@ -1,7 +1,6 @@
 export const pointsRenderWGSL =  `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -13,10 +12,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -36,6 +32,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,
@@ -121,6 +118,39 @@ struct Frame {
 	uHypP: vec4f,
 	uCh: vec4f,
 	uChA: vec4f,
+	uGen: vec4f,
+	uGenT: vec4f,
+	uGenU: vec4f,
+	uAttr: vec4f,
+	uAttrP: vec4f,
+	uAttrQ: vec4f,
+	uFerro: vec4f,
+	uFerroP: vec4f,
+	uFerroQ: vec4f,
+	uFerroM: vec4f,
+	uFerroN: vec4f,
+	uSlime: vec4f,
+	uSlimeP: vec4f,
+	uSlimeQ: vec4f,
+	uSlimeG: vec4f,
+	uSlimeD: vec4f,
+	uOct: vec4f,
+	uOctP: vec4f,
+	uOctQ: vec4f,
+	uFoam: vec4f,
+	uFoamP: vec4f,
+	uFoamQ: vec4f,
+	uPeel: vec4f,
+	uPeelP: vec4f,
+	uPeelQ: vec4f,
+	uRutt: vec4f,
+	uRuttP: vec4f,
+	uRuttQ: vec4f,
+	uArc: vec4f,
+	uArcP: vec4f,
+	uArcQ: vec4f,
+	uArcA: array<vec4f, 12>,
+	uArcB: array<vec4f, 12>,
 	uFr: vec4f,
 	uFr2: vec4f,
 	uFr3: vec4f,
@@ -190,11 +220,14 @@ var<private> gl_FragColor: vec4f;
 var<private> gl_PointCoord: vec2f;
 
 fn frag_main_() {
+	if ((vSp.w < 0.0)) {
+		discard;
+	}
 	var c: vec2f = (gl_PointCoord - 0.5);
 	if ((vSp.w > 0.0)) {
 		var q: vec2f = vec2f(c.x, -c.y);
 		var pw: f32 = (0.5 * (((((vSp.x * q.x) * q.x) + (((2.0 * vSp.y) * q.x) * q.y)) + ((vSp.z * q.y) * q.y))));
-		if ((pw > min(4.0, (log(max((vSp.w * 40.0), 1e-4)) / fr.uLookP5.z)))) {
+		if ((pw > vD)) {
 			discard;
 		}
 		var sa: f32 = (((vSp.w * exp((-pw * fr.uLookP5.z))) * fr.uGhost) * ((1.0 - vDk)));
@@ -239,29 +272,30 @@ fn frag_main_() {
 		var sph: f32 = 1.0;
 		if (((fr.uShape > 1.5) && (fr.uShape < 2.5))) {
 			var n: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
-			sph = (0.4 + (0.75 * max(dot(n, normalize(vec3f(-0.4, 0.6, 0.7))), 0.0)));
+			sph = (0.4 + (0.75 * max(dot(n, vec3f(-0.3980149, 0.5970223, 0.6965260)), 0.0)));
 		}
 		var specCol: vec3f = vec3f(0.0);
 		if (((fr.uLookP4.x > 0.001) && (fr.uGlyph.x < 0.5))) {
 			var ns: vec3f = vec3f((c.x * 2.0), (-c.y * 2.0), sqrt(max(0.0, (1.0 - (4.0 * r2)))));
-			specCol = (((mix(vColor, vec3f(1.0), 0.65) * pow(max(dot(ns, normalize(vec3f(-0.35, 0.55, 0.75))), 0.0), 18.0)) * fr.uLookP4.x) * 1.4);
+			specCol = (((mix(vColor, vec3f(1.0), 0.65) * pow(max(dot(ns, vec3f(-0.3522082, 0.5534699, 0.7547319)), 0.0), 18.0)) * fr.uLookP4.x) * 1.4);
 		}
 		if ((vCoc > 0.01)) {
 			var bokeh: f32 = (1.0 - smoothstep(0.16, 0.25, r2));
 			core = mix(core, bokeh, (vCoc * 0.8));
 		}
-		var dofAlpha: f32 = ((1.0 / ((1.0 + (vCoc * 1.8)))) * clamp((((1.0 - smoothstep((0.5 - (0.4 * fr.uLookP3.z)), 0.5, dm))) * ((1.0 + (0.9 * fr.uLookP3.z)))), 0.0, 1.0));
+		var edgeAlpha: f32 = select(1.0, clamp((((1.0 - smoothstep((0.5 - (0.4 * fr.uLookP3.z)), 0.5, dm))) * ((1.0 + (0.9 * fr.uLookP3.z)))), 0.0, 1.0), (fr.uLookP3.z > 0.001));
+		var dofAlpha: f32 = (edgeAlpha / ((1.0 + (vCoc * 1.8))));
 		if ((fr.uAdd > 0.5)) {
 			var aura: f32 = pow(core, mix(1.8, 0.7, fr.uGlow));
 			var sizeK: f32 = (0.5 + fr.uGlow);
-			var col: vec3f = (((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * fr.uGhost) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
-			var ga: f32 = (((core * fr.uGhost) * dofAlpha) * ((1.0 - vDk)));
+			var col: vec3f = ((((((((vColor * ((0.08 + (aura * ((0.2 + (fr.uGlow * 0.28))))))) + ((vColor * vD) * 0.08))) * fr.uDens) * dofAlpha) * sph) * ((1.0 - vDk))) / ((sizeK * sizeK)));
+			var ga: f32 = ((core * dofAlpha) * ((1.0 - vDk)));
 			if ((fr.uFr.x > 0.5)) {
 				ga *= clamp((dot(vColor, vec3f(0.3, 0.59, 0.11)) * 5.0), 0.0, 1.0);
 			}
-			gl_FragColor = vec4f((col + (specCol * ga)), ga);
+			gl_FragColor = vec4f((col + (specCol * ga)), (ga * fr.uGhost));
 		} else {
-			gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), (dofAlpha * ((1.0 - vDk))));
+			gl_FragColor = vec4f((((vColor * (select(mix((0.55 + (0.45 * core)), 1.0, fr.uLookP3.w), 1.0, (fr.uFr.x > 0.5)))) * sph) + specCol), ((dofAlpha * ((1.0 - vDk))) * fr.uGhost));
 		}
 	}
 }
@@ -391,7 +425,6 @@ fn fs_raw(in: VOut) -> @location(0) vec4f {
 export const shadowRenderWGSL =  `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -403,10 +436,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -426,6 +456,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,
@@ -511,6 +542,39 @@ struct Frame {
 	uHypP: vec4f,
 	uCh: vec4f,
 	uChA: vec4f,
+	uGen: vec4f,
+	uGenT: vec4f,
+	uGenU: vec4f,
+	uAttr: vec4f,
+	uAttrP: vec4f,
+	uAttrQ: vec4f,
+	uFerro: vec4f,
+	uFerroP: vec4f,
+	uFerroQ: vec4f,
+	uFerroM: vec4f,
+	uFerroN: vec4f,
+	uSlime: vec4f,
+	uSlimeP: vec4f,
+	uSlimeQ: vec4f,
+	uSlimeG: vec4f,
+	uSlimeD: vec4f,
+	uOct: vec4f,
+	uOctP: vec4f,
+	uOctQ: vec4f,
+	uFoam: vec4f,
+	uFoamP: vec4f,
+	uFoamQ: vec4f,
+	uPeel: vec4f,
+	uPeelP: vec4f,
+	uPeelQ: vec4f,
+	uRutt: vec4f,
+	uRuttP: vec4f,
+	uRuttQ: vec4f,
+	uArc: vec4f,
+	uArcP: vec4f,
+	uArcQ: vec4f,
+	uArcA: array<vec4f, 12>,
+	uArcB: array<vec4f, 12>,
 	uFr: vec4f,
 	uFr2: vec4f,
 	uFr3: vec4f,

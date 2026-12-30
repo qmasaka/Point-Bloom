@@ -90,8 +90,11 @@ export class DepthAI {
 			let url = '';
 			try {
 				url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+				this._workerUrl = url;
 				this.worker = new Worker(url, { type: 'module' });
 			} catch (e) {
+				if (url) URL.revokeObjectURL(url);
+				this._workerUrl = '';
 				this._fail(e, reject);
 				return;
 			}
@@ -111,6 +114,10 @@ export class DepthAI {
 						this._emit();
 					}
 				} else if (m.type === 'ready') {
+					if (this._workerUrl) {
+						URL.revokeObjectURL(this._workerUrl);
+						this._workerUrl = '';
+					}
 					this.phase = 'ready';
 					this.prog = 1;
 					this.device = m.device;
@@ -143,6 +150,10 @@ export class DepthAI {
 			this.worker?.terminate();
 		} catch (e) {
 		}
+		if (this._workerUrl) {
+			URL.revokeObjectURL(this._workerUrl);
+			this._workerUrl = '';
+		}
 		this.worker = null;
 		this._ready = null;
 		this._emit();
@@ -162,6 +173,10 @@ export class DepthAI {
 		try {
 			this.worker?.terminate();
 		} catch (e) {
+		}
+		if (this._workerUrl) {
+			URL.revokeObjectURL(this._workerUrl);
+			this._workerUrl = '';
 		}
 		this.worker = null;
 		this._ready = null;
@@ -206,7 +221,14 @@ export function pickImageFile() {
 		const inp = document.createElement('input');
 		inp.type = 'file';
 		inp.accept = 'image/*';
-		inp.addEventListener('change', () => resolve((inp.files && inp.files[0]) || null));
+		let done = false;
+		const finish = (f) => {
+			if (done) return;
+			done = true;
+			resolve(f);
+		};
+		inp.addEventListener('change', () => finish((inp.files && inp.files[0]) || null), { once: true });
+		inp.addEventListener('cancel', () => finish(null), { once: true });
 		inp.click();
 	});
 }

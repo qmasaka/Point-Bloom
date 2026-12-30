@@ -15,6 +15,7 @@ uniform vec2 uYRange;
 attribute float aHide;
 attribute float aSel;
 varying vec3 vColor;
+#include <skinning_pars_vertex>
 
 vec3 ramp(float t) {
 
@@ -34,7 +35,10 @@ void main() {
 		vColor = vec3(0.0);
 		return;
 	}
-	vec4 mv = modelViewMatrix * vec4(position, 1.0);
+	vec3 transformed = position;
+	#include <skinbase_vertex>
+	#include <skinning_vertex>
+	vec4 mv = modelViewMatrix * vec4(transformed, 1.0);
 	gl_Position = projectionMatrix * mv;
 	float s = uSize * uPR;
 	if (uAttenuate > 0.5) {
@@ -47,11 +51,13 @@ void main() {
 	} else if (uMode < 1.5) {
 		vColor = uColor;
 	} else if (uMode < 2.5) {
-		vec3 wn = mat3(modelMatrix) * normal;
+		vec3 objectNormal = normal;
+		#include <skinnormal_vertex>
+		vec3 wn = mat3(modelMatrix) * objectNormal;
 		wn = length(wn) > 0.0 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 		vColor = pow(wn * 0.5 + 0.5, vec3(2.2));
 	} else {
-		float wy = (modelMatrix * vec4(position, 1.0)).y;
+		float wy = (modelMatrix * vec4(transformed, 1.0)).y;
 		vColor = ramp(clamp((wy - uYRange.x) / max(uYRange.y - uYRange.x, 1e-9), 0.0, 1.0));
 	}
 
@@ -76,7 +82,7 @@ void main() {
 
 		if (r2 > 0.25) discard;
 		vec3 n = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
-		float l = max(dot(n, normalize(vec3(-0.4, 0.6, 0.7))), 0.0);
+		float l = max(dot(n, vec3(-0.3980149, 0.5970223, 0.6965260)), 0.0);
 		col *= 0.4 + 0.75 * l;
 	} else if (uShape < 3.5) {
 		if (r2 > 0.25 || r2 < 0.085) discard;
@@ -131,12 +137,12 @@ export class Display {
 		this.app = app;
 		this.orig = new WeakMap();
 		this.overlays = new WeakMap();
-		this.checker = makeUVChecker();
+		this.checker = null;
 
 		this.mats = {
 			solid: new THREE.MeshStandardMaterial({ color: 0xc8ccd3, roughness: 0.8, metalness: 0, side: THREE.DoubleSide }),
 			normals: new THREE.MeshNormalMaterial({ side: THREE.DoubleSide }),
-			uv: new THREE.MeshStandardMaterial({ map: this.checker, roughness: 0.85, metalness: 0, side: THREE.DoubleSide }),
+			uv: new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0, side: THREE.DoubleSide }),
 			wire: new THREE.MeshBasicMaterial({ color: 0xb4bcc9, wireframe: true, toneMapped: false }),
 		};
 		const off = { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 };
@@ -179,11 +185,25 @@ export class Display {
 		}
 	}
 
+	_disposePointsOverlay(pts) {
+		if (!pts?.geometry) return;
+		const g = pts.geometry;
+		for (const k of ['position', 'normal', 'uv', 'skinIndex', 'skinWeight']) delete g.attributes[k];
+		g.dispose();
+	}
+
+	_ensureChecker() {
+		if (this.checker) return;
+		this.checker = makeUVChecker();
+		this.mats.uv.map = this.checker;
+		this.mats.uv.needsUpdate = true;
+	}
+
 	detach(obj) {
 		const ov = this.overlays.get(obj);
 		if (ov) {
 			for (const k of ['wire', 'faceF', 'faceB', 'points']) if (ov[k]) obj.remove(ov[k]);
-			if (ov.points) ov.points.geometry.dispose();
+			if (ov.points) this._disposePointsOverlay(ov.points);
 			this.overlays.delete(obj);
 		}
 		this.orig.delete(obj);
@@ -221,6 +241,7 @@ export class Display {
 	apply() {
 		const s = this.app.settings;
 		const mode = this.mode;
+		if (mode === 'uv') this._ensureChecker();
 		const light = (BACKGROUNDS[s.render.bg] || BACKGROUNDS.dark).light;
 		this.mats.wire.color.set(light ? 0x2c303a : 0xb4bcc9);
 		this.wireOverlay.color.set(light ? 0x000000 : 0xffffff);
@@ -308,6 +329,9 @@ export class Display {
 		if (need.wire) {
 			if (!ov.wire) ov.wire = make('wire', mesh.geometry, this.wireOverlay, LAYER.WIRE);
 			else if (ov.wire.geometry !== mesh.geometry) ov.wire.geometry = mesh.geometry;
+		} else if (ov.wire) {
+			mesh.remove(ov.wire);
+			ov.wire = null;
 		}
 		if (need.faces) {
 			if (!ov.faceF) {
@@ -316,8 +340,19 @@ export class Display {
 			} else if (ov.faceF.geometry !== mesh.geometry) {
 				ov.faceF.geometry = ov.faceB.geometry = mesh.geometry;
 			}
+		} else if (ov.faceF) {
+			mesh.remove(ov.faceF);
+			mesh.remove(ov.faceB);
+			ov.faceF = ov.faceB = null;
 		}
 		if (need.points) this.syncPoints(mesh, ov);
+		else if (ov.points) {
+			this._disposePointsOverlay(ov.points);
+			mesh.remove(ov.points);
+			ov.points = null;
+			ov.sig = null;
+			ov.geometryRef = null;
+		}
 	}
 
 	syncPoints(mesh, ov) {
@@ -325,13 +360,22 @@ export class Display {
 		const sig = colorSignature(mesh, mats);
 		if (ov.points && ov.sig === sig && ov.geometryRef === mesh.geometry) return;
 		if (ov.points) {
-			ov.points.geometry.dispose();
+			this._disposePointsOverlay(ov.points);
 			mesh.remove(ov.points);
 			ov.points = null;
 		}
 		const pg = pointsGeometryFrom(mesh.geometry);
 		pg.setAttribute('color', new THREE.BufferAttribute(bakeVertexColors(mesh.geometry, mats), 3));
 		const pts = new THREE.Points(pg, this.pointMat);
+		const { skinIndex, skinWeight } = mesh.geometry.attributes;
+		if (mesh.isSkinnedMesh && mesh.skeleton && skinIndex && skinWeight) {
+			pg.setAttribute('skinIndex', skinIndex);
+			pg.setAttribute('skinWeight', skinWeight);
+			pts.isSkinnedMesh = true;
+			pts.skeleton = mesh.skeleton;
+			pts.bindMatrix = mesh.bindMatrix;
+			pts.bindMatrixInverse = mesh.bindMatrixInverse;
+		}
 		pts.userData.helper = true;
 		pts.name = '__points';
 		pts.raycast = () => {};
@@ -353,7 +397,10 @@ export class Display {
 		u.uPR.value = this.app.viewport.renderer.getPixelRatio();
 		u.uMode.value = COLOR_MODE[s.color] ?? 0;
 		u.uShape.value = Math.max(0, POINT_SHAPES.indexOf(s.shape));
-		u.uColor.value.set(s.solidColor);
+		if (this._solidCol !== s.solidColor) {
+			this._solidCol = s.solidColor;
+			u.uColor.value.set(s.solidColor);
+		}
 		const box = this.app.viewport.sceneBox;
 		if (box && !box.isEmpty()) u.uYRange.value.set(box.min.y, box.max.y);
 	}

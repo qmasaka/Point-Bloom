@@ -5,17 +5,23 @@ import { ChemistryColonies } from './chemistry-field.js';
 const SIDE = 32;
 const WIDTH = 256;
 const CELLS = SIDE ** 3;
-const STEP = 1 / 24;
+export const FIELD_STEP = 1 / 24;
 const HISTORY = 18;
 function cellOf(x, y, z) {
-	const axis = (v) => clamp(Math.floor(v * 8 + 16), 0, 31);
-	return axis(x) + SIDE * (axis(y) + SIDE * axis(z));
+	const ax = Math.floor(x * 8 + 16);
+	const ay = Math.floor(y * 8 + 16);
+	const az = Math.floor(z * 8 + 16);
+	return (ax < 0 ? 0 : ax > 31 ? 31 : ax) + SIDE * ((ay < 0 ? 0 : ay > 31 ? 31 : ay) + SIDE * (az < 0 ? 0 : az > 31 ? 31 : az));
 }
 
 function packedFieldCoordinate(x, y, z) {
-	const axis = (v) => clamp(v * 8 + 15.5, 0, SIDE - 1);
-	const gx = axis(x), gy = axis(y), gz = axis(z);
-	const ix = Math.min(SIDE - 2, Math.floor(gx)), iy = Math.min(SIDE - 2, Math.floor(gy)), iz = Math.min(SIDE - 2, Math.floor(gz));
+	const gx0 = x * 8 + 15.5, gy0 = y * 8 + 15.5, gz0 = z * 8 + 15.5;
+	const gx = gx0 < 0 ? 0 : gx0 > 31 ? 31 : gx0;
+	const gy = gy0 < 0 ? 0 : gy0 > 31 ? 31 : gy0;
+	const gz = gz0 < 0 ? 0 : gz0 > 31 ? 31 : gz0;
+	const ix = gx >= 30 ? 30 : Math.floor(gx);
+	const iy = gy >= 30 ? 30 : Math.floor(gy);
+	const iz = gz >= 30 ? 30 : Math.floor(gz);
 	const cell = ix + SIDE * (iy + SIDE * iz);
 	const fraction = Math.round((gx - ix) * 7) + 8 * (Math.round((gy - iy) * 7) + 8 * Math.round((gz - iz) * 7));
 	return cell * 512 + fraction;
@@ -41,8 +47,8 @@ function graphOf(cells, occupied) {
 export class ExperimentField {
 	constructor(geometry, faces) {
 		this.geometry = geometry;
-		this.output = new Float32Array(CELLS * 8);
-		this.texture = new THREE.DataTexture(this.output, WIDTH, CELLS * 2 / WIDTH, THREE.RGBAFormat, THREE.FloatType);
+		this.output = new Float32Array(CELLS * 12);
+		this.texture = new THREE.DataTexture(this.output, WIDTH, CELLS * 3 / WIDTH, THREE.RGBAFormat, THREE.FloatType);
 		this.texture.needsUpdate = true;
 		this.centers = new Float32Array(CELLS * 3);
 		this.indices = new Int32Array(CELLS).fill(-1);
@@ -88,14 +94,17 @@ export class ExperimentField {
 
 	resetFeedback() {
 		this.feedback.fill(0);
+		this.feedbackTime = 0;
 		this.hunger = null;
 		this.luma = null;
 		this.captured = null;
+		this.refresh = true;
 	}
 
 	resetReaction() {
 		this.chem = null;
 		this.seedCount = 0;
+		this.refresh = true;
 	}
 
 	resetWounds() {
@@ -104,6 +113,7 @@ export class ExperimentField {
 		this.history.length = 0;
 		this.historyHead = -1;
 		this.historyTime = -Infinity;
+		this.refresh = true;
 	}
 
 	capture(viewport, object, overlay) {
@@ -143,14 +153,17 @@ export class ExperimentField {
 		this.forward.setFromMatrixColumn(camera.matrixWorld, 2).transformDirection(this.inverse);
 	}
 
-	_updateFeedback(settings, amount) {
+	_updateFeedback(settings, amount, dt) {
 		const img = this.luma;
 		if (!img) return;
 		const { width, height } = this.surface;
 		const area = settings.style === 'vortex' ? 6 : 4;
 		const inner = 2;
-		const retain = Math.exp(-STEP * settings.speed / settings.memory);
-		const gain = STEP * settings.speed * 2.4 * (0.35 + 0.65 * Math.min(1, amount));
+		this.feedbackTime = (this.feedbackTime || 0) + dt * settings.speed;
+		const retain = Math.exp(-dt / settings.memory);
+		const gain = dt * settings.speed * 2.4 * (0.35 + 0.65 * Math.min(1, amount));
+		const pressureDecay = 0.94 ** (dt / FIELD_STEP);
+		const biteRate = 1 - Math.exp(-dt * settings.speed * 1.5);
 		const limit = 0.95;
 		const p = this.point;
 		const h = this.hunger ||= { moved: new Float32Array(CELLS * 3), bins: new Int32Array(CELLS), pressure: new Float32Array(CELLS), bite: new Float32Array(CELLS), nextBite: new Float32Array(CELLS) };
@@ -175,7 +188,7 @@ export class ExperimentField {
 				const gy = (img[i - inner * width] - img[i + inner * width]) * 0.65 + (img[i - area * width] - img[i + area * width]) * 0.35;
 				const edge = Math.min(1, Math.hypot(gx, gy) * 3.4);
 				lightEdge = edge;
-				const eddy = (0.19 + h.pressure[id] * 0.48) * (0.35 + edge) * Math.sin(this.current[j] * 9 + this.current[j + 1] * 13 + this.time * settings.speed * 1.25);
+				const eddy = (0.19 + h.pressure[id] * 0.48) * (0.35 + edge) * Math.sin(this.current[j] * 9 + this.current[j + 1] * 13 + this.feedbackTime * 1.25);
 				sx = settings.pull * gx - gy * eddy;
 				sy = settings.pull * gy + gx * eddy;
 				const surround = (img[i + area] + img[i - area] + img[i + area * width] + img[i - area * width]) * 0.25;
@@ -214,9 +227,9 @@ export class ExperimentField {
 				contact += grip * 1.65;
 				transfer = Math.max(transfer, h.bite[folded] * grip);
 			}
-			const pressure = h.pressure[id] = clamp(h.pressure[id] * 0.94 + (contact * 0.024 + lightEdge * contact * 0.055), 0, 1);
-			const attack = Math.max(0, pressure - 0.16) * (settings.style === 'erode' ? 1.7 : 1) + transfer * 0.52;
-			h.nextBite[id] = clamp(h.bite[id] * 0.991 + attack * STEP * settings.speed * settings.erosion * 1.32, 0, 1);
+			const pressure = h.pressure[id] = clamp(h.pressure[id] * pressureDecay + contact * (0.024 + lightEdge * 0.055) * (1 - pressureDecay) / 0.06, 0, 1);
+			const attack = Math.min(1, Math.max(0, pressure - 0.16) * (settings.style === 'erode' ? 1.45 : 0.88) + transfer * 0.32);
+			h.nextBite[id] = h.bite[id] + (attack - h.bite[id]) * biteRate;
 			const glue = settings.pull * (2.8 + pressure * 3.4) / Math.max(1, contact);
 			const drag = 1 - (1 - retain) * (1 - pressure * 0.65);
 			d[j] = clamp(d[j] * drag + gain * (sx * this.right.x + sy * this.up.x + sz * this.forward.x + tx * glue), -limit, limit);
@@ -226,14 +239,14 @@ export class ExperimentField {
 		[h.bite, h.nextBite] = [h.nextBite, h.bite];
 	}
 
-	_react(settings, hit) {
+	_react(settings, hit, dt) {
 		if (!this.chem || this.chem.style !== settings.style) this.chem = new ChemistryColonies(this, settings.style);
-		this.chem.step(settings, hit >= 0 ? this.slot[hit] : -1, STEP);
+		this.chem.step(settings, hit >= 0 ? this.slot[hit] : -1, dt);
 	}
 
 	pick(ndc, viewport, object) {
 		const camera = viewport.camera;
-		const matrix = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(object.matrixWorld);
+		const matrix = (this.pickMat ||= new THREE.Matrix4()).multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(object.matrixWorld);
 		let best = -1, score = Infinity;
 		for (const id of this.cells) {
 			const j = id * 4;
@@ -263,7 +276,9 @@ export class ExperimentField {
 		}
 	}
 
-	step(auto, reaction, wounds, mix, viewport, object, picks, gains, beat) {
+	step(auto, reaction, wounds, mix, viewport, object, picks, gains, beat, dt) {
+		this.time += dt;
+		this.output.copyWithin(CELLS * 8, 0, CELLS * 4);
 		const a = this.geometry.attributes;
 		const origin = a.aOrigin.array, target = a.aTarget.array, sculpt = a.aSculpt.array, normals = a.aNormalB.array;
 		for (const id of this.cells) {
@@ -272,63 +287,75 @@ export class ExperimentField {
 		}
 		const autoGain = gains.autophagy || 0;
 		const chemGain = gains.reactionSkin || 0, woundGain = gains.causalWounds || 0;
-		if (auto.on && auto.amount > 0) this._updateFeedback(auto, autoGain);
-		else if (this.autoOn) this.resetFeedback();
-		this.autoOn = auto.on && auto.amount > 0;
+		if (!auto.on && this.autoOn) this.resetFeedback();
+		if (auto.on && auto.amount > 0 && dt > 0) this._updateFeedback(auto, autoGain, dt);
+		this.autoOn = auto.on;
 		let seedCell = -1;
 		if (reaction.on && reaction.trigger === 'beat' && beat && chemGain > 0.001 && this.cells.length) {
 			this.seedCount = (this.seedCount || 0) + 1;
 			seedCell = this.cells[Math.floor((this.seedCount * 0.61803398875 % 1) * this.cells.length)];
 		}
-		if (reaction.on) this._react(reaction, picks.seed ? this.pick(picks.seed, viewport, object) : seedCell);
+		if (reaction.on) this._react(reaction, picks.seed ? this.pick(picks.seed, viewport, object) : seedCell, reaction.amount > 0 ? dt : 0);
 		else if (this.chem) this.resetReaction();
 		if (wounds.on && picks.wound) this._wound(wounds, this.pick(picks.wound, viewport, object));
 		if (!wounds.on && this.woundOn) this.resetWounds();
 		this.woundOn = wounds.on;
-		const decay = Math.exp(-3 * STEP / wounds.healing);
+		const decay = Math.exp(-3 * dt / wounds.healing);
 		const colonies = reaction.on ? this.chem : null;
-		const captureHistory = wounds.on && this.time - (this.historyTime ?? -Infinity) + 0.0001 >= Math.max(STEP, wounds.memory / HISTORY);
+		const captureHistory = wounds.on && dt > 0 && this.time - (this.historyTime ?? -Infinity) + 0.0001 >= Math.max(FIELD_STEP, wounds.memory / HISTORY);
 		let snapshot;
 		if (captureHistory) {
 			this.historyTime = this.time;
 			this.historyHead = ((this.historyHead ?? -1) + 1) % HISTORY;
 			snapshot = this.history[this.historyHead] ||= new Float32Array(CELLS * 3);
 		}
+		const woundsOn = !!wounds.on;
 		for (let index = 0; index < this.cells.length; index++) {
 			const id = this.cells[index], j = id * 3, p = id * 4, i = this.indices[id];
-			const chem = colonies ? colonies.value[index] * chemGain : 0;
-			const front = colonies ? colonies.front[index] * chemGain : 0;
-			let w = this.wounds[id];
-			if (wounds.on) {
+			const detail = CELLS * 4 + p;
+			this.output[p + 3] = 2 + (colonies ? colonies.value[index] : 0);
+			this.output[detail + 3] = 2;
+			if (woundsOn) {
+				let w = this.wounds[id];
 				let nearby = 0;
 				for (const n of this.neighbours[index]) nearby = Math.max(nearby, this.wounds[n] - w);
 				const grain = (Math.sin(id * 1.618) * 0.5 + 0.5) ** 3;
 				this.cracks[id] = Math.max(w * decay, 0) + nearby * grain * wounds.spread * 0.17;
-			}
-			w = wounds.on ? Math.min(1.2, w * woundGain) : 0;
-			const ribbon = Math.sin(this.centers[j] * 4.8 + this.centers[j + 1] * 8 - this.centers[j + 2] * 5.5);
-			const strand = wounds.style === 'crack' ? Math.abs(ribbon) * 0.8 + 0.2 : wounds.style === 'peel' ? w : ribbon * 0.5 + 0.5;
-			const layer = Math.floor(clamp(strand, 0, 0.999) * wounds.layers);
-			const back = Math.min(this.history.length - 1, 2 + Math.round(layer * (HISTORY - 3) / Math.max(1, wounds.layers - 1)));
-			const past = back >= 0 ? this.history[(this.historyHead - back + HISTORY) % HISTORY] : null;
-			for (let k = 0; k < 3; k++) {
-				const noise = Math.sin(this.centers[j + (k + 1) % 3] * 19 + k * 2 + this.time * 0.7);
-				const local = this.autoOn ? this.feedback[j + k] * autoGain : 0;
-				const offset = local;
-				const live = this.current[j + k] + offset;
+				w = Math.min(1.2, w * woundGain);
+				const ribbon = Math.sin(this.centers[j] * 4.8 + this.centers[j + 1] * 8 - this.centers[j + 2] * 5.5);
+				const strand = wounds.style === 'crack' ? Math.abs(ribbon) * 0.8 + 0.2 : wounds.style === 'peel' ? w : ribbon * 0.5 + 0.5;
+				const layer = Math.floor(clamp(strand, 0, 0.999) * wounds.layers);
+				const back = Math.min(this.history.length - 1, 2 + Math.round(layer * (HISTORY - 3) / Math.max(1, wounds.layers - 1)));
+				const past = back >= 0 ? this.history[(this.historyHead - back + HISTORY) % HISTORY] : null;
 				const lift = wounds.style === 'crack' ? 0.12 - layer * wounds.spacing : 0.19 + layer * wounds.spacing;
-				const cut = lift * normals[i + k] + noise * (0.04 + wounds.roughness * 0.12);
-				this.output[p + k] = offset + w * wounds.depth * ((past ? past[j + k] - live : 0) + cut);
-				if (snapshot) snapshot[j + k] = live;
+				const rough = 0.04 + wounds.roughness * 0.12;
+				for (let k = 0; k < 3; k++) {
+					const noise = Math.sin(this.centers[j + (k + 1) % 3] * 19 + k * 2 + this.time * 0.7);
+					const offset = this.autoOn ? this.feedback[j + k] * autoGain : 0;
+					const live = this.current[j + k] + offset;
+					const cut = lift * normals[i + k] + noise * rough;
+					this.output[p + k] = offset + w * wounds.depth * ((past ? past[j + k] - live : 0) + cut);
+					if (snapshot) snapshot[j + k] = live;
+				}
+				this.output[detail + 3] += Math.min(1, w * (0.82 + layer * 0.08));
+			} else {
+				if (this.autoOn) {
+					this.output[p] = this.feedback[j] * autoGain;
+					this.output[p + 1] = this.feedback[j + 1] * autoGain;
+					this.output[p + 2] = this.feedback[j + 2] * autoGain;
+				} else {
+					this.output[p] = this.output[p + 1] = this.output[p + 2] = 0;
+				}
 			}
-			this.output[p + 3] = 2 + Math.min(1.3, chem) - Math.min(1, w * (0.82 + layer * 0.08));
-			const detail = CELLS * 4 + p;
-			this.output[detail] = Math.min(1, (this.hunger?.bite[id] ?? 0) * autoGain);
+			this.output[detail] = this.hunger?.bite[id] ?? 0;
 			this.output[detail + 1] = (this.hunger?.pressure[id] ?? 0) * autoGain;
-			this.output[detail + 2] = Math.min(1.3, front);
-			this.output[detail + 3] = 2;
+			this.output[detail + 2] = colonies ? colonies.front[index] : 0;
 		}
-		if (wounds.on) [this.wounds, this.cracks] = [this.cracks, this.wounds];
+		if (wounds.on && dt > 0) [this.wounds, this.cracks] = [this.cracks, this.wounds];
+		if (!dt) this.output.copyWithin(CELLS * 8, 0, CELLS * 4);
+		this.refresh = false;
+		this.colonySize = reaction.colony;
+		this.autoGain = autoGain;
 		this.texture.needsUpdate = true;
 	}
 

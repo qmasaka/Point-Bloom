@@ -3,14 +3,36 @@ import { FX_LAYERS } from '../state/layers.js';
 export class HistoryPart {
 	_snap() {
 		const st = this.state;
+		const { saved: gated = {}, ...anim } = st.anim;
+		if (!anim.keys?.length) this._driven = null;
 		const layers = {};
 		for (const id of Object.keys(st.layers)) {
-			const l = { ...st.layers[id] };
+			const l = { ...this._undriven(st.layers[id]), ...gated[id] };
 			if (this._handFx?.has(id)) l.on = this._handFx.get(id);
+			if (id === 'camTrack') delete l.on;
 			layers[id] = l;
 		}
-		const p = this.app.settings.point;
-		return JSON.stringify({ anim: st.anim, source: st.source, count: st.count, layers, look: st.look, mask: st.mask, morphCfg: st.morphCfg, pt: { shape: p.shape, size: p.size, color: p.color, solidColor: p.solidColor, attenuate: p.attenuate } });
+		const p = this._undriven(this.app.settings.point);
+		return JSON.stringify({ anim, source: this._sourceKey(), count: st.count, layers, look: this._undriven(st.look), mask: st.mask, morphCfg: st.morphCfg, pt: { shape: p.shape, size: p.size, color: p.color, solidColor: p.solidColor, attenuate: p.attenuate } });
+	}
+
+	_drive(target, field, value) {
+		const all = (this._driven ||= new WeakMap());
+		let fields = all.get(target);
+		if (!fields) all.set(target, (fields = {}));
+		const was = fields[field];
+		if (!was) fields[field] = { base: target[field], value };
+		else {
+			if (target[field] !== was.value) was.base = target[field];
+			was.value = value;
+		}
+		target[field] = value;
+	}
+
+	_undriven(target) {
+		const own = { ...target };
+		for (const [field, { base, value }] of Object.entries(this._driven?.get(target) || {})) if (own[field] === value) own[field] = base;
+		return own;
 	}
 
 	_histFlush() {
@@ -26,6 +48,7 @@ export class HistoryPart {
 	}
 
 	_histCommit() {
+		this._histT = null;
 		const h = this._hist || (this._hist = { undo: [], redo: [], last: null });
 		const snap = this._snap();
 		if (h.last === null) h.last = snap;
@@ -56,7 +79,7 @@ export class HistoryPart {
 	}
 
 	get canUndo() {
-		return !!this._hist?.undo.length;
+		return !!this._hist?.undo.length || !!(this.active && this._hist?.last && this._histT);
 	}
 
 	get canRedo() {
@@ -74,6 +97,7 @@ export class HistoryPart {
 	async _histApply(snap) {
 		const d = JSON.parse(snap);
 		const st = this.state;
+		const h = this._hist;
 		this._histBusy = true;
 		try {
 			if (d.anim) {
@@ -84,21 +108,24 @@ export class HistoryPart {
 			}
 			for (const id of Object.keys(d.layers)) if (st.layers[id]) Object.assign(st.layers[id], d.layers[id]);
 			Object.assign(st.look, d.look);
+			this.applyBg();
 			Object.assign(st.mask, d.mask);
 			Object.assign(st.morphCfg, d.morphCfg);
 			Object.assign(this.app.settings.point, d.pt);
 			this.app.saveSettings();
 			this.touch();
 			if (d.count !== st.count) await this.setCount(d.count);
-			if (d.source !== st.source) await this.setSource(d.source);
+			if (this.active && this._hist === h && d.source !== this._sourceKey()) await this.setSource(d.source);
 		} finally {
-			this._hist.last = snap;
-			this._histBusy = false;
+			h.last = this._hist === h ? this._snap() : snap;
+			if (this._hist === h) this._histBusy = false;
 		}
 		this.emit();
 	}
 
 	async undo() {
+		if (!this.active || this._histBusy) return null;
+		this._histFlush();
 		const h = this._hist;
 		if (!h || !h.undo.length) return null;
 		const e = h.undo.pop();
@@ -108,6 +135,8 @@ export class HistoryPart {
 	}
 
 	async redo() {
+		if (!this.active || this._histBusy) return null;
+		this._histFlush();
 		const h = this._hist;
 		if (!h || !h.redo.length) return null;
 		const e = h.redo.pop();

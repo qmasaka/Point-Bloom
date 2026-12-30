@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { clamp, screenRect } from '../../core/util.js';
+const _ndc = new THREE.Vector2();
+const _norm = new THREE.Vector3();
+const _zero = new THREE.Vector3();
+const _hit = new THREE.Vector3();
+const MOSH_STYLE = { bleed: 0, blocks: 1, melt: 2, trails: 3, broken: 4, scatter: 5 };
 export class InteractionPart {
 addShock(pos) {
 if (!pos) return;
@@ -7,24 +12,22 @@ this.shocks.unshift({ pos: pos.clone(), t0: this._time });
 this.shocks.length = Math.min(this.shocks.length, 4);
 }
 _onDown(e) {
-this._pointerDown = true;
+this._brushPointer = e.button === 0 && e.isPrimary && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey ? e.pointerId : null;
 const brush = this.state.layers.brush;
 if (e.button === 0 && !e.altKey && brush.on && brush.tool === 'scars') this._experimentPointer(e, 'wound');
-this._down = { x: e.clientX, y: e.clientY, t: performance.now(), b: e.button };
-if (this.mouseOn && this.state.layers.brush.on) {
+this._down = { x: e.clientX, y: e.clientY, b: e.button, id: e.pointerId };
+if (this._brushPointer !== null && this.mouseOn && brush.on) {
 this.addBrushHit(this.mouse);
 }
 }
 _onUp(e) {
-this._pointerDown = false;
 const d = this._down;
-this._down = null;
-if (d?.b === 0 && !e.altKey && this.state.layers.reactionSkin.on && Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 6) this._experimentPointer(e, 'seed');
-if (!d || d.b !== 0) return;
-return;
-if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || performance.now() - d.t > 450) return;
-this._onMove(e);
-if (this.mouseOn) this.addShock(this.mouse);
+this._onPointerCancel(e);
+if (d?.id === e.pointerId && d.b === 0 && !e.altKey && this.state.layers.reactionSkin.on && Math.hypot(e.clientX - d.x, e.clientY - d.y) <= 6) this._experimentPointer(e, 'seed');
+}
+_onPointerCancel(e) {
+if (e.pointerId === this._brushPointer) this._brushPointer = null;
+if (e.pointerId === this._down?.id) this._down = null;
 }
 _onMove(e) {
 if (!this.points) return;
@@ -35,19 +38,22 @@ if (mp) {
 const v = (this._mVel ||= { x: 0, y: 0 });
 v.x += (e.clientX - mp.x - v.x) * 0.35;
 v.y += (e.clientY - mp.y - v.y) * 0.35;
-}
+mp.x = e.clientX;
+mp.y = e.clientY;
+} else {
 this._mScr = { x: e.clientX, y: e.clientY };
+}
 const vp = this.app.viewport;
 const r = screenRect(vp.canvas);
-const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1));
-this._ray.setFromCamera(ndc, vp.camera);
-this._plane.setFromNormalAndCoplanarPoint(vp.camera.getWorldDirection(new THREE.Vector3()).negate(), new THREE.Vector3());
-const hit = new THREE.Vector3();
-if (this._ray.ray.intersectPlane(this._plane, hit)) {
-this.mouse.copy(this.points.worldToLocal(hit));
+if (r.width < 1 || r.height < 1) return;
+_ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1));
+this._ray.setFromCamera(_ndc, vp.camera);
+this._plane.setFromNormalAndCoplanarPoint(vp.camera.getWorldDirection(_norm).negate(), _zero);
+if (this._ray.ray.intersectPlane(this._plane, _hit)) {
+this.mouse.copy(this.points.worldToLocal(_hit));
 this.mouseOn = true;
 this._moveT = this._time;
-if (this.state.layers.brush.on && (e.buttons === 1 || this._pointerDown)) {
+if (brush.on && e.pointerId === this._brushPointer && e.buttons === 1 && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
 this.addBrushHit(this.mouse);
 }
 }
@@ -93,7 +99,7 @@ else {
 const x = (t - S.kickAt) / Math.max(0.1, +L.recover || 2.5);
 hold = x >= 1 ? 0 : Math.pow(1 - Math.max(0, x), 0.7);
 }
-const style = { bleed: 0, blocks: 1, melt: 2, trails: 3, broken: 4, scatter: 5 }[L.style] ?? 0;
+const style = MOSH_STYLE[L.style] ?? 0;
 return {
 on: true,
 hold,

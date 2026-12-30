@@ -1,7 +1,6 @@
 export const pointsComputeShadowWGSL =  `
 struct Frame {
 	@size(16) uAdd: f32,
-	uExperimentShapeInfo: vec4f,
 	uExperimentSim: vec4f,
 	uChemistry: vec4f,
 	uHist: vec4f,
@@ -13,10 +12,7 @@ struct Frame {
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
-	uImpossibleStyle: vec4f,
-	uImpossibleMix: vec4f,
 	uExperimentView: vec4f,
-	uImpossible: vec4f,
 	uRecursion: vec4f,
 	uRecursionStyle: vec4f,
 	uRecursionLook: vec4f,
@@ -36,6 +32,7 @@ struct Frame {
 	uSplat: vec4f,
 	@size(16) uPx: vec2f,
 	@size(16) uTime: f32,
+	uMotionTime: vec4f,
 	@size(16) uTOff: f32,
 	@size(16) uMorph: f32,
 	uMorphS: vec4f,
@@ -121,6 +118,39 @@ struct Frame {
 	uHypP: vec4f,
 	uCh: vec4f,
 	uChA: vec4f,
+	uGen: vec4f,
+	uGenT: vec4f,
+	uGenU: vec4f,
+	uAttr: vec4f,
+	uAttrP: vec4f,
+	uAttrQ: vec4f,
+	uFerro: vec4f,
+	uFerroP: vec4f,
+	uFerroQ: vec4f,
+	uFerroM: vec4f,
+	uFerroN: vec4f,
+	uSlime: vec4f,
+	uSlimeP: vec4f,
+	uSlimeQ: vec4f,
+	uSlimeG: vec4f,
+	uSlimeD: vec4f,
+	uOct: vec4f,
+	uOctP: vec4f,
+	uOctQ: vec4f,
+	uFoam: vec4f,
+	uFoamP: vec4f,
+	uFoamQ: vec4f,
+	uPeel: vec4f,
+	uPeelP: vec4f,
+	uPeelQ: vec4f,
+	uRutt: vec4f,
+	uRuttP: vec4f,
+	uRuttQ: vec4f,
+	uArc: vec4f,
+	uArcP: vec4f,
+	uArcQ: vec4f,
+	uArcA: array<vec4f, 12>,
+	uArcB: array<vec4f, 12>,
 	uFr: vec4f,
 	uFr2: vec4f,
 	uFr3: vec4f,
@@ -194,6 +224,7 @@ struct Frame {
 @group(0) @binding(22) var experimentField: texture_2d<f32>;
 @group(0) @binding(23) var experimentShapes: texture_2d<f32>;
 @group(0) @binding(24) var splatTex: texture_2d<f32>;
+@group(0) @binding(25) var slimeTex: texture_2d<f32>;
 
 var<private> aOrigin: vec3f;
 var<private> aTarget: vec3f;
@@ -229,6 +260,7 @@ var<private> gScopeG: f32 = 0.0;
 var<private> gScopeT: f32 = 0.0;
 var<private> gScopeD: f32 = 0.0;
 var<private> gDepth: f32 = 0.5;
+var<private> gVoxelLight: f32 = 1.0;
 var<private> gMorphLT: f32 = 1.0;
 var<private> gCrumbleLive: f32 = 0.0;
 var<private> gCrumbleFade: f32 = 0.0;
@@ -240,6 +272,15 @@ var<private> gLum: f32 = 0.5;
 var<private> gHypW: f32 = 0.0;
 var<private> gHypF: f32 = 0.0;
 var<private> gChN: f32 = 0.0;
+var<private> gGenInk: f32 = 0.0;
+var<private> gGenMix: f32 = 0.0;
+var<private> gGenGlow: f32 = 0.0;
+var<private> gGenShade: f32 = 1.0;
+var<private> gGenSize: f32 = 1.0;
+var<private> gGenHide: f32 = 0.0;
+var<private> gGenGloss: f32 = 0.0;
+var<private> gGenHot: f32 = 0.0;
+var<private> gGenNormal: vec3f = vec3f(0.0);
 
 fn mod289_vec3(x_in: vec3f) -> vec3f {
 	var x: vec3f = x_in;
@@ -305,16 +346,52 @@ fn snoise(v_in: vec3f) -> f32 {
 	return (42.0 * dot((m * m), vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3))));
 }
 
-fn curlNoise(p_in: vec3f) -> vec3f {
-	var p: vec3f = p_in;
-	const e: f32 = 0.08;
-	var n1: f32 = snoise((p + vec3f(e, 0.0, 0.0)));
-	var n2: f32 = snoise((p - vec3f(e, 0.0, 0.0)));
-	var n3: f32 = snoise((p + vec3f(0.0, e, 0.0)));
-	var n4: f32 = snoise((p - vec3f(0.0, e, 0.0)));
-	var n5: f32 = snoise((p + vec3f(0.0, 0.0, e)));
-	var n6: f32 = snoise((p - vec3f(0.0, 0.0, e)));
-	return normalize((vec3f((((n4 - n3)) - ((n6 - n5))), (((n6 - n5)) - ((n2 - n1))), (((n2 - n1)) - ((n4 - n3)))) + 1e-5));
+fn curlNoise(v_in: vec3f) -> vec3f {
+	var v: vec3f = v_in;
+	const C: vec2f = vec2f((1.0 / 6.0), (1.0 / 3.0));
+	const D: vec4f = vec4f(0.0, 0.5, 1.0, 2.0);
+	var i: vec3f = floor((v + dot(v, C.yyy)));
+	var x0: vec3f = ((v - i) + dot(i, C.xxx));
+	var g: vec3f = step(x0.yzx, x0.xyz);
+	var l: vec3f = (1.0 - g);
+	var i1: vec3f = min(g.xyz, l.zxy);
+	var i2: vec3f = max(g.xyz, l.zxy);
+	var x1: vec3f = ((x0 - i1) + C.xxx);
+	var x2: vec3f = ((x0 - i2) + C.yyy);
+	var x3: vec3f = (x0 - D.yyy);
+	i = mod289_vec3(i);
+	var p: vec4f = permute(((permute(((permute((i.z + vec4f(0.0, i1.z, i2.z, 1.0))) + i.y) + vec4f(0.0, i1.y, i2.y, 1.0))) + i.x) + vec4f(0.0, i1.x, i2.x, 1.0)));
+	var n_: f32 = 0.142857142857;
+	var ns: vec3f = ((n_ * D.wyz) - D.xzx);
+	var j: vec4f = (p - (49.0 * floor(((p * ns.z) * ns.z))));
+	var x_: vec4f = floor((j * ns.z));
+	var y_: vec4f = floor((j - (7.0 * x_)));
+	var x: vec4f = ((x_ * ns.x) + ns.yyyy);
+	var y: vec4f = ((y_ * ns.x) + ns.yyyy);
+	var h: vec4f = ((1.0 - abs(x)) - abs(y));
+	var b0: vec4f = vec4f(x.xy, y.xy);
+	var b1: vec4f = vec4f(x.zw, y.zw);
+	var s0: vec4f = ((floor(b0) * 2.0) + 1.0);
+	var s1: vec4f = ((floor(b1) * 2.0) + 1.0);
+	var sh: vec4f = -step(h, vec4f(0.0));
+	var a0: vec4f = (b0.xzyw + (s0.xzyw * sh.xxyy));
+	var a1: vec4f = (b1.xzyw + (s1.xzyw * sh.zzww));
+	var p0: vec3f = vec3f(a0.xy, h.x);
+	var p1: vec3f = vec3f(a0.zw, h.y);
+	var p2: vec3f = vec3f(a1.xy, h.z);
+	var p3: vec3f = vec3f(a1.zw, h.w);
+	var norm: vec4f = taylorInvSqrt(vec4f(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+	p0 *= vec3f(norm.x);
+	p1 *= vec3f(norm.y);
+	p2 *= vec3f(norm.z);
+	p3 *= vec3f(norm.w);
+	var m: vec4f = max((0.6 - vec4f(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3))), vec4f(0.0));
+	var m2: vec4f = (m * m);
+	var m3: vec4f = (m2 * m);
+	var m4: vec4f = (m2 * m2);
+	var px: vec4f = vec4f(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3));
+	var gr: vec3f = (((((m4.x * p0) + (m4.y * p1)) + (m4.z * p2)) + (m4.w * p3)) - (8.0 * ((((((m3.x * px.x) * x0) + ((m3.y * px.y) * x1)) + ((m3.z * px.z) * x2)) + ((m3.w * px.w) * x3)))));
+	return normalize((vec3f((gr.z - gr.y), (gr.x - gr.z), (gr.y - gr.x)) + vec3f(1e-5)));
 }
 
 fn hash11(p_in: f32) -> f32 {
@@ -325,6 +402,187 @@ fn hash11(p_in: f32) -> f32 {
 fn hit2(b_in: bool) -> f32 {
 	var b: bool = b_in;
 	return select(0.0, 1.0, b);
+}
+
+fn genHash3(p_in: vec3f) -> vec3f {
+	var p: vec3f = p_in;
+	return fract((sin(vec3f(dot(p, vec3f(127.1, 311.7, 74.7)), dot(p, vec3f(269.5, 183.3, 246.1)), dot(p, vec3f(113.5, 271.9, 124.6)))) * 43758.5453));
+}
+
+fn genBall(seed_in: f32) -> vec3f {
+	var seed: f32 = seed_in;
+	var z: f32 = ((hash11(((seed * 1.31) + 0.7)) * 2.0) - 1.0);
+	var a: f32 = (hash11(((seed * 2.17) + 3.9)) * 6.2831853);
+	var r: f32 = sqrt(max(0.0, (1.0 - (z * z))));
+	return vec3f((r * cos(a)), z, (r * sin(a)));
+}
+
+fn genMark(ink_in: f32, cover_in: f32, glow_in: f32) {
+	var ink: f32 = ink_in;
+	var cover: f32 = cover_in;
+	var glow: f32 = glow_in;
+	if ((cover >= gGenMix)) {
+		gGenInk = ink;
+	}
+	gGenMix = max(gGenMix, cover);
+	gGenGlow += glow;
+}
+
+fn attractorFlow(q_in: vec3f, kind_in: f32, bend_in: f32) -> vec3f {
+	var q: vec3f = q_in;
+	var kind: f32 = kind_in;
+	var bend: f32 = bend_in;
+	if ((kind < 0.5)) {
+		return vec3f((10.0 * ((q.y - q.x))), ((q.x * (((28.0 + (bend * 9.0)) - q.z))) - q.y), ((q.x * q.y) - (2.6667 * q.z)));
+	}
+	if ((kind < 1.5)) {
+		var lift: f32 = (q.z - 0.7);
+		var turn: f32 = (3.5 + (bend * 0.9));
+		return vec3f(((lift * q.x) - (turn * q.y)), ((turn * q.x) + (lift * q.y)), ((((0.6 + (0.95 * q.z)) - (((q.z * q.z) * q.z) * 0.3333)) - ((((q.x * q.x) + (q.y * q.y))) * ((1.0 + (0.25 * q.z))))) + ((((0.1 * q.z) * q.x) * q.x) * q.x)));
+	}
+	if ((kind < 2.5)) {
+		var damp: f32 = (0.19 + (bend * 0.03));
+		return vec3f((sin(q.y) - (damp * q.x)), (sin(q.z) - (damp * q.y)), (sin(q.x) - (damp * q.z)));
+	}
+	if ((kind < 3.5)) {
+		var damp: f32 = (1.6 + (bend * 0.22));
+		return vec3f(((((-damp * q.x) - (4.0 * q.y)) - (4.0 * q.z)) - (q.y * q.y)), ((((-damp * q.y) - (4.0 * q.z)) - (4.0 * q.x)) - (q.z * q.z)), ((((-damp * q.z) - (4.0 * q.x)) - (4.0 * q.y)) - (q.x * q.x)));
+	}
+	return vec3f((-q.y - q.z), (q.x + (((0.2 + (bend * 0.05))) * q.y)), (0.2 + (q.z * ((q.x - 5.7)))));
+}
+
+fn attractorSpace(kind_in: f32) -> vec4f {
+	var kind: f32 = kind_in;
+	if ((kind < 0.5)) {
+		return vec4f(0.0, 0.0, 25.0, 21.0);
+	}
+	if ((kind < 1.5)) {
+		return vec4f(0.0, 0.0, 0.7, 1.35);
+	}
+	if ((kind < 2.5)) {
+		return vec4f(0.0, 0.0, 0.0, 3.3);
+	}
+	if ((kind < 3.5)) {
+		return vec4f(-2.6, -2.6, -2.6, 7.2);
+	}
+	return vec4f(0.0, 0.0, 6.0, 10.0);
+}
+
+fn attractorSpan(kind_in: f32) -> f32 {
+	var kind: f32 = kind_in;
+	return select(select(select(select(11.0, 1.9, (kind < 3.5)), 17.0, (kind < 2.5)), 5.2, (kind < 1.5)), 1.5, (kind < 0.5));
+}
+
+fn foamCells(q_in: vec3f, t_in: f32, disorder_in: f32, c1: ptr<function, vec3f>, c2: ptr<function, vec3f>, c3: ptr<function, vec3f>, id1: ptr<function, vec3f>) {
+	var q: vec3f = q_in;
+	var t: f32 = t_in;
+	var disorder: f32 = disorder_in;
+	var cell: vec3f = floor(q);
+	var d1: f32 = 1e5;
+	var d2: f32 = 1e5;
+	var d3: f32 = 1e5;
+	(*c1) = vec3f(0.0);
+	(*c2) = vec3f(0.0);
+	(*c3) = vec3f(0.0);
+	(*id1) = vec3f(0.0);
+	for (var k: i32 = -1; (k <= 1); k++) {
+		for (var j: i32 = -1; (j <= 1); j++) {
+			for (var i: i32 = -1; (i <= 1); i++) {
+				var id_: vec3f = (cell + vec3f(f32(i), f32(j), f32(k)));
+				var h: vec3f = genHash3(id_);
+				var c: vec3f = (((id_ + 0.5) + ((((h - 0.5)) * disorder) * 0.7)) + ((0.17 * disorder) * sin((vec3f(t, (t * 0.83), (t * 1.13)) + (h * 6.2831853)))));
+				var r: vec3f = (c - q);
+				var d: f32 = dot(r, r);
+				if ((d < d1)) {
+					d3 = d2;
+					(*c3) = (*c2);
+					d2 = d1;
+					(*c2) = (*c1);
+					d1 = d;
+					(*c1) = c;
+					(*id1) = id_;
+				} else if ((d < d2)) {
+					d3 = d2;
+					(*c3) = (*c2);
+					d2 = d;
+					(*c2) = c;
+				} else if ((d < d3)) {
+					d3 = d;
+					(*c3) = c;
+				}
+			}
+		}
+	}
+}
+
+fn slimeCell(c_in: vec3f) -> f32 {
+	var c: vec3f = c_in;
+	var p: vec3f = clamp(c, vec3f(0.0), (fr.uSlimeD.xyz - 1.0));
+	var id_: f32 = (p.x + (fr.uSlimeD.x * ((p.y + (fr.uSlimeD.y * p.z)))));
+	var texelId: f32 = floor((id_ * 0.25));
+	var v: vec4f = textureLoad(slimeTex, vec2i(i32(glsl_mod_f(texelId, fr.uSlimeD.w)), i32(floor((texelId / fr.uSlimeD.w)))), 0);
+	var lane: f32 = (id_ - (texelId * 4.0));
+	return select(select(select(v.w, v.z, (lane < 2.5)), v.y, (lane < 1.5)), v.x, (lane < 0.5));
+}
+
+fn slimeTrail(p_in: vec3f) -> vec2f {
+	var p: vec3f = p_in;
+	var g: vec3f = (((p - fr.uSlimeG.xyz)) * fr.uSlimeG.w);
+	var b: vec3f = floor(g);
+	var f: vec3f = (g - b);
+	var total: f32 = 0.0;
+	var weight: f32 = 0.0;
+	for (var i: i32 = 0; (i < 8); i++) {
+		var o: vec3f = vec3f(glsl_mod_f(f32(i), 2.0), glsl_mod_f(floor((f32(i) * 0.5)), 2.0), floor((f32(i) * 0.25)));
+		var w3: vec3f = mix((1.0 - f), f, o);
+		var v: f32 = slimeCell((b + o));
+		if ((v < -0.5)) {
+			continue;
+		}
+		var w: f32 = ((w3.x * w3.y) * w3.z);
+		total += (v * w);
+		weight += w;
+	}
+	return vec2f((total / max(weight, 1e-3)), weight);
+}
+
+fn boxPoint(p_in: vec3f, c_in: vec3f, halfSide_in: f32, share_in: f32, a_in: f32, b_in: f32, d_in: f32) -> vec3f {
+	var p: vec3f = p_in;
+	var c: vec3f = c_in;
+	var halfSide: f32 = halfSide_in;
+	var share: f32 = share_in;
+	var a: f32 = a_in;
+	var b: f32 = b_in;
+	var d: f32 = d_in;
+	if ((a < share)) {
+		var side: f32 = floor((b * 11.999));
+		var axis: f32 = floor((side * 0.25));
+		var s1: f32 = ((glsl_mod_f(side, 2.0) * 2.0) - 1.0);
+		var s2: f32 = ((glsl_mod_f(floor((side * 0.5)), 2.0) * 2.0) - 1.0);
+		var along: f32 = ((d * 2.0) - 1.0);
+		var e: vec3f = select(select(vec3f(s1, s2, along), vec3f(s1, along, s2), (axis < 1.5)), vec3f(along, s1, s2), (axis < 0.5));
+		return (c + (e * halfSide));
+	}
+	return (c + clamp((p - c), vec3f(-halfSide), vec3f(halfSide)));
+}
+
+fn arcPath(v_in: f32, a_in: vec3f, b_in: vec3f, seed_in: f32, t_in: f32) -> vec3f {
+	var v: f32 = v_in;
+	var a: vec3f = a_in;
+	var b: vec3f = b_in;
+	var seed: f32 = seed_in;
+	var t: f32 = t_in;
+	var ab: vec3f = (b - a);
+	var span: f32 = length(ab);
+	var mid: vec3f = ((((a + b)) * 0.5) - fr.uCen);
+	var lift: vec3f = (mid / max(length(mid), 0.05));
+	var env: f32 = pow(max(sin((v * 3.1415926535)), 0.0), 0.6);
+	var rough: f32 = (fr.uArc.z * ((0.25 + (0.75 * min(span, 1.5)))));
+	var n1: f32 = (seed * 13.7);
+	var wide: vec3f = vec3f(snoise(vec3f((v * 2.6), n1, (t * 0.7))), snoise(vec3f(((v * 2.6) + 17.0), n1, (t * 0.7))), snoise(vec3f(((v * 2.6) + 31.0), n1, (t * 0.7))));
+	var mids: vec3f = vec3f(snoise(vec3f((v * 9.0), (n1 + 5.0), (t * 1.6))), snoise(vec3f(((v * 9.0) + 23.0), (n1 + 5.0), (t * 1.6))), snoise(vec3f(((v * 9.0) + 47.0), (n1 + 5.0), (t * 1.6))));
+	var fine: vec3f = vec3f(snoise(vec3f((v * 31.0), (n1 + 9.0), (t * 2.8))), snoise(vec3f(((v * 31.0) + 11.0), (n1 + 9.0), (t * 2.8))), snoise(vec3f(((v * 31.0) + 29.0), (n1 + 9.0), (t * 2.8))));
+	return (((a + (ab * v)) + (((lift * sin((v * 3.1415926535))) * span) * fr.uArcP.x)) + ((((((wide * 0.17) + (mids * 0.06)) + (fine * 0.018))) * rough) * env));
 }
 
 fn contactAt(c_in: vec3f, st_in: f32, base_in: vec3f, rad_in: vec3f, pos: ptr<function, vec3f>) {
@@ -413,17 +671,21 @@ fn hueRot(c_in: vec3f, a_in: f32) -> vec3f {
 	return (((c * cos(a)) + (cross(k, c) * sin(a))) + ((k * dot(k, c)) * ((1.0 - cos(a)))));
 }
 
+fn sliceCoord(b_in: vec3f) -> f32 {
+	var b: vec3f = b_in;
+	var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
+	var c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));
+	return clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
+}
+
 fn sliceK(b_in: vec3f) -> f32 {
 	var b: vec3f = b_in;
 	if ((fr.uSlice.x < 0.001)) {
 		return 0.0;
 	}
-	var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
 	var nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));
-	var c: f32 = select((select((select((((b.x + b.y)) * 0.707), b.z, (axCode < 2.5))), b.x, (axCode < 1.5))), b.y, (axCode < 0.5));
-	var v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
-	var coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);
-	return (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);
+	var d: f32 = abs((fract((((sliceCoord(b) * nLines) - fr.uSlice.y) + 0.5)) - 0.5));
+	return (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, d))) * fr.uSlice.x);
 }
 
 fn disK(b_in: vec3f, idx_in: f32) -> f32 {
@@ -703,9 +965,8 @@ fn dzone(x_in: f32) -> f32 {
 
 fn depthShape(b_in: vec3f) -> vec3f {
 	var b: vec3f = b_in;
-	var t: f32 = (fr.uTime - fr.uTOff);
+	var depthT: f32 = (fr.uMotionTime.w - (fr.uTOff * fr.uDepth.z));
 	var A: f32 = fr.uDepth.x;
-	var sp: f32 = fr.uDepth.z;
 	var dn: f32 = select((1.0 - gDepth), gDepth, (fr.uDepthP.y > 0.0));
 	var fo: f32 = select((1.0 - fr.uDepth.w), fr.uDepth.w, (fr.uDepthP.y > 0.0));
 	var dd: f32 = dzone((dn - fo));
@@ -718,10 +979,10 @@ fn depthShape(b_in: vec3f) -> vec3f {
 		var dq: f32 = (((floor(x) + smoothstep(0.38, 0.62, fract(x)))) / N);
 		b.z += ((dzone((dq - fo)) * A) * 1.5);
 	} else {
-		var p: f32 = (0.5 - (0.5 * cos(((t * sp) * 0.6))));
+		var p: f32 = (0.5 - (0.5 * cos((depthT * 0.6))));
 		b.z += (((dd * A) * 1.2) * ((0.6 + (((0.4 * p) * p) * ((3.0 - (2.0 * p)))))));
 	}
-	var a: f32 = ((t * sp) * 0.8);
+	var a: f32 = (depthT * 0.8);
 	{ let _sw1 = (b.xy + ((((vec2f(cos(a), (sin(a) * 0.55)) * dd) * fr.uDepthP.z) * A) * 0.4)); b = vec3f(_sw1.x, _sw1.y, b.z); }
 	return b;
 }
@@ -771,6 +1032,26 @@ fn chF(q_in: vec3f, n_in: f32, m_in: f32) -> f32 {
 	return ((((f + (cos((n * q.y)) * cos((m * q.z)))) - (cos((m * q.y)) * cos((n * q.z)))) + (cos((n * q.z)) * cos((m * q.x)))) - (cos((m * q.z)) * cos((n * q.x))));
 }
 
+fn chFG(q_in: vec3f, n_in: f32, m_in: f32, g: ptr<function, vec3f>) -> f32 {
+	var q: vec3f = q_in;
+	var n: f32 = n_in;
+	var m: f32 = m_in;
+	var cn: vec3f = cos((n * q));
+	var sn: vec3f = sin((n * q));
+	var cm: vec3f = cos((m * q));
+	var sm: vec3f = sin((m * q));
+	var f: f32 = ((cn.x * cm.y) - (cm.x * cn.y));
+	(*g) = vec3f((((-n * sn.x) * cm.y) + ((m * sm.x) * cn.y)), (((-m * cn.x) * sm.y) + ((n * cm.x) * sn.y)), 0.0);
+	if ((fr.uFlat > 0.5)) {
+		return f;
+	}
+	f += ((((cn.y * cm.z) - (cm.y * cn.z)) + (cn.z * cm.x)) - (cm.z * cn.x));
+	(*g).x += (((-m * cn.z) * sm.x) + ((n * cm.z) * sn.x));
+	(*g).y += (((-n * sn.y) * cm.z) + ((m * sm.y) * cn.z));
+	(*g).z = (((((-m * cn.y) * sm.z) + ((n * cm.y) * sn.z)) - ((n * sn.z) * cm.x)) + ((m * sm.z) * cn.x));
+	return f;
+}
+
 fn chField(q_in: vec3f) -> f32 {
 	var q: vec3f = q_in;
 	if ((fr.uCh.y < 0.001)) {
@@ -780,6 +1061,22 @@ fn chField(q_in: vec3f) -> f32 {
 		return chF(q, fr.uChA.z, fr.uChA.w);
 	}
 	return mix(chF(q, fr.uChA.x, fr.uChA.y), chF(q, fr.uChA.z, fr.uChA.w), fr.uCh.y);
+}
+
+fn chFieldGrad(q_in: vec3f, g: ptr<function, vec3f>) -> f32 {
+	var q: vec3f = q_in;
+	if ((fr.uCh.y < 0.001)) {
+		return chFG(q, fr.uChA.x, fr.uChA.y, g);
+	}
+	if ((fr.uCh.y > 0.999)) {
+		return chFG(q, fr.uChA.z, fr.uChA.w, g);
+	}
+	var g1: vec3f;
+	var g2: vec3f;
+	var f1: f32 = chFG(q, fr.uChA.x, fr.uChA.y, &g1);
+	var f2: f32 = chFG(q, fr.uChA.z, fr.uChA.w, &g2);
+	(*g) = mix(g1, g2, fr.uCh.y);
+	return mix(f1, f2, fr.uCh.y);
 }
 
 fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<function, vec3f>, maskV: ptr<function, f32>) -> vec3f {
@@ -802,17 +1099,19 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		var sc: f32 = fr.uMorphS.y;
 		var sty: i32 = i32((fr.uMorphS.x + 0.5));
 		var mid: vec3f = (((aOrigin + aTarget)) * 0.5);
-		var cn: vec3f = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));
+		var cn: vec3f = vec3f(0.0);
+		if (((((sty <= 5) || (sty == 10)) || (sty == 11)) || (sty > 15))) {
+			cn = curlNoise(((mid * 1.8) + vec3f(0.0, (t * 0.3), 0.0)));
+		}
 		var hA: f32 = hash11((aIdx * 5.31));
 		var hB: f32 = hash11((aIdx * 7.77));
 		var hC: f32 = hash11((aIdx * 2.13));
 		var flightK: f32 = sin((e * 3.1415926535));
-		var ctrl: vec3f = (mid + ((cn * sc) * 0.9));
-		if ((sty == 3)) {
-			ctrl = (mid + ((cn * sc) * 0.3));
-		}
 		var om: f32 = (1.0 - e);
-		(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));
+		if ((((sty <= 1) || (sty == 3)) || (sty > 15))) {
+			var ctrl: vec3f = (mid + ((cn * sc) * (select(0.9, 0.3, (sty == 3)))));
+			(*base) = ((((om * om) * aOrigin) + (((2.0 * om) * e) * ctrl)) + ((e * e) * aTarget));
+		}
 		if ((sty == 0)) {
 			var fq: f32 = pow(flightK, 1.2);
 			var tb1: vec3f = curlNoise((((*base) * 1.35) + vec3f(0.0, 0.0, (t * 0.35))));
@@ -839,13 +1138,15 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		if ((sty == 4)) {
 			var H: f32 = (((0.45 + (0.85 * hA))) * sc);
 			var cloud: vec3f = ((aOrigin + vec3f(0.0, H, 0.0)) + (((((cn * ((0.5 + (0.7 * hB)))) + (((vec3f(hA, hC, hB) - 0.5)) * 0.45))) * sc) * 0.8));
-			var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
-			var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
-			var u1: f32 = (1.0 - pow((1.0 - k1), 2.4));
-			var u2: f32 = (1.0 - pow((1.0 - k2), 2.0));
-			var p1: vec3f = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));
-			var p2: vec3f = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));
-			(*base) = select(p2, p1, (e < 0.5));
+			if ((e < 0.5)) {
+				var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
+				var u1: f32 = (1.0 - pow((1.0 - k1), 2.4));
+				(*base) = (mix(aOrigin, cloud, u1) + (((curlNoise(((aOrigin * 2.0) + vec3f(0.0, (t * 0.4), 0.0))) * 0.12) * sc) * sin((k1 * 3.1415926535))));
+			} else {
+				var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
+				var u2: f32 = (1.0 - pow((1.0 - k2), 2.0));
+				(*base) = (mix(cloud, aTarget, u2) + ((((curlNoise(((cloud * 1.5) + vec3f((t * 0.3), 0.0, 0.0))) * 0.1) * sc) * sin((k2 * 3.1415926535))) * ((1.0 - k2))));
+			}
 		}
 		if ((sty == 5)) {
 			var fl5: f32 = (fr.uYR.x - 0.02);
@@ -854,17 +1155,21 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var rr5: f32 = (sqrt(hB) * R5);
 			var hh5: f32 = ((pow(max(0.0, (1.0 - (rr5 / R5))), 0.85) * 0.85) * ((0.7 + (0.3 * hC))));
 			var heap: vec3f = vec3f((fr.uCen.x + (cos(an5) * rr5)), (fl5 + hh5), (fr.uCen.z + (sin(an5) * rr5)));
-			var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
-			var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
-			var fall: f32 = (k1 * k1);
-			var slide: f32 = (1.0 - pow((1.0 - k1), 2.0));
-			var p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));
-			{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }
-			var gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));
-			var p2: vec3f = mix(heap, aTarget, gr);
-			p2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));
-			p2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));
-			(*base) = select(p2, p1, (e < 0.5));
+			if ((e < 0.5)) {
+				var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
+				var fall: f32 = (k1 * k1);
+				var slide: f32 = (1.0 - pow((1.0 - k1), 2.0));
+				var p1: vec3f = vec3f(mix(aOrigin.x, heap.x, slide), mix(aOrigin.y, heap.y, fall), mix(aOrigin.z, heap.z, slide));
+				{ let _sw9 = (p1.xz + ((((vec2f(hA, hC) - 0.5)) * 0.06) * sin((k1 * 3.1415926535)))); p1 = vec3f(_sw9.x, p1.y, _sw9.y); }
+				(*base) = p1;
+			} else {
+				var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
+				var gr: f32 = ((k2 * k2) * ((3.0 - (2.0 * k2))));
+				var p2: vec3f = mix(heap, aTarget, gr);
+				p2.y += (((0.3 * sc) * sin((k2 * 3.1415926535))) * ((0.4 + hA)));
+				p2 += ((cn * 0.12) * sin((k2 * 3.1415926535)));
+				(*base) = p2;
+			}
 		}
 		if ((sty == 2)) {
 			var fl: f32 = (fr.uYR.x - 0.04);
@@ -873,32 +1178,39 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var h3: f32 = hC;
 			var dx: vec3f = normalize(((vec3f(aOrigin.x, 0.0, aOrigin.z) + (vec3f((h1 - 0.5), 0.0, (h2 - 0.5)) * 0.9)) + vec3f(1e-3, 0.0, 0.0)));
 			var spd: f32 = (((0.35 + (h3 * 1.1))) * sc);
-			var vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);
-			var te: f32 = clamp((lt / 0.45), 0.0, 1.0);
-			var tau: f32 = (te * 1.6);
 			var gy: f32 = (fl + (h1 * 0.03));
-			var pl: vec3f = aOrigin;
-			{ let _sw10 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw10.x, pl.y, _sw10.y); }
-			pl.y = gy;
-			var pf: vec3f = aOrigin;
-			{ let _sw11 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw11.x, pf.y, _sw11.y); }
-			var g2: f32 = 2.1;
-			var disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));
-			var tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));
-			var yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));
-			if ((tau > tL)) {
-				var vI: f32 = (vy0 - ((2.0 * g2) * tL));
-				var v1: f32 = (-0.3 * vI);
-				var tb: f32 = (tau - tL);
-				yb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));
+			if ((lt < 0.45)) {
+				var vy0: f32 = (((0.5 + (h2 * 1.3))) * sc);
+				var te: f32 = clamp((lt / 0.45), 0.0, 1.0);
+				var tau: f32 = (te * 1.6);
+				var pf: vec3f = aOrigin;
+				{ let _sw10 = (pf.xz + (((dx.xz * spd) * ((1.0 - exp((-2.2 * tau))))) * 1.4)); pf = vec3f(_sw10.x, pf.y, _sw10.y); }
+				var g2: f32 = 2.1;
+				var disc: f32 = ((vy0 * vy0) + ((4.0 * g2) * max((aOrigin.y - gy), 0.0)));
+				var tL: f32 = (((vy0 + sqrt(disc))) / ((2.0 * g2)));
+				var yb: f32 = ((aOrigin.y + (vy0 * tau)) - ((g2 * tau) * tau));
+				if ((tau > tL)) {
+					var vI: f32 = (vy0 - ((2.0 * g2) * tL));
+					var v1: f32 = (-0.3 * vI);
+					var tb: f32 = (tau - tL);
+					yb = select(gy, ((gy + (v1 * tb)) - ((g2 * tb) * tb)), (tb < (v1 / g2)));
+				}
+				pf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));
+				(*base) = pf;
+			} else {
+				var pl: vec3f = aOrigin;
+				{ let _sw11 = (pl.xz + (((dx.xz * spd) * ((1.0 - exp(-3.52)))) * 1.4)); pl = vec3f(_sw11.x, pl.y, _sw11.y); }
+				pl.y = gy;
+				if ((lt < 0.58)) {
+					(*base) = pl;
+				} else {
+					var tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);
+					var eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));
+					var c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));
+					var og: f32 = (1.0 - eg);
+					(*base) = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));
+				}
 			}
-			pf.y = mix(max(yb, gy), gy, smoothstep(0.9, 1.0, te));
-			var tg: f32 = clamp((((lt - 0.58)) / 0.42), 0.0, 1.0);
-			var eg: f32 = ((tg * tg) * ((3.0 - (2.0 * tg))));
-			var c2: vec3f = (((((pl + aTarget)) * 0.5) + vec3f(0.0, (0.5 + (0.6 * h2)), 0.0)) + ((cn * 0.2) * sc));
-			var og: f32 = (1.0 - eg);
-			var pg: vec3f = ((((og * og) * pl) + (((2.0 * og) * eg) * c2)) + ((eg * eg) * aTarget));
-			(*base) = select((select(pg, pl, (lt < 0.58))), pf, (lt < 0.45));
 		}
 		if ((sty == 6)) {
 			var hw4: f32;
@@ -956,48 +1268,55 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var dz: f32 = (1.6 * max(sc, 0.3));
 			var RA: vec3f = (aOrigin + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.x)));
 			var RB: vec3f = (aTarget + vec3f(0.0, 0.0, ((((gDepth - 0.5)) * dz) * fr.uMorphD.y)));
-			var k1: f32 = clamp((e / 0.3), 0.0, 1.0);
-			var k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);
-			var k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);
-			k1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));
-			k2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));
-			k3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));
-			var c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));
-			var o10: f32 = (1.0 - k2);
-			var mid10: vec3f = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));
 			if ((e < 0.3)) {
+				var k1: f32 = clamp((e / 0.3), 0.0, 1.0);
+				k1 = ((k1 * k1) * ((3.0 - (2.0 * k1))));
 				(*base) = mix(aOrigin, RA, k1);
 			} else if ((e < 0.7)) {
-				(*base) = mid10;
+				var k2: f32 = clamp((((e - 0.3)) / 0.4), 0.0, 1.0);
+				k2 = ((k2 * k2) * ((3.0 - (2.0 * k2))));
+				var c10: vec3f = (((((RA + RB)) * 0.5) + vec3f(0.0, 0.0, ((((0.3 + gDepth)) * 0.7) * sc))) + ((cn * 0.25) * sc));
+				var o10: f32 = (1.0 - k2);
+				(*base) = ((((o10 * o10) * RA) + (((2.0 * o10) * k2) * c10)) + ((k2 * k2) * RB));
 			} else {
+				var k3: f32 = clamp((((e - 0.7)) / 0.3), 0.0, 1.0);
+				k3 = ((k3 * k3) * ((3.0 - (2.0 * k3))));
 				(*base) = mix(RB, aTarget, k3);
 			}
 		}
 		if ((sty == 11)) {
 			var head: vec3f = vec3f(fr.uCen.x, (fr.uYR.y + 0.45), fr.uCen.z);
-			var nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));
-			var k1: f32 = clamp((e / 0.55), 0.0, 1.0);
-			var k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);
-			var g11: vec3f = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));
-			var o11: f32 = (1.0 - k2);
-			var p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));
-			p11 = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));
-			(*base) = select(p11, g11, (e < 0.55));
+			if ((e < 0.55)) {
+				var k1: f32 = clamp((e / 0.55), 0.0, 1.0);
+				(*base) = (mix(aOrigin, head, ((k1 * k1) * ((3.0 - (2.0 * k1))))) + (((cn * 0.15) * sc) * sin((k1 * 3.1415926535))));
+			} else {
+				var nozzle: vec3f = (aTarget + vec3f(0.0, 0.22, 0.0));
+				var k2: f32 = clamp((((e - 0.55)) / 0.45), 0.0, 1.0);
+				var o11: f32 = (1.0 - k2);
+				var p11: vec3f = ((((o11 * o11) * head) + (((2.0 * o11) * k2) * vec3f(nozzle.x, head.y, nozzle.z))) + ((k2 * k2) * nozzle));
+				(*base) = mix(p11, aTarget, smoothstep(0.85, 1.0, k2));
+			}
 		}
 		if ((sty == 12)) {
 			var a12: f32 = ((hA * 6.2831853) + (t * 2.4));
 			var ring: vec3f = (fr.uCen + ((vec3f(cos(a12), sin(a12), 0.0) * ((0.32 + (0.06 * hB)))) * ((0.6 + (0.4 * sc)))));
-			var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
-			var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
-			var qa: vec3f = (aOrigin - fr.uCen);
-			var qb: vec3f = (aTarget - fr.uCen);
-			var sw1: f32 = ((k1 * k1) * 5.0);
-			var sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);
-			var ra: vec3f = (fr.uCen + vec3f(((qa.x * cos(sw1)) - (qa.y * sin(sw1))), ((qa.x * sin(sw1)) + (qa.y * cos(sw1))), qa.z));
-			var rb: vec3f = (fr.uCen + vec3f(((qb.x * cos(sw2)) - (qb.y * sin(sw2))), ((qb.x * sin(sw2)) + (qb.y * cos(sw2))), qb.z));
-			var p1: vec3f = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));
-			var p2: vec3f = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));
-			(*base) = select(p2, p1, (e < 0.5));
+			if ((e < 0.5)) {
+				var k1: f32 = clamp((e / 0.5), 0.0, 1.0);
+				var qa: vec3f = (aOrigin - fr.uCen);
+				var sw1: f32 = ((k1 * k1) * 5.0);
+				var c1: f32 = cos(sw1);
+				var s1: f32 = sin(sw1);
+				var ra: vec3f = (fr.uCen + vec3f(((qa.x * c1) - (qa.y * s1)), ((qa.x * s1) + (qa.y * c1)), qa.z));
+				(*base) = mix(ra, ring, ((k1 * k1) * ((3.0 - (2.0 * k1)))));
+			} else {
+				var k2: f32 = clamp((((e - 0.5)) / 0.5), 0.0, 1.0);
+				var qb: vec3f = (aTarget - fr.uCen);
+				var sw2: f32 = ((((1.0 - k2)) * ((1.0 - k2))) * 5.0);
+				var c2: f32 = cos(sw2);
+				var s2: f32 = sin(sw2);
+				var rb: vec3f = (fr.uCen + vec3f(((qb.x * c2) - (qb.y * s2)), ((qb.x * s2) + (qb.y * c2)), qb.z));
+				(*base) = mix(ring, rb, ((k2 * k2) * ((3.0 - (2.0 * k2)))));
+			}
 		}
 		if ((sty == 13)) {
 			var ca: vec3f = ((((floor((((aOrigin - fr.uCen)) * 3.0)) + 0.5)) / 3.0) + fr.uCen);
@@ -1054,8 +1373,8 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		var chq: vec3f = (((pos - fr.uCen)) * chk);
 		var chn: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));
 		for (var ci: i32 = 0; (ci < 4); ci++) {
-			var cf: f32 = chField(chq);
-			var cg: vec3f = (vec3f((chField((chq + vec3f(0.02, 0.0, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.02, 0.0))) - cf), (chField((chq + vec3f(0.0, 0.0, 0.02))) - cf)) / 0.02);
+			var cg: vec3f;
+			var cf: f32 = chFieldGrad(chq, &cg);
 			cg -= (chn * dot(cg, chn));
 			var cst: vec3f = ((-cf * cg) / max(dot(cg, cg), 0.01));
 			var csl: f32 = length(cst);
@@ -1092,24 +1411,25 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uWave.x > 0.001)) {
+		var waveT: f32 = (fr.uWave.z - (fr.uTOff * fr.uWaveP.x));
 		var wv: f32 = 0.0;
 		if ((fr.uWaveP.y < 0.5)) {
-			wv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((distance((*base), fr.uWaveSrc.xyz) * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		} else if ((fr.uWaveP.y < 1.5)) {
 			var age: f32 = (fr.uTime - fr.uWaveP.w);
 			if ((age > 0.0)) {
 				var d: f32 = distance((*base), fr.uWaveSrc.xyz);
-				var ring: f32 = ((age * fr.uWaveP.x) * 1.3);
+				var ring: f32 = (fr.uWave.w * 1.3);
 				wv = ((sin(((((d - ring)) * fr.uWave.y) * 2.6)) * exp((-abs((d - ring)) * 2.5))) * exp((-age * fr.uWaveP.z)));
 			}
 		} else if ((fr.uWaveP.y < 2.5)) {
 			var wd: vec3f = vec3f(cos(fr.uWaveSrc.w), 0.0, sin(fr.uWaveSrc.w));
-			wv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((dot((*base), wd) * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		} else if ((fr.uWaveP.y < 3.5)) {
 			var yw: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
-			wv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin((((atan2(((*base).z - fr.uCen.z), ((*base).x - fr.uCen.x)) * 3.0) + ((yw * fr.uWave.y) * 1.3)) - (waveT * 3.0)));
 		} else {
-			wv = sin(((((*base).y * fr.uWave.y) * 2.0) - ((t * 3.0) * fr.uWaveP.x)));
+			wv = sin(((((*base).y * fr.uWave.y) * 2.0) - (waveT * 3.0)));
 		}
 		pos += ((((rad * wv) * fr.uWave.x) * 0.14) * ((1.0 + (1.5 * fr.uFlat))));
 	}
@@ -1127,21 +1447,23 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			pos.y += (((textureSampleLevel(specTex, linSamp, vec2f(xs, 0.5), 0.0).r * fr.uSpec.x) * 0.8) * ((0.35 + (0.65 * y01s))));
 		}
 	}
-	var pe: f32 = fr.uPulse.x;
-	if ((fr.uPulseP.x > 0.5)) {
-		var age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));
-		var env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));
-		var age2: f32 = (age - 0.2);
-		env += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));
-		pe = ((fr.uPulse.x * env) * 1.6);
-		if ((fr.uPulseP.x > 1.5)) {
-			pos.y *= (1.0 + (pe * 0.2));
-			{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }
-			pe = 0.0;
+	if ((fr.uPulse.x > 0.001)) {
+		var pe: f32 = fr.uPulse.x;
+		if ((fr.uPulseP.x > 0.5)) {
+			var age: f32 = ((fr.uTime - fr.uPulseP.z) - (length((*base)) * fr.uPulseP.y));
+			var env: f32 = select(0.0, (exp(((-age * 3.2) * fr.uPulseP.w)) * smoothstep(0.0, 0.04, age)), (age > 0.0));
+			var age2: f32 = (age - 0.2);
+			env += select(0.0, ((0.55 * exp(((-age2 * 3.2) * fr.uPulseP.w))) * smoothstep(0.0, 0.04, age2)), (age2 > 0.0));
+			pe = ((fr.uPulse.x * env) * 1.6);
+			if ((fr.uPulseP.x > 1.5)) {
+				pos.y *= (1.0 + (pe * 0.2));
+				{ let _sw15 = (pos.xz * vec2f((1.0 - (pe * 0.11)))); pos = vec3f(_sw15.x, pos.y, _sw15.y); }
+				pe = 0.0;
+			}
 		}
+		pos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));
+		pos *= vec3f((1.0 + (pe * 0.1)));
 	}
-	pos += (((rad * pe) * 0.28) * ((1.0 + (1.5 * fr.uFlat))));
-	pos *= vec3f((1.0 + (pe * 0.1)));
 	if ((fr.uBlast.x > 0.001)) {
 		var age: f32 = (fr.uTime - fr.uBlast.w);
 		if ((age > 0.0)) {
@@ -1152,10 +1474,11 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uFlow.x > 0.001)) {
-		var fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, ((t * fr.uFlow.z) * 0.1), 0.0)));
+		var flowT: f32 = (fr.uMotionTime.y - (fr.uTOff * fr.uFlow.z));
+		var fc: vec3f = curlNoise((((*base) * fr.uFlow.y) + vec3f(0.0, (flowT * 0.1), 0.0)));
 		var tg: vec3f = normalize(((fc - (rad * dot(fc, rad))) + vec3f(1e-4)));
 		tg = ((tg * cos(fr.uFlow.w)) + (cross(rad, tg) * sin(fr.uFlow.w)));
-		var ph: f32 = ((t * fr.uFlow.z) + (hash11((aIdx * 5.3)) * 6.2831));
+		var ph: f32 = (flowT + (hash11((aIdx * 5.3)) * 6.2831));
 		pos += (((tg * sin(ph)) * fr.uFlow.x) * 0.24);
 	}
 	if (((fr.uMark.x > 3.5) && (fr.uMark.x < 5.5))) {
@@ -1244,7 +1567,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		var yG: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
 		{ let _sw18 = (pos.xz + ((((vec2f(sin(((t * 1.2) + (yG * 5.0))), cos(((t * 0.9) + (yG * 4.0)))) * 0.018) * fr.uGrowP.y) * gGrow) * ((0.3 + yG)))); pos = vec3f(_sw18.x, pos.y, _sw18.y); }
 	}
-	{
+	if ((fr.uJelP.z > 0.001)) {
 		for (var ji: i32 = 0; (ji < 3); ji++) {
 			var jage: f32 = (fr.uTime - fr.uJel[ji].w);
 			if (((jage < 0.0) || (jage > 7.0))) {
@@ -1261,6 +1584,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uGrav.x > 0.001)) {
+		var gravT: f32 = (fr.uMotionTime.z - (fr.uTOff * fr.uGrav.z));
 		var gq: vec3f = (pos - fr.uGravP.xyz);
 		var gr: f32 = (length(gq) + 1e-3);
 		var gin: f32 = (1.0 - smoothstep((fr.uGravP.w * 0.7), (fr.uGravP.w * 1.7), gr));
@@ -1273,21 +1597,21 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		var lh: f32 = dot(gq, up);
 		var lz: f32 = dot(gq, e2);
 		if ((fr.uGrav.y < 0.5)) {
-			var ph0: f32 = ((t * fr.uGrav.z) * 0.45);
+			var ph0: f32 = (gravT * 0.45);
 			var ang: f32 = (ga * (((ph0 * 0.8) + ((1.3 * sin((ph0 * 0.6))) / ((0.5 + gr))))));
 			var ca: f32 = cos(ang);
 			var sa: f32 = sin(ang);
 			var nx: f32 = ((lx * ca) - (lz * sa));
 			var nz: f32 = ((lx * sa) + (lz * ca));
 			var az: f32 = atan2(nz, nx);
-			lh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (t * 0.4)))) * ga));
-			var arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (t * 0.25)));
+			lh = ((lh * ((1.0 - (fr.uGrav.w * ga)))) + (((0.07 * gr) * sin(((az * 2.0) + (gravT * 0.4)))) * ga));
+			var arm: f32 = sin((((2.0 * az) - (3.4 * log((gr + 0.15)))) + (gravT * 0.25)));
 			var ar: f32 = (1.0 + (((0.2 * arm) * ga) * fr.uGrav.w));
 			lx = (nx * ar);
 			lz = (nz * ar);
 		} else if ((fr.uGrav.y < 1.5)) {
 			var h1: f32 = hash11((aIdx * 91.7));
-			var ph: f32 = fract((((t * 0.16) * fr.uGrav.z) + h1));
+			var ph: f32 = fract(((gravT * 0.16) + h1));
 			var sg: f32 = select(-1.0, 1.0, (h1 > 0.5));
 			var r0: f32 = max(gr, 0.08);
 			if (((ph < 0.8) || (fr.uGravT.w < 0.01))) {
@@ -1305,7 +1629,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			} else {
 				var u: f32 = (((ph - 0.8)) / 0.2);
 				var len: f32 = ((((fr.uGravT.w * ((0.4 + (h1 * 0.9)))) * u) * u) * ga);
-				var az0: f32 = (atan2(lz, lx) + (t * 2.0));
+				var az0: f32 = (atan2(lz, lx) + (gravT * 2.0));
 				lx = ((cos(az0) * 0.05) * ((1.0 - (u * 0.5))));
 				lz = ((sin(az0) * 0.05) * ((1.0 - (u * 0.5))));
 				lh = (sg * ((0.08 + len)));
@@ -1315,31 +1639,31 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var ringN: f32 = floor((rr0 * 5.0));
 			var rr1: f32 = mix(rr0, (((ringN + 0.5)) / 5.0), (ga * 0.85));
 			var dirR: f32 = select(-1.0, 1.0, (glsl_mod_f(ringN, 2.0) < 0.5));
-			var az1: f32 = (atan2(lz, lx) + ((((dirR * t) * fr.uGrav.z) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));
+			var az1: f32 = (atan2(lz, lx) + (((dirR * gravT) * ((0.25 + (0.5 / ((0.4 + rr1)))))) * ga));
 			lx = (cos(az1) * rr1);
 			lz = (sin(az1) * rr1);
 			lh = (lh * ((1.0 - (fr.uGrav.w * ga))));
 		} else if ((fr.uGrav.y > 2.5)) {
 			var q: vec3f = (((e1 * lx) + (up * lh)) + (e2 * lz));
 			var ax: vec3f = normalize((vec3f((hash11((aIdx * 13.1)) - 0.5), (hash11((aIdx * 7.7)) - 0.5), (hash11((aIdx * 3.3)) - 0.5)) + vec3f(1e-3)));
-			var ang: f32 = ((((t * fr.uGrav.z) * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));
+			var ang: f32 = (((gravT * ((0.7 + (1.6 / ((gr + 0.3)))))) * ga) * ((0.6 + (0.8 * hash11((aIdx * 5.9))))));
 			q = (((q * cos(ang)) + (cross(ax, q) * sin(ang))) + ((ax * dot(ax, q)) * ((1.0 - cos(ang)))));
-			q *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((t * 0.8) + (aIdx * 40.0))))));
+			q *= vec3f((1.0 + (((fr.uGravT.z * 0.3) * ga) * sin(((gravT * 0.8) + (aIdx * 40.0))))));
 			lx = dot(q, e1);
 			lh = dot(q, up);
 			lz = dot(q, e2);
 		} else {
 			var sd: f32 = (aIdx * 61.0);
-			var ang: f32 = (((0.14 * fr.uGrav.z) * t) * ga);
+			var ang: f32 = ((0.14 * gravT) * ga);
 			var ca: f32 = cos(ang);
 			var sa: f32 = sin(ang);
 			var nx: f32 = ((lx * ca) - (lz * sa));
 			var nz: f32 = ((lx * sa) + (lz * ca));
 			var amp: f32 = (0.4 + (fr.uGravT.z * 1.2));
-			lx = (nx + (((ga * 0.12) * amp) * sin((((t * 0.55) * fr.uGrav.z) + (sd * 1.3)))));
-			lz = (nz + (((ga * 0.12) * amp) * cos((((t * 0.5) * fr.uGrav.z) + (sd * 0.8)))));
-			lh += (((ga * 0.2) * amp) * sin((((t * 0.7) * fr.uGrav.z) + sd)));
-			var br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin((((t * 0.35) * fr.uGrav.z) + (sd * 0.4))))))));
+			lx = (nx + (((ga * 0.12) * amp) * sin(((gravT * 0.55) + (sd * 1.3)))));
+			lz = (nz + (((ga * 0.12) * amp) * cos(((gravT * 0.5) + (sd * 0.8)))));
+			lh += (((ga * 0.2) * amp) * sin(((gravT * 0.7) + sd)));
+			var br: f32 = (1.0 + (((0.2 * amp) * ga) * ((0.5 + (0.5 * sin(((gravT * 0.35) + (sd * 0.4))))))));
 			lx *= br;
 			lz *= br;
 			lh *= br;
@@ -1347,37 +1671,39 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		pos = (((fr.uGravP.xyz + (e1 * lx)) + (up * lh)) + (e2 * lz));
 	}
 	if ((fr.uCurl.x > 0.001)) {
-		var ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);
-		var thr: f32 = ((snoise((((*base) * 1.8) + (t * 0.3))) * 0.5) + 0.5);
-		var det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));
-		var cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f((t * 0.4), (t * 0.3), (t * 0.5)) * fr.uCurlP.x))) * det) * ca);
+		var curlT: f32 = (fr.uMotionTime.x - (fr.uTOff * fr.uCurlP.x));
 		if ((fr.uCurlP.z > 1.5)) {
 			var yc: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
 			var band: f32 = floor(((yc * 8.0) + 0.001));
 			var sg: f32 = select(-1.0, 1.0, (glsl_mod_f(band, 2.0) < 0.5));
-			var ang: f32 = (((sg * sin((((t * fr.uCurlP.x) * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);
+			var ang: f32 = (((sg * sin(((curlT * 0.7) + (band * 0.8)))) * min(fr.uCurl.x, 2.0)) * 0.55);
 			var q: vec3f = (pos - fr.uCen);
 			var cs: f32 = cos(ang);
 			var sn: f32 = sin(ang);
 			{ let _sw19 = vec2f(((q.x * cs) - (q.z * sn)), ((q.x * sn) + (q.z * cs))); q = vec3f(_sw19.x, q.y, _sw19.y); }
 			pos = (fr.uCen + q);
-			cn = vec3f(0.0);
-		} else if ((fr.uCurlP.z > 0.5)) {
-			var fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));
-			var ph: f32 = (0.5 + (0.5 * sin((((t * fr.uCurlP.x) * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));
-			cn += ((((fd * ph) * det) * ca) * 0.9);
+		} else {
+			var ca: f32 = (pow(fr.uCurl.x, 1.45) * 0.055);
+			var thr: f32 = ((snoise((((*base) * 1.8) + (curlT * 0.3))) * 0.5) + 0.5);
+			var det: f32 = smoothstep(0.35, 0.85, (thr + (min(fr.uCurl.x, 1.0) * 0.12)));
+			var cn: vec3f = ((curlNoise((((*base) * fr.uCurl.y) + (vec3f(0.4, 0.3, 0.5) * curlT))) * det) * ca);
+			if ((fr.uCurlP.z > 0.5)) {
+				var fd: vec3f = vec3f(cos(fr.uCurlP.y), 0.35, sin(fr.uCurlP.y));
+				var ph: f32 = (0.5 + (0.5 * sin(((curlT * 0.7) + (hash11((aIdx * 3.7)) * 6.2831)))));
+				cn += ((((fd * ph) * det) * ca) * 0.9);
+			}
+			pos += cn;
 		}
-		pos += cn;
 	}
 	if ((fr.uGlitch.x > 0.001)) {
 		var yg: f32 = clamp(((((*base).y - fr.uYR.x)) / max((fr.uYR.y - fr.uYR.x), 1e-4)), 0.0, 1.0);
-		var spd: f32 = fr.uGlitchP.y;
-		var cyc: f32 = ((t * spd) * 1.1);
+		var glitchT: f32 = (fr.uGlitch.w - (fr.uTOff * fr.uGlitchP.y));
+		var cyc: f32 = (glitchT * 1.1);
 		var bst: f32 = (step(0.55, hash11(((floor(cyc) * 3.17) + 1.3))) * ((1.0 - smoothstep(0.0, 0.4, fract(cyc)))));
 		gBurst = bst;
 		var I: f32 = (fr.uGlitch.x * ((0.55 + (((0.5 + (fr.uGlitchP.w * 1.6))) * bst))));
 		var gm: f32 = fr.uGlitchP.z;
-		var tick: f32 = floor(((t * 10.0) * spd));
+		var tick: f32 = floor((glitchT * 10.0));
 		var hit: bool = false;
 		if ((gm < 0.5)) {
 			var band: f32 = floor((yg * fr.uGlitch.y));
@@ -1415,32 +1741,409 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 		gDrop = (step(hash11(((aIdx * 3.7) + tick)), (((fr.uGlitch.z * 0.4) * bst) * fr.uGlitch.x)) * hit2(hit));
 	}
-	if ((fr.uVoxel.x > 0.01)) {
+	if ((fr.uVoxel.x > 0.001)) {
+		var voxelT: f32 = (fr.uVoxel.y - (fr.uTOff * fr.uVoxelP.y));
 		var vm: f32 = fr.uVoxelP.x;
 		var amp: f32 = fr.uVoxelP.w;
-		var g: f32 = (mix(0.3, mix(0.035, 0.07, fr.uFlat), clamp(fr.uVoxel.x, 0.0, 1.0)) * fr.uVoxelP.z);
-		if (((vm > 1.5) && (vm < 2.5))) {
-			g *= (1.0 + (0.35 * sin(((t * fr.uVoxelP.y) * 2.0))));
-		}
-		var cell: vec3f = floor((pos / g));
-		var q: vec3f = (((cell + 0.5)) * g);
+		var g: f32 = (mix(0.155, 0.17, fr.uFlat) * fr.uVoxelP.z);
+		var fill: f32 = fr.uVoxel.z;
+		var strength: f32 = (1.0 - (((1.0 - fr.uVoxel.x)) * ((1.0 - fr.uVoxel.x))));
+		var cell: vec3f = floor(((((pos - fr.uCen)) / g) + 0.5));
+		var q: vec3f = (fr.uCen + (cell * g));
 		if (((vm > 0.5) && (vm < 1.5))) {
 			var h2: f32 = hash11(dot(cell, vec3f(12.9, 78.2, 37.7)));
-			q.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin((((t * fr.uVoxelP.y) * 1.5) + (h2 * 6.2831))));
+			q.y += ((((((h2 - 0.5)) * g) * 2.0) * amp) * sin(((voxelT * 1.5) + (h2 * 6.2831))));
+		} else if (((vm > 1.5) && (vm < 2.5))) {
+			var breath: f32 = sin(((voxelT * 2.0) - (length(cell) * 0.37)));
+			fill *= (0.78 + (0.22 * breath));
+			q += (((cell * g) * 0.055) * breath);
 		} else if (((vm > 2.5) && (vm < 3.5))) {
-			q.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - ((t * fr.uVoxelP.y) * 2.0))) * g) * 1.6) * amp);
+			q.y += (((sin(((dot(cell.xz, vec2f(0.7, 0.5)) * 0.55) - (voxelT * 2.0))) * g) * 1.6) * amp);
 		} else if (((vm > 3.5) && (vm < 4.5))) {
-			var stp: f32 = ((g * 2.0) * max(amp, 0.3));
-			q.y = ((((floor((((pos.y - fr.uYR.x)) / stp)) + 0.5)) * stp) + fr.uYR.x);
+			var stp: f32 = (g * ((1.0 + (1.5 * amp))));
+			q.y = ((floor(((((pos.y - fr.uCen.y)) / stp) + 0.5)) * stp) + fr.uCen.y);
 		} else if ((vm > 4.5)) {
 			var hv: vec3f = (vec3f(hash11(dot(cell, vec3f(12.9, 78.2, 37.7))), hash11(dot(cell, vec3f(39.3, 11.1, 52.7))), hash11(dot(cell, vec3f(7.7, 91.3, 23.9)))) - 0.5);
-			q += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin((((t * fr.uVoxelP.y) * 2.0) + (hv.x * 12.0)))))));
+			q += ((((hv * g) * 3.0) * amp) * ((0.5 + (0.5 * sin(((voxelT * 2.0) + (hv.x * 12.0)))))));
 		}
 		q.z += (((fr.uFlat * ((gLum - 0.5))) * g) * 9.0);
-		pos = mix(pos, q, smoothstep(0.0, 0.25, fr.uVoxel.x));
+		var seed: vec3f = genHash3(vec3f((aIdx * 347.0), (aIdx * 19.0), 3.7));
+		var face: f32 = floor((seed.x * 6.0));
+		var side: f32 = ((glsl_mod_f(face, 2.0) * 2.0) - 1.0);
+		var uv: vec2f = clamp((((seed.yz - 0.5)) * 2.32), vec2f(-1.0), vec2f(1.0));
+		var tile: vec3f = select(select(vec3f(uv, side), vec3f(uv.x, side, uv.y), (face < 4.0)), vec3f(side, uv), (face < 2.0));
+		q += (tile * (((0.5 * g) * fill)));
+		var faceLight: f32 = select(select((0.72 + (side * 0.18)), (0.81 + (side * 0.43)), (face < 4.0)), (0.64 - (side * 0.18)), (face < 2.0));
+		var edge: f32 = smoothstep(0.88, 1.0, max(abs(uv.x), abs(uv.y)));
+		gVoxelLight = mix(1.0, (faceLight + (edge * 0.36)), (strength * smoothstep(0.0, 0.4, fill)));
+		pos = mix(pos, q, strength);
 	}
 	if ((fr.uJitter.x > 0.001)) {
 		pos += ((vec3f(sin(((t * 17.0) + (aIdx * 91.0))), sin(((t * 13.0) + (aIdx * 57.0))), sin(((t * 11.0) + (aIdx * 33.0)))) * fr.uJitter.x) * 0.03);
+	}
+	if ((fr.uPeel.x > 0.001)) {
+		var peelMode: f32 = fr.uPeel.w;
+		var peelT: f32 = (fr.uGenU.y + (((t - fr.uTime)) * fr.uPeelP.w));
+		var peelK: f32 = min(fr.uPeel.x, 1.0);
+		var turns: f32 = fr.uPeel.y;
+		var tall: f32 = max((fr.uYR.y - fr.uYR.x), 0.3);
+		var q: vec3f = (pos - fr.uCen);
+		var qb: vec3f = ((*base) - fr.uCen);
+		var peelFlat: bool = (fr.uFlat > 0.5);
+		var across: f32 = select(clamp((((fr.uYR.y - (*base).y)) / tall), 0.0, 1.0), clamp((length(qb.xy) / ((tall * 0.95))), 0.0, 1.0), peelFlat);
+		var around: f32 = ((select(atan2(qb.z, (qb.x + 1e-5)), atan2(qb.y, (qb.x + 1e-5)), peelFlat)) / 6.2831853);
+		var u: f32 = ((across * turns) - around);
+		var lane: f32 = floor(u);
+		var f: f32 = ((u - lane) - 0.5);
+		var along: f32 = ((lane + around) + 0.5);
+		var fs: f32 = (f * ((1.0 - fr.uPeel.z)));
+		var cross_: f32 = ((-((fs - f)) / turns) * tall);
+		var open: f32;
+		if ((peelMode < 0.5)) {
+			open = (1.0 - exp((-max(0.0, ((fr.uPeelP.x * ((turns + 1.4))) - along)) * 0.75)));
+		} else {
+			open = fr.uPeelP.x;
+		}
+		open *= peelK;
+		var roll: f32 = ((open * fr.uPeelP.y) * (((sin(((along * 2.4) - (peelT * 1.3))) * 0.7) + 0.8)));
+		var wide: f32 = (((f / turns) * tall) * ((1.0 - fr.uPeel.z)));
+		var edge: f32 = smoothstep(0.32, 0.5, abs(f));
+		if (peelFlat) {
+			var dir: vec2f = normalize((qb.xy + vec2f(1e-4)));
+			{ let _sw20 = (q.xy - ((dir * cross_) * peelK)); q = vec3f(_sw20.x, _sw20.y, q.z); }
+			{ let _sw21 = (q.xy + ((dir * wide) * ((cos(roll) - 1.0)))); q = vec3f(_sw21.x, _sw21.y, q.z); }
+			q.z += ((wide * sin(roll)) + (((open * fr.uPeelP.z) * ((0.5 - (along / turns)))) * 1.6));
+			var a: f32 = ((open * fr.uPeelQ.y) * 0.8);
+			{ let _sw22 = vec2f(((q.x * cos(a)) - (q.y * sin(a))), ((q.x * sin(a)) + (q.y * cos(a)))); q = vec3f(_sw22.x, _sw22.y, q.z); }
+		} else {
+			q.y += (cross_ * peelK);
+			var dir: vec2f = normalize((q.xz + vec2f(1e-4)));
+			q.y -= (wide * ((cos(roll) - 1.0)));
+			{ let _sw23 = (q.xz + ((dir * wide) * sin(roll))); q = vec3f(_sw23.x, q.y, _sw23.y); }
+			var swing: f32 = (open * fr.uPeelQ.y);
+			if ((peelMode > 1.5)) {
+				var funnel: f32 = mix(0.35, 1.7, (1.0 - across));
+				{ let _sw24 = (q.xz * vec2f(mix(1.0, funnel, open))); q = vec3f(_sw24.x, q.y, _sw24.y); }
+				swing += (open * (((across * 5.0) + (1.4 * sin(((peelT * 1.3) - (across * 3.2)))))));
+			}
+			var coil: f32 = (step(0.5, peelMode) * step(peelMode, 1.5));
+			{ let _sw25 = (q.xz * vec2f((1.0 + ((open * fr.uPeelP.z) * mix(0.75, 0.08, coil))))); q = vec3f(_sw25.x, q.y, _sw25.y); }
+			{ let _sw26 = vec2f(((q.x * cos(swing)) - (q.z * sin(swing))), ((q.x * sin(swing)) + (q.z * cos(swing)))); q = vec3f(_sw26.x, q.y, _sw26.y); }
+			var stretch: f32 = ((open * fr.uPeelP.z) * (select(select(0.8, 1.15, (peelMode < 1.5)), 0.55, (peelMode < 0.5))));
+			q.y += ((((0.5 - (along / max(turns, 1.0)))) * tall) * stretch);
+			q.y += ((sin(((along * mix(1.7, 0.8, coil)) - (peelT * mix(1.6, 2.6, coil)))) * open) * mix(0.05, (0.05 + (0.17 * fr.uPeelP.z)), coil));
+		}
+		pos = (fr.uCen + q);
+		var runner: f32 = pow((1.0 - fract(((along * 0.45) - (peelT * 0.5)))), 9.0);
+		genMark((fr.uPeelQ.x + (along / turns)), (fr.uPeelQ.z * peelK), (((((edge * 0.55) + (runner * 0.9))) * fr.uPeelQ.w) * peelK));
+		gGenShade *= mix(1.0, (0.55 + (0.45 * cos(roll))), open);
+		gGenSize *= (1.0 + (((((runner * 0.8) + (edge * 0.25))) * fr.uPeelQ.w) * peelK));
+	}
+	if ((fr.uRutt.x > 0.001)) {
+		var scanK: f32 = min(fr.uRutt.x, 1.0);
+		var ruttT: f32 = (fr.uGenU.z + (((t - fr.uTime)) * fr.uRuttP.w));
+		var scanTall: f32 = max((fr.uYR.y - fr.uYR.x), 0.3);
+		var gap: f32 = (scanTall / max(fr.uRutt.y, 4.0));
+		var axis: f32 = fr.uRutt.w;
+		var qb: vec3f = ((*base) - fr.uCen);
+		if ((axis > 2.5)) {
+			axis = select(1.0, 0.0, (hash11((aIdx * 23.7)) < 0.5));
+		}
+		var coord: f32 = select(select((select(length(qb), length(qb.xy), (fr.uFlat > 0.5))), qb.x, (axis < 1.5)), qb.y, (axis < 0.5));
+		var row: f32 = floor((coord / gap));
+		var snap: f32 = ((((row + 0.5)) * gap) - coord);
+		var along3: vec3f = select(select(normalize(((select(qb, vec3f(qb.xy, 0.0), (fr.uFlat > 0.5))) + vec3f(1e-4))), vec3f(1.0, 0.0, 0.0), (axis < 1.5)), vec3f(0.0, 1.0, 0.0), (axis < 0.5));
+		var nrm: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));
+		var light: f32 = select((0.25 + (0.75 * clamp(((dot(nrm, vec3f(-0.42, 0.62, 0.66)) * 0.6) + 0.5), 0.0, 1.0))), 1.0, (fr.uFlat > 0.5));
+		var level: f32 = (pow(clamp(gLum, 0.0, 1.0), 0.55) * light);
+		var source: f32 = fr.uRuttQ.x;
+		var sweepPos: f32 = select(qb.y, qb.x, (axis < 0.5));
+		if (((source > 0.5) && (source < 1.5))) {
+			var band: f32 = clamp((abs(sweepPos) / ((scanTall * 0.62))), 0.0, 1.0);
+			level = (((textureSampleLevel(specTex, linSamp, vec2f(band, 0.5), 0.0).r * ((0.45 + (0.55 * hash11(((row * 3.7) + 1.0)))))) * 1.4) * mix(0.6, 1.0, light));
+		} else if ((source > 1.5)) {
+			var hill: f32 = ((snoise(vec3f((sweepPos * 2.3), (row * 0.21), (ruttT * 0.35))) * 0.6) + (snoise(vec3f((sweepPos * 6.1), (row * 0.37), ((ruttT * 0.5) + 9.0))) * 0.3));
+			var bell: f32 = exp(-pow((abs(sweepPos) / ((scanTall * 0.27))), 2.0));
+			level = ((max(0.0, (hill + 0.28)) * mix(0.08, 1.0, bell)) * 1.25);
+		}
+		var beamDist: f32 = (fract(((ruttT * 0.16) - (coord / ((scanTall * 2.0))))) - 0.5);
+		var beam: f32 = select(0.0, exp(((-beamDist * beamDist) * 256.0)), (fr.uRuttP.w > 0.001));
+		var push: vec3f = select(nrm, vec3f(0.0, 1.0, 0.0), (fr.uRuttQ.y > 0.5));
+		pos += ((along3 * snap) * scanK);
+		pos += ((((push * ((level + (beam * 0.25)))) * fr.uRutt.z) * 0.55) * scanK);
+		var tear: f32 = (step(0.93, hash11(((floor((row * 0.25)) * 7.7) + floor((t * 5.0))))) * fr.uRuttP.x);
+		pos.x += ((((((sin(((row * 0.31) + (t * 2.1))) * 0.05) + (sin(((row * 1.7) - (t * 6.3))) * 0.012))) * fr.uRuttP.x) * scanK) + (((tear * 0.22) * ((hash11((floor((t * 5.0)) + (row * 0.01))) - 0.5))) * scanK));
+		genMark((fr.uRuttQ.z + (level * 0.95)), (fr.uRuttP.y * scanK), (((((beam * 1.1) + (pow(level, 3.0) * 0.4))) * fr.uRuttP.z) * scanK));
+		gGenShade *= mix(1.0, (0.22 + (1.05 * level)), (scanK * fr.uRuttQ.w));
+		gGenSize *= mix(1.0, ((0.45 + (0.6 * level)) + (beam * 0.7)), scanK);
+	}
+	if ((fr.uSlime.x > 0.001)) {
+		var slimeK: f32 = min(fr.uSlime.x, 1.0);
+		var slimeT: f32 = (fr.uGenT.z + (((t - fr.uTime)) * fr.uSlimeP.y));
+		var trace: vec2f = slimeTrail((*base));
+		var vein: f32 = smoothstep(fr.uSlimeP.x, (fr.uSlimeP.x + 0.42), trace.x);
+		var core: f32 = smoothstep((fr.uSlimeP.x + 0.3), (fr.uSlimeP.x + 1.05), trace.x);
+		var nrm: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));
+		var pulseAt: f32 = (((length(((*base) - fr.uCen)) * 7.0) + (trace.x * 1.8)) - (slimeT * 3.2));
+		var pulse: f32 = (pow((0.5 + (0.5 * sin(pulseAt))), 6.0) * vein);
+		var fuzz: f32 = hash11((aIdx * 41.3));
+		pos += (((((nrm * ((((vein * 0.45) + (core * 0.55)) + (pulse * 0.35)))) * ((0.55 + (0.45 * fuzz)))) * fr.uSlime.y) * 0.2) * slimeK);
+		pos += (((((((genHash3(vec3f((aIdx * 913.0), 1.7, 3.1)) - 0.5)) * core) * fuzz) * fr.uSlime.y) * 0.05) * slimeK);
+		genMark(((fr.uSlimeP.z + (vein * 0.45)) + (core * 0.5)), ((vein * fr.uSlimeQ.x) * slimeK), (((((core * 0.35) + (pulse * 1.3))) * fr.uSlime.z) * slimeK));
+		gGenShade *= mix(1.0, mix((1.0 - fr.uSlimeP.w), 1.15, vein), slimeK);
+		gGenSize *= mix(1.0, mix((1.0 - (0.45 * fr.uSlimeP.w)), (1.0 + (fr.uSlime.w * ((0.6 + pulse)))), vein), slimeK);
+	}
+	if ((fr.uFoam.x > 0.001)) {
+		var foamK: f32 = min(fr.uFoam.x, 1.0);
+		var foamMode: f32 = fr.uFoam.w;
+		var cell: f32 = max(fr.uFoam.y, 0.05);
+		var foamT: f32 = (fr.uGenU.x + (((t - fr.uTime)) * fr.uFoamP.x));
+		var nrm: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));
+		var c1: vec3f;
+		var c2: vec3f;
+		var c3: vec3f;
+		var id1: vec3f;
+		var start: vec3f = (*base);
+		var pick: f32 = hash11((aIdx * 37.1));
+		var wallShare: f32 = (1.0 - fr.uFoamP.y);
+		if ((foamMode > 1.5)) {
+			start = (fr.uCen + ((((*base) - fr.uCen)) * mix(1.0, pow(hash11(((aIdx * 19.3) + 2.0)), 0.42), select(1.0, 0.0, (fr.uFlat > 0.5)))));
+		}
+		var q: vec3f = ((((start - fr.uCen)) / cell) + 40.0);
+		foamCells(q, foamT, fr.uFoam.z, &c1, &c2, &c3, &id1);
+		var h1: vec3f = genHash3((id1 + 7.0));
+		var dest: vec3f = q;
+		var foamGlow: f32 = 0.0;
+		var foamInk: f32 = h1.x;
+		if ((foamMode < 0.5)) {
+			var n12: vec3f = normalize(((c2 - c1) + vec3f(1e-5)));
+			var w12: f32 = dot((q - (((c1 + c2)) * 0.5)), n12);
+			var shift: vec3f = (-n12 * w12);
+			shift -= (nrm * dot(shift, nrm));
+			var reach: f32 = select(0.0, 1.0, (pick < wallShare));
+			dest = (q + (shift * reach));
+			dest += ((((nrm * reach) * fr.uFoamQ.x) * 0.45) * ((0.4 + (0.6 * hash11((aIdx * 71.0))))));
+			dest -= ((((nrm * ((1.0 - reach))) * fr.uFoamQ.x) * 0.6) * smoothstep(0.0, 0.45, abs(w12)));
+			foamGlow = reach;
+			gGenShade *= mix(1.0, mix(0.35, 1.1, reach), foamK);
+		} else if ((foamMode < 1.5)) {
+			var swell: f32 = (0.5 + (0.5 * sin(((foamT * ((0.8 + h1.y))) + (h1.z * 6.2831853)))));
+			var life: f32 = fract((((foamT * 0.13) * ((0.6 + h1.x))) + h1.y));
+			var pop: f32 = smoothstep(0.93, 1.0, life);
+			var born: f32 = smoothstep(0.0, 0.12, life);
+			var ballR: f32 = (((((0.3 + (0.2 * h1.z)) + (0.06 * swell))) * born) * ((1.0 + (pop * 1.3))));
+			var dir: vec3f = genBall((aIdx * 97.0));
+			dest = (c1 + (dir * ballR));
+			var film: f32 = (0.5 + (0.5 * sin(((((dir.y * 5.0) + (dir.x * 3.0)) + (foamT * 2.0)) + (h1.x * 9.0)))));
+			foamInk = ((h1.x * 0.5) + (film * 0.7));
+			foamGlow = ((pow(film, 3.0) * 0.6) + (pop * 1.5));
+			gGenHide = max(gGenHide, (step(0.98, pop) * foamK));
+			gGenSize *= mix(1.0, (0.8 + ((0.5 * film) * ((1.0 - pop)))), foamK);
+			gGenNormal = dir;
+			gGenGloss = max(gGenGloss, (0.7 * foamK));
+		} else {
+			var strut: f32 = select(0.0, 1.0, (pick < wallShare));
+			var spotQ: vec3f = q;
+			var firstId: vec3f = id1;
+			for (var pass_: i32 = 0; (pass_ < 2); pass_++) {
+				var wallN: vec3f = normalize(((c2 - c1) + vec3f(1e-5)));
+				var side3: vec3f = normalize(((c3 - c1) + vec3f(1e-5)));
+				var flatStep: vec3f = (-wallN * dot((spotQ - (((c1 + c2)) * 0.5)), wallN));
+				var along3: vec3f = (side3 - (wallN * dot(side3, wallN)));
+				var lean3: f32 = max(dot(along3, side3), 0.12);
+				var edgeStep: vec3f = (-along3 * ((dot(((spotQ + flatStep) - (((c1 + c3)) * 0.5)), side3) / lean3)));
+				var edgeL: f32 = length(edgeStep);
+				if ((edgeL > 0.6)) {
+					edgeStep *= vec3f((0.6 / edgeL));
+				}
+				spotQ += (flatStep + (edgeStep * strut));
+				if ((pass_ == 0)) {
+					foamCells(spotQ, foamT, fr.uFoam.z, &c1, &c2, &c3, &id1);
+				}
+			}
+			h1 = genHash3((firstId + 7.0));
+			dest = spotQ;
+			dest += (((genBall((aIdx * 97.0)) * fr.uFoamQ.x) * 0.09) * strut);
+			foamGlow = strut;
+			gGenShade *= mix(1.0, mix(0.3, 1.1, strut), foamK);
+			gGenSize *= mix(1.0, mix(0.7, 1.15, strut), foamK);
+		}
+		pos += ((((fr.uCen + (((dest - 40.0)) * cell)) - (*base))) * foamK);
+		var beatWave: f32 = pow((0.5 + (0.5 * sin(((foamT * 2.4) + (h1.y * 6.2831853))))), 8.0);
+		genMark((fr.uFoamP.w + foamInk), (fr.uFoamP.z * foamK), (((foamGlow * ((0.18 + (0.7 * beatWave)))) * fr.uFoamQ.y) * foamK));
+	}
+	if ((fr.uOct.x > 0.001)) {
+		var octK: f32 = min(fr.uOct.x, 1.0);
+		var octT: f32 = (fr.uGenT.w + (((t - fr.uTime)) * fr.uOct.z));
+		var side: f32 = (max((fr.uYR.y - fr.uYR.x), 0.5) * 0.3);
+		var p: vec3f = (((*base) - fr.uCen) + vec3f(0.0013, 0.0021, (((fr.uFlat * side) * 0.5) + 0.0017)));
+		var a: f32 = hash11((aIdx * 17.9));
+		var b: f32 = hash11(((aIdx * 31.7) + 0.3));
+		var d: f32 = hash11(((aIdx * 53.1) + 0.7));
+		var placed: vec3f = vec3f(0.0);
+		var grown: f32 = 1.0;
+		var flash: f32 = 0.0;
+		var depthK: f32 = 0.0;
+		var slide: vec3f = vec3f(0.0);
+		for (var i: i32 = 0; (i < 6); i++) {
+			if ((f32(i) > fr.uOct.y)) {
+				break;
+			}
+			var id_: vec3f = floor((p / side));
+			var c: vec3f = (((id_ + 0.5)) * side);
+			var h: vec3f = genHash3((id_ + (f32(i) * 17.0)));
+			var spot: vec3f = boxPoint(p, c, ((side * 0.5) * ((1.0 - fr.uOctP.x))), fr.uOctP.y, a, b, d);
+			var hop: f32 = sin(((octT * ((0.5 + h.x))) + (h.y * 6.2831853)));
+			var way: vec3f = select(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), (h.z < 0.666)), vec3f(1.0, 0.0, 0.0), (h.z < 0.333));
+			slide += (((((((way * hop) * side) * 0.42) + (((normalize((c + vec3f(1e-4))) * side) * 0.5) * ((0.5 + (0.5 * hop)))))) * fr.uOctP.z) * grown);
+			placed = mix(placed, spot, grown);
+			depthK = mix(depthK, f32(i), grown);
+			var wave: f32 = (0.5 + (0.5 * sin(((octT * ((0.35 + (0.5 * h.y)))) + (h.x * 6.2831853)))));
+			var split: f32 = smoothstep(0.42, 0.58, ((wave + (((fr.uOct.w - 0.5)) * 1.1)) + ((fr.uBeat * fr.uOctQ.w) * 0.35)));
+			flash = max(flash, (((split * ((1.0 - split))) * 4.0) * grown));
+			grown *= split;
+			if ((grown < 0.002)) {
+				break;
+			}
+			side *= 0.5;
+		}
+		var octPos: vec3f = (((fr.uCen + placed) - vec3f(0.0013, 0.0021, (((fr.uFlat * max((fr.uYR.y - fr.uYR.x), 0.5)) * 0.15) + 0.0017))) + slide);
+		pos += (((octPos - (*base))) * octK);
+		var wire: f32 = select(0.0, 1.0, (a < fr.uOctP.y));
+		genMark((fr.uOctQ.x + ((depthK / max(fr.uOct.y, 1.0)) * 0.95)), ((fr.uOctP.w * octK) * mix(0.55, 1.0, wire)), (((((wire * 0.28) + (flash * 0.9))) * fr.uOctQ.y) * octK));
+		gGenShade *= mix(1.0, mix(fr.uOctQ.z, 1.1, wire), octK);
+		gGenSize *= mix(1.0, (mix(0.85, 1.05, wire) + (flash * 0.4)), octK);
+	}
+	if ((fr.uFerro.x > 0.001)) {
+		var ferroK: f32 = min(fr.uFerro.x, 1.0);
+		var ferroT: f32 = (fr.uGenT.y + (((t - fr.uTime)) * fr.uFerro.w));
+		var cell: f32 = max(fr.uFerro.y, 0.04);
+		var nrm: vec3f = select((select(rad, normalize(gNormal), (dot(gNormal, gNormal) > 0.01))), vec3f(0.0, 0.0, 1.0), (fr.uFlat > 0.5));
+		var toA: vec3f = (fr.uFerroM.xyz - pos);
+		var toB: vec3f = (fr.uFerroN.xyz - pos);
+		var ra: f32 = max(fr.uFerroM.w, 0.05);
+		var rb: f32 = max(fr.uFerroN.w, 0.05);
+		var pullA: f32 = exp((-dot(toA, toA) / ((ra * ra))));
+		var pullB: f32 = select(0.0, exp((-dot(toB, toB) / ((rb * rb)))), (fr.uFerroN.w > 0.001));
+		var magnets: f32 = min((pullA + pullB), 1.15);
+		var field: f32 = select((0.72 + (0.4 * snoise((((*base) * 1.1) + vec3f(0.0, (ferroT * 0.5), 3.0))))), magnets, (fr.uFerroP.w > 0.5));
+		field = (max(field, 0.0) * fr.uFerro.x);
+		var q: vec3f = (((pos / cell) + vec3f(0.0, (ferroT * 0.12), 0.0)) + 40.0);
+		var c1: vec3f;
+		var c2: vec3f;
+		var c3: vec3f;
+		var id1: vec3f;
+		foamCells(q, (ferroT * 0.8), fr.uFerroP.x, &c1, &c2, &c3, &id1);
+		var dv: vec3f = (q - c1);
+		var off: f32 = abs(dot(dv, nrm));
+		var flat3: vec3f = (dv - (nrm * dot(dv, nrm)));
+		var f1: f32 = length(dv);
+		var f2: f32 = max(length((q - c2)), 1e-3);
+		var top: f32 = max((1.0 - (off / f2)), 0.25);
+		var tip: f32 = clamp((((1.0 - (f1 / f2))) / top), 0.0, 1.0);
+		var hump: f32 = smoothstep(0.02, 0.55, field);
+		var spike: f32 = (pow(tip, mix(0.9, 2.6, fr.uFerroP.y)) * hump);
+		var lean: vec3f = normalize((nrm + (((((toA * pullA) + (toB * pullB))) * 1.4) * step(0.5, fr.uFerroP.w))));
+		var shiver: f32 = (1.0 + ((0.12 * sin((((t * 9.0) + (id1.x * 5.0)) + (id1.y * 3.0)))) * fr.uBeat));
+		var tall: f32 = ((fr.uFerro.z * ((0.55 + (0.45 * genHash3(id1).x)))) * shiver);
+		pos -= ((((flat3 * cell) * spike) * mix(0.55, 0.93, fr.uFerroP.y)) * min((ferroK * 1.2), 1.0));
+		pos += ((lean * (((((spike * tall) * cell) * 2.3) + (hump * 0.05)))) * min(field, 1.2));
+		var slope: vec3f = (flat3 / max(length(flat3), 1e-3));
+		gGenNormal = normalize(((nrm * mix(1.0, 0.42, (min((spike * 2.0), 1.0) * step(0.02, (1.0 - tip))))) + (((slope * smoothstep(0.03, 0.4, tip)) * ((1.0 - (smoothstep(0.9, 1.0, tip) * 0.6)))) * hump)));
+		gGenGloss = max(gGenGloss, (fr.uFerroP.z * ferroK));
+		genMark((fr.uFerroQ.x + (spike * 0.9)), (fr.uFerroQ.y * ferroK), ((pow(spike, 3.0) * fr.uFerroQ.z) * ferroK));
+		gGenShade *= mix(1.0, (0.5 + (0.9 * spike)), (ferroK * 0.7));
+		gGenSize *= mix(1.0, (1.15 - (0.45 * spike)), ferroK);
+	}
+	if ((fr.uAttr.x > 0.001)) {
+		var kind: f32 = fr.uAttr.y;
+		var attrT: f32 = (fr.uGenT.x + (((t - fr.uTime)) * fr.uAttr.w));
+		var draw: f32 = hash11(((aIdx * 11.9) + 0.2));
+		var join: f32 = clamp(((((min(fr.uAttr.x, 1.0) * 1.15) - draw)) / 0.15), 0.0, 1.0);
+		if ((join > 0.0)) {
+			var space: vec4f = attractorSpace(kind);
+			var local: vec3f = (((pos - fr.uCen)) / max(fr.uAttrP.w, 0.2));
+			var knotStep: f32 = (1.0 / max(fr.uAttrP.x, 0.5));
+			var knot: vec3f = (((floor((local / knotStep)) + 0.5)) * knotStep);
+			var kh: vec3f = genHash3((knot * 7.0));
+			var seed: vec3f = mix((knot + (((kh - 0.5)) * knotStep)), local, (pow((1.0 - fr.uAttrP.y), 3.0) * 0.5));
+			var q: vec3f = (((vec3f(seed.x, seed.z, seed.y) * space.w) * 0.8) + space.xyz);
+			var phase: f32 = fract(((attrT * 0.085) + hash11((aIdx * 3.7))));
+			var bend: f32 = (sin(((attrT * 0.23) + (kh.x * 0.6))) * fr.uAttrP.z);
+			var dtA: f32 = (((phase * attractorSpan(kind)) * fr.uAttr.z) / 44.0);
+			var v: vec3f = vec3f(0.0);
+			for (var i: i32 = 0; (i < 44); i++) {
+				v = attractorFlow(q, kind, bend);
+				var half3: vec3f = (q + ((v * dtA) * 0.5));
+				v = attractorFlow(half3, kind, bend);
+				q = clamp((q + (v * dtA)), vec3f(-70.0), vec3f(70.0));
+			}
+			var rel: vec3f = (((q - space.xyz)) / space.w);
+			var far: f32 = length(rel);
+			if ((far > 1.6)) {
+				rel *= vec3f((((1.6 + (0.25 * ((1.0 - exp((1.6 - far))))))) / far));
+			}
+			var thread: vec3f = ((fr.uCen + (vec3f(rel.x, rel.z, rel.y) * fr.uAttrP.w)) + ((genBall((aIdx * 57.0)) * pow(hash11((aIdx * 29.0)), 3.0)) * 0.022));
+			var leave: f32 = (smoothstep(0.0, 0.12, phase) * join);
+			var ends: f32 = (smoothstep(0.0, 0.05, phase) * ((1.0 - smoothstep(0.9, 1.0, phase))));
+			var pace: f32 = clamp((length(v) / ((space.w * (select(select(select(select(1.4, 9.0, (kind < 3.5)), 0.36, (kind < 2.5)), 3.2, (kind < 1.5)), 7.5, (kind < 0.5)))))), 0.0, 1.0);
+			var dash: f32 = pow((1.0 - abs(((fract((((phase * 5.0) - (attrT * 0.35)) + kh.y)) * 2.0) - 1.0))), 14.0);
+			pos = mix(pos, thread, leave);
+			genMark(((fr.uAttrQ.x + (pace * 0.75)) + (phase * 0.35)), (fr.uAttrQ.y * leave), (((((dash * 1.4) + (pace * 0.15))) * fr.uAttrQ.z) * leave));
+			gGenSize *= mix(1.0, (((0.3 + (0.7 * ends))) * ((0.42 + (dash * 0.85)))), leave);
+			gGenHot += (((dash * fr.uAttrQ.z) * 0.5) * leave);
+			gGenHide = max(gGenHide, (join * step(0.985, phase)));
+			gGenShade *= mix(1.0, ends, leave);
+		}
+	}
+	if ((fr.uArc.x > 0.001)) {
+		var share: f32 = (fr.uArc.y * min(fr.uArc.x, 1.0));
+		var draw: f32 = hash11(((aIdx * 71.3) + 0.4));
+		var heat: f32 = 0.0;
+		for (var i: i32 = 0; (i < 12); i++) {
+			if ((f32(i) >= fr.uArcQ.w)) {
+				break;
+			}
+			var sa: vec4f = fr.uArcA[i];
+			if ((sa.w < 0.01)) {
+				continue;
+			}
+			var da: vec3f = ((*base) - sa.xyz);
+			var db: vec3f = ((*base) - fr.uArcB[i].xyz);
+			heat = max(heat, (sa.w * ((exp((-dot(da, da) * 90.0)) + exp((-dot(db, db) * 90.0))))));
+		}
+		if ((draw < share)) {
+			var slot: i32 = i32(floor((hash11(((aIdx * 47.9) + 1.3)) * fr.uArcQ.w)));
+			var sa: vec4f = fr.uArcA[slot];
+			var sb: vec4f = fr.uArcB[slot];
+			if ((sa.w > 0.01)) {
+				var v: f32 = hash11(((aIdx * 5.3) + sb.w));
+				var limb: f32 = hash11(((aIdx * 8.9) + 1.0));
+				var arcT: f32 = (((fr.uGenU.w + (((t - fr.uTime)) * fr.uArcQ.x))) + (sb.w * 3.0));
+				var spot: vec3f = arcPath(v, sa.xyz, sb.xyz, sb.w, arcT);
+				var strand: f32 = 1.0;
+				if ((limb < fr.uArcP.y)) {
+					var which: f32 = floor(((limb / max(fr.uArcP.y, 1e-3)) * 3.999));
+					var root: f32 = ((0.18 + (0.19 * which)) + (0.08 * hash11((sb.w + which))));
+					var rootAt: vec3f = arcPath(root, sa.xyz, sb.xyz, sb.w, arcT);
+					var way: vec3f = normalize(((genHash3(vec3f(which, floor((sb.w * 91.0)), 2.0)) - 0.5) + (((rootAt - fr.uCen)) * 0.5)));
+					var till: vec3f = (rootAt + ((way * distance(sa.xyz, sb.xyz)) * ((0.25 + (0.25 * hash11((which + (sb.w * 7.0))))))));
+					spot = (arcPath((v * v), rootAt, till, ((sb.w + which) + 4.0), arcT) - ((arcPath(0.0, rootAt, till, ((sb.w + which) + 4.0), arcT) - rootAt)));
+					strand = (0.55 * ((1.0 - (v * 0.7))));
+				}
+				var halo: f32 = pow(hash11((aIdx * 13.7)), 9.0);
+				spot += ((genBall((aIdx * 57.0)) * (((halo * 0.13) + 0.004))) * fr.uArcP.z);
+				var live: f32 = smoothstep(0.0, 0.12, sa.w);
+				pos = mix(pos, spot, live);
+				var flick: f32 = (0.78 + (0.22 * sin(((arcT * 35.0) + (sb.w * 90.0)))));
+				genMark(((fr.uArcP.w + 0.25) + (v * 0.25)), (live * fr.uArcQ.z), (((((sa.w * strand) * flick) * ((1.0 - (halo * 0.7)))) * fr.uArcQ.y) * 2.4));
+				gGenSize *= mix(1.0, (((0.22 + (0.4 * strand))) * ((0.45 + (0.55 * sa.w)))), live);
+				gGenHot += (((((live * strand) * flick) * ((1.0 - halo))) * ((0.35 + (0.65 * sa.w)))) * fr.uArcQ.y);
+			}
+		} else {
+			genMark((fr.uArcP.w + 0.6), ((min(heat, 1.0) * fr.uArcQ.z) * 0.8), ((heat * fr.uArcQ.y) * 0.75));
+			gGenSize *= (1.0 + (heat * 0.35));
+		}
 	}
 	if ((fr.uHyp.x > 0.001)) {
 		var hw: f32;
@@ -1589,8 +2292,8 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			if (flatSource) {
 				offset.z = mix((*base).z, 0.0, smoothstep(0.0, 0.4, pt));
 			}
-			{ let _sw20 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw20.x, offset.y, _sw20.y); }
-			{ let _sw21 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw21.x, _sw21.y, offset.z); }
+			{ let _sw27 = vec2f(((offset.x * ct) - (offset.z * st)), ((offset.x * st) + (offset.z * ct))); offset = vec3f(_sw27.x, offset.y, _sw27.y); }
+			{ let _sw28 = vec2f(((offset.x * ct) - (offset.y * st)), ((offset.x * st) + (offset.y * ct))); offset = vec3f(_sw28.x, _sw28.y, offset.z); }
 			pPhys += offset;
 			pPhys.y = max(pPhys.y, floorY);
 		} else {
@@ -1598,7 +2301,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 			var sq: vec2f = pPhys.xz;
 			var cs: f32 = cos(spinA);
 			var sn: f32 = sin(spinA);
-			{ let _sw22 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw22.x, pPhys.y, _sw22.y); }
+			{ let _sw29 = vec2f(((sq.x * cs) - (sq.y * sn)), ((sq.x * sn) + (sq.y * cs))); pPhys = vec3f(_sw29.x, pPhys.y, _sw29.y); }
 		}
 		var strength: f32 = (min(1.0, fr.uPhysics.x) * live);
 		var target_: vec3f = mix(pos, pPhys, strength);
@@ -1636,7 +2339,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 					var ca: f32 = cos(a);
 					var sa: f32 = sin(a);
 					var q: vec2f = (pos.xz - fr.uHand[i].xz);
-					{ let _sw23 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw23.x, pos.y, _sw23.y); }
+					{ let _sw30 = (fr.uHand[i].xz + vec2f(((q.x * ca) - (q.y * sa)), ((q.x * sa) + (q.y * ca)))); pos = vec3f(_sw30.x, pos.y, _sw30.y); }
 					pos.y += (((f * hs) * fr.uHandP.x) * 0.12);
 				} else {
 					pos += ((((normalize((hd + vec3f(1e-3))) * f) * hs) * fr.uHandP.x) * 0.75);
@@ -1733,11 +2436,6 @@ fn sampleExperimentField(packed__in: i32, page_in: i32) -> vec4f {
 	return vec4f(value.xyz, (((value.w - 2.0)) * step(0.001, total)));
 }
 
-fn experimentColor(value_in: f32) -> vec3f {
-	var value: f32 = value_in;
-	return (vec3f(glsl_mod_f(value, 256.0), glsl_mod_f(floor((value / 256.0)), 256.0), floor((value / 65536.0))) / 255.0);
-}
-
 fn experimentYaw(p_in: vec3f, angle_in: f32) -> vec3f {
 	var p: vec3f = p_in;
 	var angle: f32 = angle_in;
@@ -1758,42 +2456,6 @@ fn experimentPalette(t_in: f32) -> vec3f {
 	var t: f32 = t_in;
 	t = clamp(t, 0.0, 1.0);
 	return select(mix(fr.uP1, fr.uP2, (((t - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (t * 2.0)), (t < 0.5));
-}
-
-fn viewForm(id__in: i32, p_in: vec3f, n_in: vec3f, pointId_in: i32, yaw_in: f32) -> vec3f {
-	var id_: i32 = id__in;
-	var p: vec3f = p_in;
-	var n: vec3f = n_in;
-	var pointId: i32 = pointId_in;
-	var yaw: f32 = yaw_in;
-	var c: vec3f = fr.uCen;
-	var d: vec3f = (p - c);
-	if ((id_ == 1)) {
-		return experimentYaw(p, ((p.y * 2.4) + (p.x * 0.8)));
-	}
-	if ((id_ == 2)) {
-		return vec3f((p.x + (0.3 * sin((p.y * 7.0)))), ((p.y * 0.85) + (p.z * 0.35)), ((-p.z * 0.35) + (0.47 * sin(((p.x * 6.7) + (p.y * 3.2))))));
-	}
-	if ((id_ == 3)) {
-		return (c + ((d / max(length(d), 0.001)) * 0.95));
-	}
-	if ((id_ == 4)) {
-		var view: vec3f = vec3f(sin(yaw), 0.0, cos(yaw));
-		return (p - ((view * dot(d, view)) * 0.96));
-	}
-	if ((id_ == 5)) {
-		var h: f32 = experimentHash(((pointId * 7) + 3));
-		var dir: vec3f = (vec3f(experimentHash(((pointId * 11) + 5)), experimentHash(((pointId * 13) + 1)), experimentHash(((pointId * 17) + 9))) - 0.5);
-		return ((p + (n * 0.2)) + ((dir * 0.4) * ((0.75 + (0.25 * sin(((fr.uTime * 1.3) + (h * 6.28))))))));
-	}
-	if ((id_ == 6)) {
-		return (floor(((p / 0.14) + 0.5)) * 0.14);
-	}
-	if ((id_ == 7)) {
-		var k: f32 = (0.38 + (0.62 * abs(sin((p.y * 3.2)))));
-		return vec3f((c.x + (d.x * k)), p.y, (c.z + (d.z * k)));
-	}
-	return p;
 }
 
 fn main_() {
@@ -1929,19 +2591,17 @@ fn main_() {
 	}
 	var pos: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &base, &maskV);
 	pos += aSculpt;
-	var experimentTint: f32 = 0.0;
+	var wound: f32 = 0.0;
 	var experimentScale: f32 = 1.0;
-	var sculptMix: f32 = 0.0;
-	var sculptColor: vec3f = vec3f(0.0);
 	var copyShade: f32 = 0.0;
 	var autoLight: f32 = 0.0;
 	var bite: f32 = 0.0;
 	var chemBody: f32 = 0.0;
 	var chemCore: f32 = 0.0;
 	var chemRim: f32 = 0.0;
-	var shiftGlow: f32 = 0.0;
 	if ((fr.uExperimentSim.x > 0.5)) {
-		var field: vec4f = sampleExperimentField(i32(aVis.z), 0);
+		var field: vec4f = mix(sampleExperimentField(i32(aVis.z), 2), sampleExperimentField(i32(aVis.z), 0), fr.uExperimentTint.y);
+		var detail: vec4f = sampleExperimentField(i32(aVis.z), 1);
 		var fieldPush: f32 = length(field.xyz);
 		if ((fieldPush > 0.0005)) {
 			var fieldId: i32 = i32(floor(((aIdx * fr.uExperimentView.w) + 0.5)));
@@ -1949,12 +2609,11 @@ fn main_() {
 			var fieldSpray: vec3f = (vec3f(experimentHash(((fieldId * 23) + 1)), experimentHash(((fieldId * 29) + 2)), experimentHash(((fieldId * 31) + 3))) - 0.5);
 			pos += ((((field.xyz * fieldVary) + ((fieldSpray * min(fieldPush, 0.5)) * 0.45))) * maskV);
 		}
-		experimentTint = (field.w * maskV);
-		if ((fr.uChemistry.x > 0.001)) {
-			var colony: f32 = clamp((max(0.0, field.w) * maskV), 0.0, 1.3);
-			var growth: f32 = clamp(colony, 0.0, 1.0);
-			var spread: vec4f = sampleExperimentField(i32(aVis.z), 1);
-			var pulse: f32 = clamp((spread.z * maskV), 0.0, 1.0);
+		wound = (detail.w * maskV);
+		if ((fr.uExperimentView.x > 0.001)) {
+			var skinGain: f32 = (fr.uExperimentView.x * maskV);
+			var growth: f32 = clamp(field.w, 0.0, 1.0);
+			var pulse: f32 = clamp(detail.z, 0.0, 1.0);
 			var wave: f32 = chemistryWave(base, fr.uChemistry.z, fr.uTime, fr.uChemistryB.y);
 			var cover: f32 = fr.uChemistryB.z;
 			var softness: f32 = mix(0.3, 2.2, fr.uChemistryB.x);
@@ -1971,69 +2630,23 @@ fn main_() {
 				chemCore = smoothstep(0.55, 1.0, chemBody);
 			}
 			var arrival: f32 = smoothstep(0.02, 0.2, growth);
+			chemCore *= arrival;
 			chemBody = max((chemBody * arrival), (pulse * 0.6));
 			dome = max((dome * arrival), (pulse * 0.5));
 			chemRim = ((chemBody * ((1.0 - chemCore))) + (pulse * 0.8));
 			var chemNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
 			chemNormal = select(vec3f(0.0, 1.0, 0.0), normalize(chemNormal), (length(chemNormal) > 0.0));
 			var lift: f32 = (((((dome * 0.7) + (chemCore * 0.3))) * ((0.85 + (0.25 * wave)))) * ((1.0 + (fr.uBeat * 0.3))));
-			pos += ((chemNormal * lift) * fr.uChemistry.x);
+			pos += (((chemNormal * lift) * fr.uChemistry.x) * skinGain);
+			chemBody *= skinGain;
+			chemRim *= skinGain;
 		}
-		var hungerInk: f32 = fr.uExperimentSim.w;
-		if ((hungerInk > 0.001)) {
-			var contact: vec4f = sampleExperimentField(i32(aVis.z), 1);
-			autoLight = ((smoothstep(0.09, 0.75, max(contact.y, length(field.xyz))) * maskV) * hungerInk);
+		autoLight = ((smoothstep(0.09, 0.75, max(detail.y, fieldPush)) * maskV) * fr.uExperimentSim.w);
+		if ((fr.uExperimentView.y > 0.001)) {
+			var erosion: f32 = (detail.x * fr.uExperimentView.y);
 			var grain: f32 = experimentHash((i32(floor(((aIdx * fr.uExperimentView.w) + 0.5))) + 931));
-			bite = ((smoothstep(0.23, 0.66, contact.x) * smoothstep((grain * 0.85), ((grain * 0.85) + 0.12), contact.x)) * maskV);
+			bite = ((smoothstep(0.05, 0.66, erosion) * smoothstep((grain * 0.85), ((grain * 0.85) + 0.12), erosion)) * maskV);
 		}
-	}
-	if ((fr.uImpossible.x > 0.001)) {
-		var turn: f32 = (fract((fr.uExperimentView.x / 6.2831853)) * 3.0);
-		var width: f32 = mix(0.4, 0.9, fr.uImpossible.z);
-		var pointId: i32 = i32(floor(((aIdx * fr.uExperimentView.w) + 0.5)));
-		var lag: f32 = ((1.0 - (fr.uImpossible.y * 0.5)) + (experimentHash(((pointId * 29) + 7)) * fr.uImpossible.y));
-		var first: f32 = (1.0 - smoothstep(0.06, width, (min(turn, (3.0 - turn)) * lag)));
-		var second: f32 = (1.0 - smoothstep(0.06, width, (abs((turn - 1.0)) * lag)));
-		var third: f32 = (1.0 - smoothstep(0.06, width, (abs((turn - 2.0)) * lag)));
-		shiftGlow = (((min(1.0, (4.0 * ((((first * ((1.0 - first))) + (second * ((1.0 - second)))) + (third * ((1.0 - third))))))) * fr.uImpossibleMix.w) * fr.uImpossible.x) * maskV);
-		var formNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
-		formNormal = select(vec3f(0.0, 1.0, 0.0), normalize(formNormal), (length(formNormal) > 0.0));
-		var idA: i32 = i32((fr.uImpossibleStyle.x + 0.5));
-		var idB: i32 = i32((fr.uImpossibleStyle.y + 0.5));
-		var idC: i32 = i32((fr.uImpossibleStyle.z + 0.5));
-		var targetA: vec3f = (base + (((viewForm(idA, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.x));
-		var targetB: vec3f = (base + (((viewForm(idB, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.y));
-		var targetC: vec3f = (base + (((viewForm(idC, base, formNormal, pointId, fr.uExperimentView.x) - base)) * fr.uImpossibleMix.z));
-		var q: i32 = i32(min(floor(((((f32(pointId) + 0.5)) * fr.uExperimentShapeInfo.x) / max(1.0, fr.uExperimentView.w))), (fr.uExperimentShapeInfo.x - 1.0)));
-		var flags: i32 = i32(fr.uExperimentShapeInfo.z);
-		var rows: i32 = i32(fr.uExperimentShapeInfo.y);
-		if ((((idA == 8) && (first > 0.0001)) && (((flags % 2)) == 1))) {
-			var sampleA: vec4f = textureLoad(experimentShapes, vec2i((q % 256), (q / 256)), 0);
-			targetA = (sampleA.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleA.w) * first);
-			sculptMix += first;
-		}
-		if ((((idB == 8) && (second > 0.0001)) && (((((flags / 2)) % 2)) == 1))) {
-			var sampleB: vec4f = textureLoad(experimentShapes, vec2i((q % 256), ((q / 256) + rows)), 0);
-			targetB = (sampleB.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleB.w) * second);
-			sculptMix += second;
-		}
-		if ((((idC == 8) && (third > 0.0001)) && (flags >= 4))) {
-			var sampleC: vec4f = textureLoad(experimentShapes, vec2i((q % 256), ((q / 256) + (2 * rows))), 0);
-			targetC = (sampleC.xyz + fr.uCen);
-			sculptColor += (experimentColor(sampleC.w) * third);
-			sculptMix += third;
-		}
-		sculptColor /= vec3f(max(sculptMix, 0.001));
-		sculptMix = ((min(1.0, sculptMix) * fr.uImpossible.x) * maskV);
-		var toA: vec3f = (targetA - base);
-		var toB: vec3f = (targetB - base);
-		var toC: vec3f = (targetC - base);
-		var axis: vec3f = vec3f(0.28, 0.88, 0.36);
-		var arc: vec3f = cross(axis, ((((toA * first) * ((1.0 - first))) + ((toB * second) * ((1.0 - second)))) - ((toC * third) * ((1.0 - third)))));
-		var weights: f32 = max(1.0, ((first + second) + third));
-		pos += (((((((((toA * first) + (toB * second)) + (toC * third))) / weights) + (arc * fr.uImpossible.w))) * fr.uImpossible.x) * maskV);
 	}
 	if ((fr.uRecursion.x > 0.001)) {
 		var nearLod: f32 = fr.uExperimentView.z;
@@ -2047,7 +2660,6 @@ fn main_() {
 			var thirdGate: f32 = mix(0.04, 0.25, nearLod);
 			var second: f32 = (1.0 - smoothstep((secondGate - 0.06), secondGate, levelDraw));
 			var third: f32 = (1.0 - smoothstep((thirdGate - 0.035), thirdGate, levelDraw));
-			var row: i32 = (i32(fr.uExperimentShapeInfo.y) * 3);
 			var copyCenter: vec3f = fr.uCen;
 			var copyScale: f32 = 1.0;
 			var copyYaw: f32 = 0.0;
@@ -2062,7 +2674,7 @@ fn main_() {
 				}
 				var copies: f32 = max(2.0, floor((fr.uRecursionStyle.x / f32((i + 1)))));
 				var groupId: f32 = floor((experimentHash((((pointId * ((41 + (i * 12)))) + 1279) + (i * 193))) * copies));
-				var anchor: vec3f = (textureLoad(experimentShapes, vec2i(i32(groupId), row), 0).xyz - fr.uCen);
+				var anchor: vec3f = (textureLoad(experimentShapes, vec2i(i32(groupId), 0), 0).xyz - fr.uCen);
 				var turn: f32 = ((((groupId / copies)) * 6.2831853) + (f32(i) * 0.62));
 				if ((copyLayout > 1.5)) {
 					var height: f32 = ((groupId / max(1.0, (copies - 1.0))) - 0.5);
@@ -2104,7 +2716,6 @@ fn main_() {
 	if ((fr.uFr.x > 0.5)) {
 		colM = frCol;
 	}
-	colM = mix(colM, sculptColor, sculptMix);
 	if ((fr.uSlit.x > 0.001)) {
 		var sip: f32 = floor(((aIdx * fr.uSlitG.z) + 0.5));
 		var sci: f32 = glsl_mod_f(sip, fr.uSlitG.x);
@@ -2124,7 +2735,7 @@ fn main_() {
 			sf = ((snoise(vec3f(((suv0 * vec2f((fr.uSlitG.x / fr.uSlitG.y), 1.0)) * 2.5), (fr.uTime * 0.12))) * 0.5) + 0.5);
 		}
 		if ((fr.uSlitP.y > 0.001)) {
-			sf = fract((sf + ((fr.uTime * fr.uSlitP.y) * 0.25)));
+			sf = fract((sf + (fr.uSlitP.y * 0.25)));
 		}
 		if ((fr.uSlitP.w > 1.5)) {
 			sf = (floor((sf * fr.uSlitP.w)) / ((fr.uSlitP.w - 1.0)));
@@ -2149,14 +2760,14 @@ fn main_() {
 		var qm: i32 = i32((fr.uSort.y + 0.5));
 		var qk: f32 = 1.0;
 		if ((qm == 1)) {
-			qk = (0.5 + (0.5 * sin((((fr.uTime * fr.uSort.z) * 1.6) - (qline * 0.07)))));
+			qk = (0.5 + (0.5 * sin(((fr.uSort.z * 1.6) - (qline * 0.07)))));
 		} else if ((qm == 2)) {
 			qk = clamp((fr.uBeat * 1.4), 0.0, 1.0);
 		} else if ((qm == 3)) {
-			qk = (0.5 + (0.5 * sin(((fr.uTime * fr.uSort.z) * 1.2))));
+			qk = (0.5 + (0.5 * sin((fr.uSort.z * 1.2))));
 		}
 		qk = (((qk * qk) * ((3.0 - (2.0 * qk)))) * min(fr.uSort.x, 1.0));
-		{ let _sw24 = (pos.xy + ((qd * qk) * fr.uSortP.z)); pos = vec3f(_sw24.x, _sw24.y, pos.z); }
+		{ let _sw31 = (pos.xy + ((qd * qk) * fr.uSortP.z)); pos = vec3f(_sw31.x, _sw31.y, pos.z); }
 		colM *= vec3f((1.0 + ((min((length(qd) * 6.0), 1.0) * qk) * fr.uSortP.w)));
 	}
 	if (((fr.uTsplit.x > 0.001) || (fr.uMrel.x > 0.001))) {
@@ -2193,14 +2804,19 @@ fn main_() {
 			colM = mix(colM, split, min(fr.uTsplit.x, 1.0));
 		}
 		if ((fr.uMrel.x > 0.001)) {
+			var hx1: i32 = min((hx + 1), hmax.x);
+			var hy1: i32 = min((hy + 1), hmax.y);
 			var present: vec3f = histColor(hx, hy, 0.0);
+			var presentRight: vec3f = histColor(hx1, hy, 0.0);
+			var presentDown: vec3f = histColor(hx, hy1, 0.0);
 			var energy: f32 = 0.0;
 			var energyMax: f32 = 0.0;
 			for (var i: i32 = 1; (i <= 4); i++) {
-				var past: vec3f = histColor(hx, hy, ((f32(i) * fr.uMrel.w) * 0.25));
-				var pastRight: vec3f = histColor(min((hx + 1), hmax.x), hy, ((f32(i) * fr.uMrel.w) * 0.25));
-				var pastDown: vec3f = histColor(hx, min((hy + 1), hmax.y), ((f32(i) * fr.uMrel.w) * 0.25));
-				var d: f32 = (((length((present - past)) * 0.5) + (length((histColor(min((hx + 1), hmax.x), hy, 0.0) - pastRight)) * 0.25)) + (length((histColor(hx, min((hy + 1), hmax.y), 0.0) - pastDown)) * 0.25));
+				var age: f32 = ((f32(i) * fr.uMrel.w) * 0.25);
+				var past: vec3f = histColor(hx, hy, age);
+				var pastRight: vec3f = histColor(hx1, hy, age);
+				var pastDown: vec3f = histColor(hx, hy1, age);
+				var d: f32 = (((length((present - past)) * 0.5) + (length((presentRight - pastRight)) * 0.25)) + (length((presentDown - pastDown)) * 0.25));
 				energy += (d * 0.25);
 				energyMax = max(energyMax, d);
 			}
@@ -2237,21 +2853,20 @@ fn main_() {
 	}
 	var vm: f32 = ((fr.uMorph * fr.uMorph) * ((3.0 - (2.0 * fr.uMorph))));
 	var vis: f32 = mix(aVis.x, aVis.y, vm);
-	var wound: f32 = max(0.0, -experimentTint);
 	var rim: f32 = (smoothstep(0.05, 0.21, wound) * ((1.0 - smoothstep(0.24, 0.65, wound))));
-	vColor = (((mix(col, sculptColor, sculptMix) * fr.uBright) * ((1.0 + (fr.uBeat * 0.3)))) * vis);
+	vColor = (((col * fr.uBright) * ((1.0 + (fr.uBeat * 0.3)))) * vis);
 	vColor *= vec3f(((((1.0 - (0.32 * wound)) - (0.2 * copyShade))) * ((1.0 - bite))));
 	vColor += (((((((mix(fr.uP1, fr.uP2, 0.65) * rim) * fr.uExperimentSim.z) * 0.65) + ((experimentPalette(fr.uExperimentTint.x) * autoLight) * 0.38))) * fr.uBright) * vis);
-	if ((fr.uChemistry.x > 0.001)) {
+	if ((fr.uExperimentView.x > 0.001)) {
 		var pigment: f32 = (chemBody * fr.uExperimentSim.y);
 		var hue: f32 = fr.uExperimentTint.z;
-		var dye: vec3f = ((mix(experimentPalette((hue + (chemCore * 0.4))), (col * 1.6), fr.uExperimentTint.w) * fr.uBright) * vis);
-		vColor = mix((vColor * ((1.0 - (0.38 * fr.uExperimentSim.y)))), ((vColor * 0.4) + (dye * 1.15)), pigment);
-		vColor += (((((experimentPalette((hue + 0.45)) * chemRim) * fr.uExperimentSim.y) * (((0.4 + (0.9 * fr.uChemistry.w)) + (fr.uBeat * 0.4)))) * fr.uBright) * vis);
+		var dye: vec3f = ((mix(experimentPalette((hue + (chemCore * 0.4))), (col * 1.35), fr.uExperimentTint.w) * fr.uBright) * vis);
+		var edgeColor: vec3f = mix(experimentPalette((hue + 0.4)), col, fr.uExperimentTint.w);
+		vColor = mix((vColor * ((1.0 - (((0.32 * fr.uExperimentSim.y) * fr.uExperimentView.x) * maskV)))), ((vColor * 0.4) + dye), pigment);
+		vColor += (((((edgeColor * chemRim) * fr.uChemistry.w) * ((1.2 + (fr.uBeat * 0.4)))) * fr.uBright) * vis);
 		experimentScale *= ((1.0 + ((chemBody * 0.44) * fr.uChemistryB.w)) + ((chemRim * 0.76) * fr.uChemistryB.w));
 	}
-	vColor += ((((fr.uP2 * shiftGlow) * 0.1) * fr.uBright) * vis);
-	experimentScale *= ((((1.0 + (rim * 0.23)) + (shiftGlow * 0.14))) * ((1.0 - (bite * 0.78))));
+	experimentScale *= (((1.0 + (rim * 0.23))) * ((1.0 - (bite * 0.78))));
 	if (((fr.uPaintP.x > 0.5) && (aPaint.w > 0.002))) {
 		var pa: f32 = aPaint.w;
 		var cov: f32 = (1.0 - exp((-pa * 3.4)));
@@ -2270,10 +2885,28 @@ fn main_() {
 		var hc: vec3f = select(mix(fr.uP1, fr.uP2, (((hk4 - 0.5)) * 2.0)), mix(fr.uP0, fr.uP1, (hk4 * 2.0)), (hk4 < 0.5));
 		vColor = mix(vColor, ((hc * fr.uBright) * ((0.55 + (0.9 * dot(vColor, vec3f(0.3, 0.59, 0.11)))))), (fr.uHypP.y * min(fr.uHyp.x, 1.0)));
 	}
-	vColor *= vec3f((1.0 - (0.6 * gHypF)));
+	if ((fr.uGen.x > 0.001)) {
+		var genWrap: f32 = glsl_mod_f(gGenInk, 2.0);
+		var genTint: vec3f = experimentPalette(select(genWrap, (2.0 - genWrap), (genWrap > 1.0)));
+		vColor *= vec3f(mix(1.0, gGenShade, maskV));
+		var genLum: f32 = dot(vColor, vec3f(0.3, 0.59, 0.11));
+		vColor = mix(vColor, ((((genTint * fr.uBright) * vis) * ((0.3 + (0.75 * min((genLum / max((fr.uBright * vis), 0.05)), 1.4))))) * mix(1.0, gGenShade, 0.35)), (clamp(gGenMix, 0.0, 1.0) * maskV));
+		vColor += (((((((genTint * 0.85) + vec3f(0.15))) * gGenGlow) * maskV) * fr.uBright) * vis);
+		vColor = mix(vColor, (((((genTint * 0.35) + vec3f(1.0))) * max(fr.uBright, 0.6)) * vis), (clamp(gGenHot, 0.0, 0.92) * maskV));
+		if (((gGenGloss > 0.001) && (dot(gGenNormal, gGenNormal) > 0.01))) {
+			var wet: vec3f = normalize((fr.normalMatrix * gGenNormal));
+			var face: f32 = clamp(dot(wet, vec3f(-0.4534135, 0.6549305, 0.6045513)), 0.0, 1.0);
+			var shine: f32 = pow(clamp(dot(wet, vec3f(-0.2532, 0.3657, 0.8956)), 0.0, 1.0), 38.0);
+			var back: f32 = pow((1.0 - clamp(abs(wet.z), 0.0, 1.0)), 3.0);
+			vColor *= vec3f(mix(1.0, (0.16 + (0.95 * face)), (gGenGloss * maskV)));
+			vColor += ((((((((vec3f(1.0) * shine) * 1.25) + ((genTint * back) * 0.55))) * gGenGloss) * maskV) * fr.uBright) * vis);
+		}
+		experimentScale *= mix(1.0, max(gGenSize, 0.05), maskV);
+	}
+	vColor *= vec3f((((1.0 - (0.6 * gHypF))) * mix(1.0, gVoxelLight, maskV)));
 	if (((fr.uShade > 0.001) && (dot(nrmM, nrmM) > 0.01))) {
 		var nv: vec3f = normalize((fr.normalMatrix * nrmM));
-		var lit: f32 = dot(nv, normalize(vec3f(-0.45, 0.65, 0.6)));
+		var lit: f32 = dot(nv, vec3f(-0.4534135, 0.6549305, 0.6045513));
 		var f: f32 = (0.18 + (1.05 * pow(clamp(((lit * 0.5) + 0.5), 0.0, 1.0), 1.6)));
 		f *= select(1.0, mix(1.0, 0.55, clamp((-nv.z * 1.6), 0.0, 1.0)), (nv.z < 0.0));
 		vColor *= vec3f(mix(1.0, f, fr.uShade));
@@ -2343,18 +2976,16 @@ fn main_() {
 	}
 	var sl: f32 = 0.0;
 	if ((fr.uSlice.x > 0.001)) {
-		var axCode: f32 = glsl_mod_f(fr.uSlice.w, 10.0);
-		var nLines: f32 = max(1.0, floor((fr.uSlice.w / 10.0)));
-		var c: f32 = select((select((select((((base.x + base.y)) * 0.707), base.z, (axCode < 2.5))), base.x, (axCode < 1.5))), base.y, (axCode < 0.5));
-		var v: f32 = clamp((((c + 1.2)) / 2.4), 0.0, 1.0);
 		if ((fr.uSliceM.x > 1.5)) {
-			var d: f32 = (fr.uSlice.y - v);
-			sl = (((1.0 - smoothstep(0.0, ((fr.uSlice.z * 0.3) + 0.012), abs(d)))) * fr.uSlice.x);
-			vColor *= vec3f(mix(1.0, smoothstep(-0.012, 0.012, d), min(fr.uSlice.x, 1.0)));
+			var d: f32 = (fr.uSlice.y - sliceCoord(base));
+			sl = ((((1.0 - smoothstep(0.0, ((fr.uSlice.z * 0.3) + 0.012), abs(d)))) * fr.uSlice.x) * maskV);
+			var cut: f32 = ((((1.0 - smoothstep(-0.012, 0.012, d))) * min(fr.uSlice.x, 1.0)) * maskV);
+			dkv = max(dkv, cut);
+			vDk = max(vDk, cut);
+			vColor *= vec3f((1.0 - cut));
 			vColor += (((select(fr.uSliceC, (vColor * 0.25), (fr.uSliceM.z > 0.5))) * sl) * 2.4);
 		} else {
-			var coord: f32 = glsl_mod_f(((v * nLines) - (fr.uSlice.y * nLines)), 1.0);
-			sl = (((1.0 - smoothstep((fr.uSlice.z * 0.4), fr.uSlice.z, abs((coord - 0.5))))) * fr.uSlice.x);
+			sl = (sliceK(base) * maskV);
 			vColor += (((select(fr.uSliceC, (vColor * 0.25), (fr.uSliceM.z > 0.5))) * sl) * 2.2);
 		}
 	}
@@ -2522,7 +3153,6 @@ fn main_() {
 			var cr: f32 = cos(fr.uScrP.x);
 			var sr: f32 = sin(fr.uScrP.x);
 			suv = (vec2f(((cr * ((suv.x - 0.5))) - (sr * ((suv.y - 0.5)))), ((sr * ((suv.x - 0.5))) + (cr * ((suv.y - 0.5))))) + 0.5);
-			smask = (((step(0.0, suv.x) * step(suv.x, 1.0)) * step(0.0, suv.y)) * step(suv.y, 1.0));
 			if ((dot(nrmM, nrmM) > 0.01)) {
 				smask *= smoothstep(-0.35, 0.25, nrmM.z);
 			}
@@ -2535,8 +3165,9 @@ fn main_() {
 			var cr: f32 = cos(fr.uScrP.x);
 			var sr: f32 = sin(fr.uScrP.x);
 			suv = (vec2f(((cr * ((suv.x - 0.5))) - (sr * ((suv.y - 0.5)))), ((sr * ((suv.x - 0.5))) + (cr * ((suv.y - 0.5))))) + 0.5);
-			smask = (((step(0.0, suv.x) * step(suv.x, 1.0)) * step(0.0, suv.y)) * step(suv.y, 1.0));
 		}
+		var margin: vec2f = min(suv, (1.0 - suv));
+		smask *= select(1.0, smoothstep(0.0, 0.018, min((margin.x * arx), margin.y)), (fr.uScr.y > 0.5));
 		var scr: vec3f = (textureSampleLevel(scrTex, linSamp, clamp(suv, vec2f(0.0), vec2f(1.0)), 0.0).rgb * fr.uScr.w);
 		var slum: f32 = dot(scr, vec3f(0.3, 0.59, 0.11));
 		var sdv: f32 = 0.0;
@@ -2554,12 +3185,12 @@ fn main_() {
 		if ((fr.uScrQ.y > 0.5)) {
 			var smi: f32 = floor(((aIdx * fr.uScrMN) + 0.5));
 			smem = textureLoad(scrMTex, vec2i(i32(glsl_mod_f(smi, 2048.0)), i32(floor((smi / 2048.0)))), 0);
-			{ let _sw25 = ((smem.rgb * smem.rgb) * 4.0); smem = vec4f(_sw25.x, _sw25.y, _sw25.z, smem.w); }
+			{ let _sw32 = ((smem.rgb * smem.rgb) * 4.0); smem = vec4f(_sw32.x, _sw32.y, _sw32.z, smem.w); }
 			scr = max(scr, smem.rgb);
 		}
-		vColor = mix(vColor, mix((vColor * 0.35), scr, fr.uScrP.z), (smask * fr.uScr.x));
+		vColor = mix(vColor, scr, ((smask * fr.uScr.x) * fr.uScrP.z));
 		if ((fr.uScrQ.y > 0.5)) {
-			vColor = mix(vColor, mix((vColor * 0.35), smem.rgb, fr.uScrP.z), ((smem.a * ((1.0 - smask))) * fr.uScr.x));
+			vColor = mix(vColor, smem.rgb, (((smem.a * ((1.0 - smask))) * fr.uScr.x) * fr.uScrP.z));
 		}
 		if ((fr.uScrD.x > 0.5)) {
 			var dirn: vec3f = select(normalize((bsx + vec3f(1e-4))), normalize(nrmM), (dot(nrmM, nrmM) > 0.01));
@@ -2617,7 +3248,7 @@ fn main_() {
 	s *= mix(1.0, 2.8, fr.uShd.y);
 	gl_PointSize = clamp(((s * experimentScale) * ((1.0 - (0.45 * gCrumbleFade)))), 1.0, 95.0);
 	vSp = vec4f(0.0);
-	if (((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97))) {
+	if ((((((((gScopeD > 0.97) || (dkv > 0.97)) || (gDrop > 0.5)) || (gGrow < 0.03)) || (gHypF > 0.97)) || (bite > 0.97)) || (gGenHide > 0.97))) {
 		gl_Position = vec4f(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
 	}

@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { PointMedia } from './point-media.js';
 import { cloudToPoints } from './pointcloud.js';
 import { downloadBlob } from '../core/util.js';
@@ -28,16 +29,12 @@ export class MediaController {
 		);
 		this.obj = null;
 		this.progress = null;
-		this._cancel = false;
-		this._last = performance.now();
-		app.bus.on('scene', () => this.emit());
-		this._tick = (now) => {
-			requestAnimationFrame(this._tick);
-			const dt = Math.min(0.1, (now - this._last) / 1000);
-			this._last = now;
-			this.update(dt);
-		};
-		requestAnimationFrame(this._tick);
+		this._pendingExtras = new Set();
+		app.bus.on('scene', () => {
+			if (this.obj && !this.present && this.pm.playing && app.ui?.workspace === 'edit') this.pm.pause();
+			this.emit();
+		});
+		app.bus.on('newdoc', () => this._closeDocument());
 	}
 
 	get cfg() {
@@ -108,7 +105,12 @@ export class MediaController {
 	async addExtra(file) {
 		const pm = new PointMedia();
 		Object.defineProperty(pm, 'adjust', { get: () => this.app.settings.media });
-		await pm.load(file);
+		this._pendingExtras.add(pm);
+		try {
+			if (!await pm.load(file) || !this._pendingExtras.has(pm)) return null;
+		} finally {
+			this._pendingExtras.delete(pm);
+		}
 		pm.pause();
 		const id = 'media:' + ++this._mid;
 		this.lib.push({ id, pm, want: true });
@@ -124,20 +126,71 @@ export class MediaController {
 		const eng = this.app.ui?.effectsEngine;
 		if (!eng) return;
 		eng._muteScene = true;
-		setTimeout(() => (eng._muteScene = false), 1500);
+		clearTimeout(this._muteT);
+		this._muteT = setTimeout(() => (eng._muteScene = false), 1500);
 	}
 
 	async load(file) {
-		await this.pm.load(file);
-		this.rebuild();
+		this._opening?.pm.cancelLoad();
+		const pm = this.pm;
+		const opening = this._opening = { pm };
+		try {
+			if (!await pm.load(file) || this._opening !== opening) return false;
+			this._finishRecording(pm);
+			this.pm = pm;
+			this._installing = true;
+			try {
+				this.rebuild();
+			} finally {
+				this._installing = false;
+			}
+			const eng = this.app.ui?.effectsEngine;
+			if (eng?.active) await eng.useMedia();
+			if (this._opening !== opening) return false;
+			this.app.toast(pm.kind === 'image' ? 'Фото превращено в точки' : pm.kind === 'video' ? 'Видео превращено в точки. Его можно записать в точечный ролик' : 'Точечный ролик открыт', 'ok');
+			this.emit();
+			return true;
+		} finally {
+			if (this._opening === opening) this._opening = null;
+		}
+	}
+
+	_releaseCloud(o) {
+		if (!o) return;
+		const { app } = this;
+		const material = app.display.getOriginal(o);
+		if (o.parent) app.model.remove(o);
+		o.geometry.dispose();
+		material.dispose();
+		app.display.detach(o);
+	}
+
+	_closeDocument() {
+		if (this._installing) return;
+		this._opening?.pm.cancelLoad();
+		this._opening = null;
+		for (const pm of this._pendingExtras) pm.close();
+		this._pendingExtras.clear();
+		const [primary] = this.lib;
+		const hadMedia = this.lib.some(({ pm }) => pm.ready);
+		for (const { pm } of this.lib) pm.close();
+		this.lib = [primary];
+		this.pm = primary.pm;
+		this.soundKey = 'follow';
+		this._recordJob = null;
+		this.progress = null;
+		const old = this.obj;
+		this.obj = null;
+		this._releaseCloud(old);
 		const eng = this.app.ui?.effectsEngine;
-		if (eng?.active) await eng.useMedia();
-		this.app.toast(this.pm.kind === 'image' ? 'Фото превращено в точки' : this.pm.kind === 'video' ? 'Видео превращено в точки. Его можно записать в точечный ролик' : 'Точечный ролик открыт', 'ok');
+		if (hadMedia && eng?.state.source === 'media') eng.setSource(eng.hasModel ? 'model' : 'sphere');
 		this.emit();
 	}
 
 	close() {
 		const eng = this.app.ui?.effectsEngine;
+		this._opening?.pm.cancelLoad();
+		this._opening = null;
 		const cur = this.entry(this.pm);
 		const isPrimary = !cur || cur.id === 'media';
 		let o = null;
@@ -146,8 +199,9 @@ export class MediaController {
 			this.obj = null;
 		}
 		this.pm.close();
+		this._finishRecording(this.pm);
 		if (!isPrimary) this.lib = this.lib.filter((e) => e !== cur);
-		if (o && o.parent) this.app.model.remove(o);
+		if (o) this._releaseCloud(o);
 		const next = this.lib.find((e) => e.pm.ready);
 		if (next) this.pm = next.pm;
 		else this.pm = this.lib[0].pm;
@@ -157,20 +211,27 @@ export class MediaController {
 
 	rebuild({ frame = true } = {}) {
 		const { app, pm } = this;
-		if (!pm.ready) return;
+		if (!pm.ready || pm.recording) return;
 		const c = this.cfg;
 		this.applyGrid(pm);
 		pm.dirty = true;
 		const cloud = pm.buildCloud(pm.sample(), c.relief, c.depth);
 		const pts = cloudToPoints(cloud, pm.kind === 'image' ? 'Фото в точках' : pm.kind === 'rec' ? 'Точечный ролик' : 'Видео в точках');
 		pts.userData.media = true;
+		if (pm.kind === 'video' || pm.kind === 'rec') {
+			pts.geometry.attributes.position.setUsage(THREE.DynamicDrawUsage);
+			pts.geometry.attributes.color.setUsage(THREE.DynamicDrawUsage);
+			pts.geometry.attributes.aHide?.setUsage(THREE.DynamicDrawUsage);
+		}
 		this._muteFx();
 		const old = this.obj;
 		this._rebuilding = true;
 		try {
-			if (old && old.parent) app.model.remove(old);
+			if (old) this._releaseCloud(old);
 			app.model.add(pts, app.viewport.root);
 			this.obj = pts;
+			this._relief = c.depth && c.relief !== 'none';
+			this._hadHide = pm.hidesPoints;
 		} finally {
 			this._rebuilding = false;
 		}
@@ -185,13 +246,20 @@ export class MediaController {
 		const n = this.pm.count;
 		if (g.attributes.position.count !== n) return;
 		const c = this.cfg;
-		if (!this._z || this._z.length !== n * 3) this._z = new Float32Array(n * 3);
-		this.pm.applyTo({ positions: this._z, colors: g.attributes.color.array, hide: g.attributes.aHide?.array }, rgb, c.relief, c.depth);
-		if (g.attributes.aHide) g.attributes.aHide.needsUpdate = true;
-		const pos = g.attributes.position.array;
-		for (let i = 2; i < n * 3; i += 3) pos[i] = this._z[i];
+		const relief = !!c.depth && c.relief !== 'none';
+		const pos = relief || this._relief ? g.attributes.position : null;
+		const wantHide = this.pm.hidesPoints;
+		const hideAttr = (wantHide || this._hadHide) ? g.attributes.aHide : null;
+		this.pm.applyTo({ positions: pos?.array, colors: g.attributes.color.array, hide: hideAttr?.array }, rgb, c.relief, c.depth);
+		if (hideAttr) hideAttr.needsUpdate = true;
 		g.attributes.color.needsUpdate = true;
-		g.attributes.position.needsUpdate = true;
+		if (pos) {
+			pos.needsUpdate = true;
+			g.boundingBox = null;
+			g.boundingSphere = null;
+		}
+		this._relief = relief;
+		this._hadHide = wantHide;
 	}
 
 	update(dt) {
@@ -219,30 +287,46 @@ export class MediaController {
 
 	async record({ fps, seconds }) {
 		const pm = this.pm;
-		if (pm.recording) {
-			this._cancel = true;
+		if (this._recordJob) {
+			this._recordJob.cancel = true;
 			return;
 		}
-		this._cancel = false;
+		const job = this._recordJob = { pm, cancel: false };
+		const density = this.cfg.pts;
 		this.progress = { i: 0, total: 1 };
 		this.emit();
 		try {
 			const rec = await pm.record({
 				fps,
 				seconds,
-				cancel: () => this._cancel,
+				cancel: () => job.cancel || this._recordJob !== job,
 				onProgress: (i, total) => {
+					if (this._recordJob !== job) return;
 					this.progress = { i, total };
 					if (i % 3 === 0) this.emit();
 				},
 			});
-			if (rec) this.app.toast(`Записано кадров: ${rec.frames.length}. Теперь можно сохранить`, 'ok');
+			if (this._recordJob === job && rec) this.app.toast(`Записано кадров: ${rec.frames.length}. Теперь можно сохранить`, 'ok');
 		} catch (e) {
-			this.app.toast(e.message || 'Не удалось записать', 'error');
+			if (this._recordJob === job) this.app.toast(e.message || 'Не удалось записать', 'error');
+		} finally {
+			if (this._recordJob === job) {
+				this._finishRecording(pm);
+				pm.dirty = true;
+				if (pm === this.pm && !pm.isRec && density !== this.cfg.pts) {
+					this.rebuild({ frame: false });
+					const eng = this.app.ui?.effectsEngine;
+					if (eng?.active && eng.state.source === 'media') await eng.setSource(this.activeKey());
+				}
+				this.emit();
+			}
 		}
+	}
+
+	_finishRecording(pm) {
+		if (this._recordJob?.pm !== pm) return;
+		this._recordJob = null;
 		this.progress = null;
-		pm.dirty = true;
-		this.emit();
 	}
 
 	snapshot() {

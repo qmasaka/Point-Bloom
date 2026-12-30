@@ -10,9 +10,25 @@ import { Ops, snapOf } from '../scene/ops.js';
 import { UI } from '../ui/ui.js';
 import { MediaController } from '../points/media-controller.js';
 import { AnimController } from '../animation/anim-controller.js';
-import { setTextureLimits } from '../scene/materials.js';
+import { setTextureLimits, SLOTS } from '../scene/materials.js';
 import { makeDemoFiles, makeDemoCharacterFile } from './demo.js';
 import * as THREE from 'three';
+
+const MATERIAL_NUMBERS = ['roughness', 'metalness', 'opacity', 'envMapIntensity', 'emissiveIntensity', 'bumpScale', 'aoMapIntensity', 'displacementScale', 'displacementBias', 'alphaTest', 'side'];
+const MATERIAL_COLORS = ['color', 'emissive'];
+const MATERIAL_MAPS = [...SLOTS.map((s) => s.key), 'alphaMap', 'bumpMap', 'displacementMap'];
+const MATERIAL_FLAGS = ['transparent', 'depthWrite', 'wireframe', 'flatShading', 'vertexColors'];
+const FADED_KEYS = ['opacity', 'transparent', 'depthWrite'];
+
+const textureTransform = (t) => ({ flipY: t.flipY, vFlipped: !!t.userData?.vFlipped, repeat: [t.repeat.x, t.repeat.y], offset: [t.offset.x, t.offset.y] });
+const applyTextureTransform = (t, st) => {
+	t.repeat.set(...st.repeat);
+	t.offset.set(...st.offset);
+	if (t.flipY === st.flipY) return;
+	t.flipY = st.flipY;
+	t.userData.vFlipped = st.vFlipped;
+	t.needsUpdate = true;
+};
 
 export class App {
 	constructor() {
@@ -71,14 +87,36 @@ export class App {
 		const tc = this.viewport.tc;
 		let before = null;
 		let multi = null;
+		let pending = false;
+		const m4 = new THREE.Matrix4();
+		const par = new THREE.Matrix4();
+		const applyPending = () => {
+			if (!pending) return;
+			pending = false;
+			if (multi && this.model.pivot) {
+				const pv = this.model.pivot;
+				pv.updateMatrixWorld(true);
+				for (const it of multi) {
+					m4.copy(pv.matrixWorld).multiply(it.rel);
+					it.obj.parent.updateWorldMatrix(true, false);
+					par.copy(it.obj.parent.matrixWorld).invert();
+					m4.premultiply(par).decompose(it.obj.position, it.obj.quaternion, it.obj.scale);
+					it.obj.updateMatrix();
+					it.obj.updateMatrixWorld(true);
+				}
+			}
+			this.viewport.updateSelectionBox();
+			this.bus.emit('transform');
+		};
 		tc.addEventListener('dragging-changed', (e) => {
 			this.nav.enabled = !e.value;
+			applyPending();
 			const pivot = this.model.pivot;
 			if (pivot && tc.object === pivot) {
 				if (e.value) {
 					pivot.updateMatrixWorld(true);
 					const inv = pivot.matrixWorld.clone().invert();
-					multi = this.model.selection.map((o) => ({ obj: o, rel: inv.clone().multiply(o.matrixWorld), before: snapOf(o) }));
+					multi = this.model.topSelection().map((o) => ({ obj: o, rel: inv.clone().multiply(o.matrixWorld), before: snapOf(o) }));
 				} else if (multi) {
 					this.ops.commitMulti(multi.map((m) => ({ obj: m.obj, before: m.before, after: snapOf(m.obj) })), 'Трансформация группы');
 					multi = null;
@@ -93,29 +131,10 @@ export class App {
 				before = null;
 			}
 		});
-		let pending = false;
 		tc.addEventListener('objectChange', () => {
 			if (pending) return;
 			pending = true;
-			requestAnimationFrame(() => {
-				pending = false;
-				if (multi && this.model.pivot) {
-					const pv = this.model.pivot;
-					pv.updateMatrixWorld(true);
-					const m4 = new THREE.Matrix4();
-					const par = new THREE.Matrix4();
-					for (const it of multi) {
-						m4.copy(pv.matrixWorld).multiply(it.rel);
-						it.obj.parent.updateWorldMatrix(true, false);
-						par.copy(it.obj.parent.matrixWorld).invert();
-						m4.premultiply(par).decompose(it.obj.position, it.obj.quaternion, it.obj.scale);
-						it.obj.updateMatrix();
-						it.obj.updateMatrixWorld(true);
-					}
-				}
-				this.viewport.updateSelectionBox();
-				this.bus.emit('transform');
-			});
+			requestAnimationFrame(applyPending);
 		});
 	}
 
@@ -143,30 +162,30 @@ export class App {
 		this.ui.toast(msg, type, ms);
 	}
 
-	saveSettings() {
+	saveSettings({ record = true } = {}) {
 		saveSettings(this.settings);
-		this._recordSettings();
+		if (record) this._recordSettings();
+		else this._setLast = this._settingsSnap();
 		this.bus.emit('settings');
 	}
 
 	_settingsSnap() {
-		const { exportOpts, importOpts, ...rest } = this.settings;
+		const { exportOpts, importOpts, text, ...rest } = this.settings;
 		return JSON.stringify(rest);
 	}
 
 	_recordSettings() {
 		const snap = this._settingsSnap();
-		if (this._setLast === undefined) {
+		if (this._setLast === undefined || this.history.replaying) {
 			this._setLast = snap;
 			return;
 		}
 		if (snap === this._setLast) return;
 		const prev = this._setLast;
 		this._setLast = snap;
-		const st = this.history.undoStack;
-		const top = st[st.length - 1];
 		const now = performance.now();
-		if (top && top.kind === 'settings' && now - top.t < 900) {
+		const top = this.history.mergeTarget((c) => c.kind === 'settings');
+		if (top) {
 			top.after = snap;
 			top.t = now;
 			return;
@@ -196,43 +215,55 @@ export class App {
 		return [...out];
 	}
 
-	_matState(m) {
-		const st = { n: {}, c: {}, t: {}, v: {} };
-		for (const k of ['roughness', 'metalness', 'opacity', 'envMapIntensity', 'emissiveIntensity', 'bumpScale', 'aoMapIntensity', 'displacementScale', 'displacementBias', 'alphaTest', 'side']) if (typeof m[k] === 'number') st.n[k] = m[k];
-		for (const k of ['color', 'emissive']) if (m[k] && m[k].isColor) st.c[k] = m[k].getHex();
-		for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'displacementMap']) if (k in m) st.t[k] = m[k] || null;
-		for (const k of ['transparent', 'wireframe', 'flatShading', 'vertexColors']) if (k in m) st.v[k] = m[k];
+	captureMaterial(m) {
+		const st = { n: {}, c: {}, t: {}, v: {}, x: {} };
+		const settled = m.userData._fade || m;
+		const read = (k) => (FADED_KEYS.includes(k) ? settled[k] : m[k]);
+		for (const k of MATERIAL_NUMBERS) if (typeof m[k] === 'number') st.n[k] = read(k);
+		for (const k of MATERIAL_FLAGS) if (k in m) st.v[k] = read(k);
+		for (const k of MATERIAL_COLORS) if (m[k] && m[k].isColor) st.c[k] = m[k].getHex();
+		for (const key of MATERIAL_MAPS) {
+			if (!(key in m)) continue;
+			const t = m[key] || null;
+			st.t[key] = t;
+			if (t) st.x[key] = textureTransform(t);
+		}
 		if (m.normalScale) st.ns = [m.normalScale.x, m.normalScale.y];
 		return st;
 	}
 
 	_sameMat(a, b) {
 		const eq = (x, y) => Object.keys(x).every((k) => x[k] === y[k]);
-		return eq(a.n, b.n) && eq(a.c, b.c) && eq(a.t, b.t) && eq(a.v, b.v) && (!a.ns || (a.ns[0] === b.ns[0] && a.ns[1] === b.ns[1]));
+		return eq(a.n, b.n) && eq(a.c, b.c) && eq(a.t, b.t) && eq(a.v, b.v) && JSON.stringify([a.x, a.ns]) === JSON.stringify([b.x, b.ns]);
 	}
 
-	_applyMat(m, st) {
+	applyMaterialState(m, st) {
 		Object.assign(m, st.n, st.v, st.t);
+		if (m.userData._fade) for (const k of FADED_KEYS) m.userData._fade[k] = k in st.n ? st.n[k] : st.v[k];
 		for (const k of Object.keys(st.c)) m[k].setHex(st.c[k]);
+		for (const k of Object.keys(st.x)) applyTextureTransform(st.t[k], st.x[k]);
 		if (st.ns && m.normalScale) m.normalScale.set(st.ns[0], st.ns[1]);
 		m.needsUpdate = true;
 	}
 
-	_recordMaterials(baselineOnly = false) {
+	recordMaterials(label = 'Материал') {
+		this._recordMaterials(false, label);
+	}
+
+	_recordMaterials(baselineOnly = false, label = 'Материал') {
 		const changes = [];
 		for (const m of this._materialList()) {
-			const now = this._matState(m);
+			const now = this.captureMaterial(m);
 			const prev = this._matSnaps.get(m);
 			this._matSnaps.set(m, now);
 			if (baselineOnly || !prev || this._sameMat(prev, now)) continue;
 			changes.push({ m, before: prev, after: now });
 		}
-		if (!changes.length) return;
-		const st = this.history.undoStack;
-		const top = st[st.length - 1];
+		if (!changes.length || this.history.replaying) return;
 		const t = performance.now();
 		const key = changes.map((c) => c.m.uuid).join();
-		if (top && top.kind === 'material' && top.key === key && t - top.t < 900) {
+		const top = this.history.mergeTarget((c) => c.kind === 'material' && c.key === key && c.label === label);
+		if (top) {
 			top.t = t;
 			for (const c of top.changes) c.after = changes.find((x) => x.m === c.m)?.after || c.after;
 			return;
@@ -240,23 +271,23 @@ export class App {
 		const app = this;
 		const cmd = {
 			kind: 'material',
-			label: 'Материал',
+			label,
 			key,
 			t,
 			changes,
 			undo() {
 				for (const c of this.changes) {
 					app._matSnaps.set(c.m, c.before);
-					app._applyMat(c.m, c.before);
+					app.applyMaterialState(c.m, c.before);
 				}
-				app.afterMaterialChange();
+				app.afterMaterialChange({ record: false });
 			},
 			redo() {
 				for (const c of this.changes) {
 					app._matSnaps.set(c.m, c.after);
-					app._applyMat(c.m, c.after);
+					app.applyMaterialState(c.m, c.after);
 				}
-				app.afterMaterialChange();
+				app.afterMaterialChange({ record: false });
 			},
 		};
 		this.history.push(cmd);
@@ -270,23 +301,33 @@ export class App {
 				else dst[k] = src[k];
 			}
 		};
-		put(this.settings, data);
+		const s = this.settings;
+		const orthoBefore = s.nav.ortho;
+		const mediaBefore = JSON.stringify(s.media);
+		const ptsBefore = s.media.pts;
+		put(s, data);
 		this._setLast = snap;
-		saveSettings(this.settings);
-		if (this.nav.ortho !== this.settings.nav.ortho) this.nav.setOrtho(this.settings.nav.ortho);
+		saveSettings(s);
+		if (s.nav.ortho !== orthoBefore) this.nav.setOrtho(s.nav.ortho);
 		this.viewport.applyRenderSettings();
 		this.display.apply();
 		this.model.applySnap();
-		this.ui.rebuildSettingsPanels();
+		this.nav.applyCamera();
+		this.viewport.updateSelectionBox();
+		if (s.media.pts !== ptsBefore) this.media.setPts(s.media.pts);
+		else if (JSON.stringify(s.media) !== mediaBefore) this.media.styleChanged();
+		this.ui.syncSettingsPanels();
 		this.bus.emit('view');
+		this.bus.emit('tool');
 		this.bus.emit('settings');
 		this.viewport.invalidate();
 	}
 
-	afterMaterialChange() {
+	afterMaterialChange({ record = true, label } = {}) {
 		const mode = this.settings.display;
 		if (mode !== 'material' && mode !== 'points') this.setDisplay('material');
 		else this.display.apply();
+		this._recordMaterials(!record, label);
 		this.bus.emit('material');
 		this.bus.emit('geometry');
 		this.viewport.invalidate();

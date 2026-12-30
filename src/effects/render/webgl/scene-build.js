@@ -15,12 +15,12 @@ export class BuildPart {
 		}
 		let c = await this._cloudFor(bKey);
 		if (!this.active || version !== this._buildVersion) return;
-		if (!c) {
+		if (!c?.count) {
 			bKey = st.source = 'sphere';
 			c = await this._cloudFor(bKey);
 		}
 		const isModel = bKey === 'model' || bKey.startsWith('obj:');
-		const model = isModel || bKey.startsWith('media') || bKey === 'frames' ? c : this.hasModel ? (await this._cloudFor('model').catch(() => null)) || c : c;
+		const model = !isModel && !bKey.startsWith('media') && bKey !== 'frames' && this.hasModel ? await this._cloudFor('model').catch(() => null) : c;
 		if (!this.active || version !== this._buildVersion) return;
 		const count = c.count;
 		const g = new THREE.BufferGeometry();
@@ -34,7 +34,7 @@ export class BuildPart {
 		g.setAttribute('aPaint', new THREE.BufferAttribute(new Float32Array(count * 4), 4));
 		this._dabs = [];
 		this._painted = false;
-		g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(model.colors.length === c.colors.length ? model.colors : c.colors), 3));
+		g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(model?.colors.length === c.colors.length ? model.colors : c.colors), 3));
 		g.setAttribute('aColorB', new THREE.BufferAttribute(new Float32Array(g.attributes.aColor.array), 3));
 		g.setAttribute('aHide', new THREE.BufferAttribute(c.hide && c.hide.length === count ? new Float32Array(c.hide) : new Float32Array(count), 1));
 		g.setAttribute('aDepth', new THREE.BufferAttribute(new Float32Array(count).fill(0.5), 1));
@@ -86,6 +86,8 @@ export class BuildPart {
 		if (old) this._disposePoints();
 		this.ghosts = [1, 2, 3, 4, 5].map((k) => {
 			const gm = mk({ uTOff: U(0), uGhost: U(0), uHero: U(new THREE.Vector4()) });
+			gm.transparent = true;
+			gm.depthWrite = false;
 			const gp = new THREE.Points(g, gm);
 			gp.frustumCulled = false;
 			gp.userData.helper = true;
@@ -104,6 +106,7 @@ export class BuildPart {
 		this._mtB = null;
 		this._mtPair = '';
 		this._mtActive = false;
+		this._mediaRelief = this._mediaHide = true;
 		this.material = mat;
 		this.shared = shared;
 		this.points = pts;
@@ -120,6 +123,7 @@ export class BuildPart {
 	_disposePoints() {
 		if (!this.points) return;
 		this._disposeExperiments();
+		this._disposeGenerative();
 		this._disposeMaterialGeometry();
 		this._disposeSplat();
 		this.app.viewport.scene.remove(this.points);
@@ -128,8 +132,21 @@ export class BuildPart {
 			if (o.material) o.material.dispose();
 		});
 		this.geometry?.dispose();
+		this.shared?.uAtlas?.value?.dispose();
 		this.points = this.geometry = this.material = this.linkObj = null;
 		this.ghosts = [];
+		this._trail = null;
+		this._shadow = null;
+		this._scopeLine = null;
+		this._scopePath = null;
+		this._scopeKey = '';
+		this._fogBox = null;
+		this._shS = null;
+		this._mtB = null;
+		this._mtPair = '';
+		this._mtActive = false;
+		this._pIdx = this._pD2 = this._pDep = null;
+		this._D.geo = null;
 	}
 
 	applyBg() {

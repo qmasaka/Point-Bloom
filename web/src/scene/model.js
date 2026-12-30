@@ -13,9 +13,9 @@ this.tool = 'select';
 get root() {
 return this.app.viewport.root;
 }
-renderables() {
+renderables(from = [this.root]) {
 const out = [];
-this.root.traverse((o) => {
+for (const top of from) top.traverse((o) => {
 if (o.userData.helper) return;
 if (o.isMesh || o.isPoints) out.push(o);
 });
@@ -70,23 +70,30 @@ return false;
 clear() {
 this.select(null);
 const d = this.app.display;
+const sharedMats = new Set([...Object.values(d.mats), d.pointMat, d.wireOverlay, d.faceFront, d.faceBack, this.app.viewport.splatView?.hiddenMat].filter(Boolean));
 const geos = new Set();
 const mats = new Set();
 const texs = new Set();
+const objs = [];
 this.root.traverse((o) => {
+if (o.userData.helper) return;
+objs.push(o);
 if (o.geometry) geos.add(o.geometry);
 const orig = d.orig.get(o);
 for (const m of uniqueMaterials([orig, o.material])) {
+if (sharedMats.has(m)) continue;
 mats.add(m);
 for (const { texture } of materialTextures(m)) texs.add(texture);
+for (const v of Object.values(m)) if (v && v.isTexture) texs.add(v);
 }
 });
+for (const o of objs) d.detach(o);
 for (const o of [...this.root.children]) o.removeFromParent();
 geos.forEach((g) => g.dispose());
-texs.forEach((t) => t.dispose());
-mats.forEach((m) => {
-if (!Object.values(d.mats).includes(m) && m !== d.pointMat) m.dispose();
+texs.forEach((t) => {
+if (t !== d.checker) t.dispose();
 });
+mats.forEach((m) => m.dispose());
 this.activeMaterial = null;
 this.app.history.clear();
 this.changed();
@@ -119,6 +126,9 @@ if (m) this.activeMaterial = m;
 this.attachGizmo();
 this.app.viewport.updateSelectionBox();
 this.app.bus.emit('selection');
+}
+topSelection() {
+return this.selection.filter((o) => !this.selection.some((p) => p !== o && this.isDescendant(o, p)));
 }
 setActiveMaterial(m) {
 this.activeMaterial = m;
@@ -164,9 +174,9 @@ tc.setTranslationSnap(s.on ? s.move : null);
 tc.setRotationSnap(s.on ? THREE.MathUtils.degToRad(s.rotate) : null);
 tc.setScaleSnap(s.on ? s.scale : null);
 }
-stats(onlyVisible = true) {
+stats(onlyVisible = true, from) {
 let verts = 0, tris = 0, points = 0, objects = 0;
-for (const o of this.renderables()) {
+for (const o of this.renderables(from)) {
 if (onlyVisible && !this.app.viewport.isVisibleInTree(o)) continue;
 objects++;
 const g = o.geometry;

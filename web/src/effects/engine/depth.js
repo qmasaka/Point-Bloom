@@ -16,8 +16,11 @@ const frames = !!(this._framesOn && this._frames);
 const [fOk, fAll] = frames ? this._frDepthCount() : [0, 0];
 return { file: this._depthFile?.name || '', media: !!this.pm.ready, video: this.pm.kind === 'video', src: L.src, phase: ai.phase, prog: ai.prog, device: ai.device, error: ai.error || D.err, hasMap: frames || !!D.map, aiMap: !!D.map && D.mapSrc === 'ai', busy: D.busy, frames, fOk, fAll };
 }
+_currentDepthMap() {
+return this._frDepthMap() || this._D.proc || this._D.map;
+}
 drawDepthMap(cv, plain = false) {
-const m = this._frDepthMap() || this._D.proc || this._D.map;
+const m = this._currentDepthMap();
 if (!m) return;
 if (cv.width !== m.w || cv.height !== m.h) {
 cv.width = m.w;
@@ -32,7 +35,7 @@ id.data[i * 4 + 3] = 255;
 }
 const L = this.state.layers.depth;
 const fc = L.focus ?? 0.5, zw = L.zone ?? 0.12;
-for (let i = 0; i < m.data.length && !plain; i++) {
+if (!plain) for (let i = 0; i < m.data.length; i++) {
 if (Math.abs(m.data[i] - fc) <= zw) {
 id.data[i * 4] = Math.min(255, id.data[i * 4] * 0.5 + 130);
 id.data[i * 4 + 1] = id.data[i * 4 + 1] * 0.55 + 55;
@@ -72,8 +75,7 @@ this._depthEmit();
 this.emit();
 }
 saveDepthMap() {
-const m = this._D.map;
-if (!m) return;
+if (!this._currentDepthMap()) return;
 const cv = document.createElement('canvas');
 this.drawDepthMap(cv, true);
 cv.toBlob((b) => b && downloadBlob(b, 'depth-map.png'), 'image/png');
@@ -86,15 +88,19 @@ const g = this.geometry;
 const n = pm.count;
 const key = pm.rec || pm.el;
 if (D.key !== key) {
-Object.assign(D, { key, map: null, mapSrc: '', aiHas: false, st: {}, tgt: null, busy: false, rgb: null, rgbN: 0, lumaN: -1, reqT: -1e9, err: '', fileId: 0 });
+Object.assign(D, { key, map: null, proc: null, mapSrc: '', aiHas: false, st: {}, tgt: null, busy: false, request: null, rgb: null, rgbN: 0, lumaN: -1, reqT: -1e9, err: '', fileId: 0 });
 this._depthEmit();
 }
 if (rgb) {
 D.rgb = rgb;
 D.rgbN++;
 }
+const ai = L.on && L.src === 'ai';
+if (!ai && D.request) {
+D.request = null;
+D.busy = false;
+}
 if (!L.on) return;
-const ai = L.src === 'ai';
 const file = L.src === 'file' ? this._depthFile : null;
 if (file && D.fileId !== file.id) {
 D.fileId = file.id;
@@ -121,7 +127,7 @@ D.lumaN = -1;
 }
 if (ai && !D.busy && this.depthAI.phase !== 'error') {
 const el = pm.isRec ? null : pm.el;
-const vt = pm.isRec ? pm.t : el.currentTime || 0;
+const vt = pm.isRec ? pm.t : el?.currentTime || 0;
 const ready = pm.isRec ? !!D.rgb : el && (pm.kind === 'image' || el.readyState >= 2);
 const need = D.force || !D.aiHas || (pm.kind === 'video' && Math.abs(vt - D.reqT) > 0.03);
 if (ready && need) {
@@ -133,10 +139,12 @@ const side = pm.kind === 'video' ? (cpu ? 280 : 448) : cpu ? 420 : 640;
 const frame = pm.isRec ? grabRGB4(D.rgb, pm.cols, pm.rows) : grabFrame(el, side);
 if (!frame) D.busy = false;
 else {
+const request = D.request = {};
+const current = () => this.active && D.request === request && (this.pm.rec || this.pm.el) === key && L.on && L.src === 'ai';
 this.depthAI
 .estimate(frame)
 .then((r) => {
-if (D.key !== key) return;
+if (!current()) return;
 D.map = { w: r.w, h: r.h, data: normalizeDepth(r.data, D.st, pm.kind === 'video' ? 0.35 : 0) };
 D.mapSrc = 'ai';
 D.aiHas = true;
@@ -144,11 +152,13 @@ D.dirty = true;
 D.err = '';
 })
 .catch((e) => {
-D.err = e.message || String(e);
+if (current()) D.err = e.message || String(e);
 })
 .finally(() => {
+if (D.request !== request) return;
+D.request = null;
 D.busy = false;
-this._depthEmit();
+if (this.active) this._depthEmit();
 });
 this._depthEmit();
 }

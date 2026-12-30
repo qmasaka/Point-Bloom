@@ -1,6 +1,6 @@
 import { h, formatInt } from '../core/util.js';
 import { field, fxSlider as slider, segmented, switchRow } from './ui-kit.js';
-import { applySplat } from '../points/splat-tools.js';
+import { applySplat, stretchSplat } from '../points/splat-tools.js';
 
 export function findSplats(app, selectedOnly) {
 	if (selectedOnly) {
@@ -61,10 +61,21 @@ export function createSplatControls(app, { selectedOnly = true, viewTitle = 'ÐŸÐ
 	function apply(patch) {
 		const list = targets();
 		if (!list.length) return;
-		for (const o of list) Object.assign(o.userData.splat.cfg, patch);
+		for (const o of list) {
+			const { cfg } = o.userData.splat;
+			Object.assign(cfg, patch);
+			if ('depth' in patch) stretchSplat(o);
+		}
+		if ('depth' in patch) app.viewport.updateSelectionBox();
 		clearTimeout(timer);
 		timer = setTimeout(() => {
-			for (const o of list) applySplat(o);
+			let updated = false;
+			for (const o of list) {
+				if (!o.parent || !o.userData.splat) continue;
+				applySplat(o);
+				updated = true;
+			}
+			if (!updated) return;
 			app.viewport.updateSceneBounds();
 			app.viewport.invalidate();
 			app.bus.emit('scene');

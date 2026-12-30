@@ -29,6 +29,20 @@ function pairUp(a, b, out) {
 	for (let i = 0; i < a.children.length; i++) pairUp(a.children[i], b.children[i], out);
 }
 
+const INTERNAL_DATA = new Set(['clips', 'animPts', 'splat', 'media']);
+
+function cloneForExport(src, skinned) {
+	const nodes = [];
+	src.traverse((n) => nodes.push(n));
+	const kept = nodes.map((n) => n.userData);
+	for (const n of nodes) n.userData = Object.fromEntries(Object.entries(n.userData).filter(([k, v]) => !INTERNAL_DATA.has(k) && !k.startsWith('_') && !ArrayBuffer.isView(v)));
+	try {
+		return skinned ? SkeletonUtils.clone(src) : src.clone(true);
+	} finally {
+		nodes.forEach((n, i) => (n.userData = kept[i]));
+	}
+}
+
 export function pointWorldSize(app) {
 	const s = app.settings.point;
 	const vp = app.viewport;
@@ -42,7 +56,10 @@ export async function buildExportScene(app, o, progress) {
 	const vp = app.viewport;
 	const model = app.model;
 	let roots = o.only === 'selected' && model.selected ? [model.selected] : vp.root.children.filter((c) => !c.userData.helper);
-	roots = roots.filter((r) => r.visible);
+	roots = roots.filter((r) => {
+		for (let n = r; n && n !== vp.root; n = n.parent) if (!n.visible) return false;
+		return true;
+	});
 	if (!roots.length) throw new Error('В сцене нет видимых объектов для экспорта');
 
 	vp.root.updateMatrixWorld(true);
@@ -59,7 +76,7 @@ export async function buildExportScene(app, o, progress) {
 	for (const r of roots) {
 		const skinned = hasSkin(r);
 		if (r.userData.clips) clips.push(...r.userData.clips);
-		const c = skinned ? SkeletonUtils.clone(r) : r.clone(true);
+		const c = cloneForExport(r, skinned);
 		if (skinned) {
 			c.traverse((n) => {
 				if (n.isSkinnedMesh && n.skeleton) n.skeleton.pose();
@@ -72,12 +89,14 @@ export async function buildExportScene(app, o, progress) {
 		group.add(c);
 	}
 	for (const [src, dst] of pairs) {
-		if (src.isMesh || src.isPoints) dst.material = app.display.getOriginal(src);
+		if (!src.visible) dst.removeFromParent();
+		else if (src.isMesh || src.isPoints) dst.material = app.display.getOriginal(src);
 	}
 	Display.stripHelpers(group);
 	group.updateMatrixWorld(true);
 
-	if (o.cloud && o.cloud !== 'mesh') {
+	const cloudMode = o.format === 'stl' || o.format === 'usdz' ? 'mesh' : o.cloud;
+	if (cloudMode && cloudMode !== 'mesh') {
 		const entries = [];
 		const keep = [];
 		group.traverse((n) => {
@@ -90,7 +109,7 @@ export async function buildExportScene(app, o, progress) {
 			progress && progress('Строю облако точек', 0.15);
 			await yieldUI();
 			cloud =
-				o.cloud === 'vertices'
+				cloudMode === 'vertices'
 					? verticesToCloud(entries)
 					: await sampleSurface(entries, o.cloudCount, { onProgress: (p) => progress && progress('Строю облако точек', 0.15 + p * 0.4) });
 		}
@@ -103,7 +122,25 @@ export async function buildExportScene(app, o, progress) {
 		for (const p of keep) {
 			p.updateWorldMatrix(true, false);
 			const c = p.clone();
-			if (p.geometry.attributes.aSel) {
+			const hide = p.geometry.attributes.aHide;
+			if (hide) {
+				const pos = p.geometry.attributes.position;
+				const keepIdx = [];
+				for (let i = 0; i < pos.count; i++) if (hide.getX(i) <= 0.5) keepIdx.push(i);
+				const ng = new THREE.BufferGeometry();
+				for (const [k, attr] of Object.entries(p.geometry.attributes)) {
+					if (k === 'aSel' || k === 'aHide') continue;
+					const sz = attr.itemSize;
+					const out = new attr.array.constructor(keepIdx.length * sz);
+					for (let j = 0; j < keepIdx.length; j++) {
+						const src = keepIdx[j] * sz;
+						const dst = j * sz;
+						for (let s = 0; s < sz; s++) out[dst + s] = attr.array[src + s];
+					}
+					ng.setAttribute(k, new THREE.BufferAttribute(out, sz, attr.normalized));
+				}
+				c.geometry = ng;
+			} else if (p.geometry.attributes.aSel) {
 				c.geometry = p.geometry.clone();
 				c.geometry.deleteAttribute('aSel');
 			}
@@ -116,25 +153,26 @@ export async function buildExportScene(app, o, progress) {
 	}
 
 	group.scale.setScalar(o.scale || 1);
-	if (o.up === 'z') group.rotation.x = -Math.PI / 2;
+	if (o.up === 'z') group.rotation.x = Math.PI / 2;
 	group.updateMatrixWorld(true);
 	if (o.place && o.place !== 'keep') {
 		const box = new THREE.Box3().setFromObject(group);
 		if (!box.isEmpty()) {
 			const c = box.getCenter(new THREE.Vector3());
 			if (o.place === 'center') group.position.sub(c);
-			else if (o.place === 'floor') group.position.set(group.position.x - c.x, group.position.y - box.min.y, group.position.z - c.z);
+			else if (o.place === 'floor') {
+				if (o.up === 'z') c.z = box.min.z;
+				else c.y = box.min.y;
+				group.position.sub(c);
+			}
 		}
 	}
 	group.updateMatrix();
-	for (const child of [...group.children]) child.applyMatrix4(group.matrix);
-	group.position.set(0, 0, 0);
-	group.rotation.set(0, 0, 0);
-	group.scale.set(1, 1, 1);
-
 	const scene = new THREE.Scene();
 	scene.name = o.name || 'Scene';
-	for (const child of [...group.children]) scene.add(child);
+	if (group.matrix.equals(new THREE.Matrix4())) {
+		for (const child of [...group.children]) scene.add(child);
+	} else scene.add(group);
 	{
 		const ws = pointWorldSize(app) * (o.scale || 1);
 		scene.traverse((n) => {
@@ -144,13 +182,8 @@ export async function buildExportScene(app, o, progress) {
 			}
 		});
 	}
-	if (clips.length && !(o.cloud && o.cloud !== 'mesh')) {
-		const k = o.scale || 1;
-		scene.userData.exportClips = clips.map((cl) => {
-			const c2 = cl.clone();
-			if (k !== 1) for (const t of c2.tracks) if (/\.position$/.test(t.name)) for (let i = 0; i < t.values.length; i++) t.values[i] *= k;
-			return c2;
-		});
+	if (clips.length && (!cloudMode || cloudMode === 'mesh')) {
+		scene.exportClips = clips.map((clip) => clip.clone());
 	}
 	scene.updateMatrixWorld(true);
 
@@ -226,7 +259,7 @@ async function exportGLTF(scene, o, binary) {
 		t.userData.mimeType = mime === 'image/jpeg' ? 'image/jpeg' : 'image/png';
 	}
 	const exporter = new GLTFExporter();
-	const result = await exporter.parseAsync(scene, { binary, trs: true, onlyVisible: true, animations: scene.userData.exportClips || [], maxTextureSize: o.maxTex > 0 ? o.maxTex : Infinity });
+	const result = await exporter.parseAsync(scene, { binary, trs: true, onlyVisible: true, animations: scene.exportClips || [], maxTextureSize: o.maxTex > 0 ? o.maxTex : Infinity });
 	if (binary) return { blob: new Blob([result], { type: 'model/gltf-binary' }), buffer: result };
 	const json = JSON.stringify(result);
 	return { blob: new Blob([json], { type: 'model/gltf+json' }), buffer: null };
@@ -276,7 +309,12 @@ export async function verifyGLB(buffer) {
 			gltf.scene.traverse((n) => {
 				if (n.geometry) n.geometry.dispose();
 				if (n.material) (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => {
-					for (const k of Object.keys(m)) if (m[k] && m[k].isTexture) m[k].dispose();
+					for (const k of Object.keys(m)) {
+						if (m[k] && m[k].isTexture) {
+							if (typeof m[k].image?.close === 'function') m[k].image.close();
+							m[k].dispose();
+						}
+					}
 					m.dispose();
 				});
 			});
@@ -299,36 +337,39 @@ function exportPLY(scene, o) {
 		if (!(n.isMesh || n.isPoints)) return;
 		const g = n.geometry;
 		const pos = g.attributes.position;
-		const cnt = pos.count;
+		const hide = n.isPoints ? g.attributes.aHide : null;
+		let cnt = pos.count;
+		if (hide) for (let i = 0; i < pos.count; i++) if (hide.getX(i) > 0.5) cnt--;
+		if (!cnt) return;
 		const e = n.matrixWorld.elements;
 		const nm = new THREE.Matrix3().getNormalMatrix(n.matrixWorld).elements;
 		const p = new Float32Array(cnt * 3);
 		const nn = new Float32Array(cnt * 3);
-		for (let i = 0; i < cnt; i++) {
+		const nr = g.attributes.normal;
+		const color = g.attributes.color;
+		const colors = n.isMesh ? bakeVertexColors(g, n.material) : new Float32Array(cnt * 3);
+		let at = 0;
+		for (let i = 0; i < pos.count; i++) {
+			if (hide && hide.getX(i) > 0.5) continue;
 			const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
-			p[i * 3] = e[0] * x + e[4] * y + e[8] * z + e[12];
-			p[i * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
-			p[i * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
-			const nr = g.attributes.normal;
+			p[at] = e[0] * x + e[4] * y + e[8] * z + e[12];
+			p[at + 1] = e[1] * x + e[5] * y + e[9] * z + e[13];
+			p[at + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
 			if (nr) {
 				const lx = nr.getX(i), ly = nr.getY(i), lz = nr.getZ(i);
 				const gx = nm[0] * lx + nm[3] * ly + nm[6] * lz;
 				const gy = nm[1] * lx + nm[4] * ly + nm[7] * lz;
 				const gz = nm[2] * lx + nm[5] * ly + nm[8] * lz;
 				const l = Math.hypot(gx, gy, gz) || 1;
-				nn[i * 3] = gx / l; nn[i * 3 + 1] = gy / l; nn[i * 3 + 2] = gz / l;
+				nn[at] = gx / l; nn[at + 1] = gy / l; nn[at + 2] = gz / l;
 			}
+			if (n.isPoints) {
+				colors[at] = color ? color.getX(i) : 1;
+				colors[at + 1] = color ? color.getY(i) : 1;
+				colors[at + 2] = color ? color.getZ(i) : 1;
+			}
+			at += 3;
 		}
-		let colors;
-		if (n.isMesh) colors = bakeVertexColors(g, n.material);
-		else if (g.attributes.color) {
-			colors = new Float32Array(cnt * 3);
-			for (let i = 0; i < cnt; i++) {
-				colors[i * 3] = g.attributes.color.getX(i);
-				colors[i * 3 + 1] = g.attributes.color.getY(i);
-				colors[i * 3 + 2] = g.attributes.color.getZ(i);
-			}
-		} else colors = new Float32Array(cnt * 3).fill(1);
 		let indices = null;
 		if (n.isMesh) {
 			const idx = g.index;
@@ -392,7 +433,7 @@ function exportPLY(scene, o) {
 		}
 		base += part.count;
 	}
-	return new Blob([head, body.slice(0, off)], { type: 'application/octet-stream' });
+	return new Blob([head, new Uint8Array(body, 0, off)], { type: 'application/octet-stream' });
 }
 
 function exportSTL(scene) {
@@ -406,6 +447,7 @@ function exportSTL(scene) {
 		meshes.add(m);
 	});
 	if (!meshes.children.length) throw new Error('STL хранит только сетки: в сцене нет мешей');
+	meshes.updateMatrixWorld(true);
 	const data = new STLExporter().parse(meshes, { binary: true });
 	return new Blob([data], { type: 'model/stl' });
 }
@@ -560,7 +602,7 @@ async function exportOBJ(scene, o, baseName) {
 			const a = v + vOff;
 			if (uv && nr) return `${a}/${v + tOff}/${v + nOff}`;
 			if (uv) return `${a}/${v + tOff}`;
-			if (nr) return `${a}${v + nOff}`;
+			if (nr) return `${a}//${v + nOff}`;
 			return `${a}`;
 		};
 		for (const grp of groups) {
@@ -642,8 +684,9 @@ function estimateSpacing(pos, count) {
 	for (let i = 0; i < count; i++) {
 		const k = key(Math.floor(pos[i * 3] / cell), Math.floor(pos[i * 3 + 1] / cell), Math.floor(pos[i * 3 + 2] / cell));
 		const a = grid.get(k);
-		if (a) a.push(i);
-		else grid.set(k, [i]);
+		if (a) {
+			if (a.length < 32) a.push(i);
+		} else grid.set(k, [i]);
 	}
 	const step = Math.max(1, Math.floor(count / 4000));
 	const d = [];
@@ -836,6 +879,7 @@ export async function exportModel(app, o, progress) {
 	await yieldUI();
 	const scene = await buildExportScene(app, opts, progress);
 	const stats = sceneStats(scene);
+	if (o.format === 'obj' && !stats.verts) throw new Error('Для OBJ нужны меши');
 	const textures = collectTextures(scene);
 	progress && progress('Записываю файл', 0.6);
 	await yieldUI();
@@ -893,14 +937,15 @@ export async function exportModel(app, o, progress) {
 
 export function estimateExportSize(app, o) {
 	const st = app.model.stats();
+	const cloud = o.format === 'stl' || o.format === 'usdz' ? 'mesh' : o.cloud;
 	let bytes = 0;
-	if (o.cloud === 'surface') bytes += o.cloudCount * 24;
-	else if (o.cloud === 'vertices') bytes += st.verts * 24;
+	if (cloud === 'surface') bytes += o.cloudCount * 24;
+	else if (cloud === 'vertices') bytes += st.verts * 24;
 	else {
 		const verts = st.verts;
 		bytes += verts * 32 + st.tris * 12 + st.points * 24;
 	}
-	if (o.cloud === 'mesh' || !o.cloud) {
+	if (cloud === 'mesh' || !cloud) {
 		const seen = new Set();
 		for (const m of app.model.materials()) {
 			for (const { texture: t } of materialTextures(m)) {
