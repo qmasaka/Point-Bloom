@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { PointMedia } from './point-media.js';
 import { cloudToPoints } from './pointcloud.js';
 import { downloadBlob } from '../core/util.js';
@@ -29,19 +30,11 @@ export class MediaController {
 		this.obj = null;
 		this.progress = null;
 		this._pendingExtras = new Set();
-		this._last = performance.now();
 		app.bus.on('scene', () => {
 			if (this.obj && !this.present && this.pm.playing && app.ui?.workspace === 'edit') this.pm.pause();
 			this.emit();
 		});
 		app.bus.on('newdoc', () => this._closeDocument());
-		this._tick = (now) => {
-			requestAnimationFrame(this._tick);
-			const dt = Math.min(0.1, (now - this._last) / 1000);
-			this._last = now;
-			this.update(dt);
-		};
-		requestAnimationFrame(this._tick);
 	}
 
 	get cfg() {
@@ -133,7 +126,8 @@ export class MediaController {
 		const eng = this.app.ui?.effectsEngine;
 		if (!eng) return;
 		eng._muteScene = true;
-		setTimeout(() => (eng._muteScene = false), 1500);
+		clearTimeout(this._muteT);
+		this._muteT = setTimeout(() => (eng._muteScene = false), 1500);
 	}
 
 	async load(file) {
@@ -207,7 +201,7 @@ export class MediaController {
 		this.pm.close();
 		this._finishRecording(this.pm);
 		if (!isPrimary) this.lib = this.lib.filter((e) => e !== cur);
-		if (o?.parent) this._releaseCloud(o);
+		if (o) this._releaseCloud(o);
 		const next = this.lib.find((e) => e.pm.ready);
 		if (next) this.pm = next.pm;
 		else this.pm = this.lib[0].pm;
@@ -224,14 +218,20 @@ export class MediaController {
 		const cloud = pm.buildCloud(pm.sample(), c.relief, c.depth);
 		const pts = cloudToPoints(cloud, pm.kind === 'image' ? 'Фото в точках' : pm.kind === 'rec' ? 'Точечный ролик' : 'Видео в точках');
 		pts.userData.media = true;
+		if (pm.kind === 'video' || pm.kind === 'rec') {
+			pts.geometry.attributes.position.setUsage(THREE.DynamicDrawUsage);
+			pts.geometry.attributes.color.setUsage(THREE.DynamicDrawUsage);
+			pts.geometry.attributes.aHide?.setUsage(THREE.DynamicDrawUsage);
+		}
 		this._muteFx();
 		const old = this.obj;
 		this._rebuilding = true;
 		try {
-			if (old?.parent) this._releaseCloud(old);
+			if (old) this._releaseCloud(old);
 			app.model.add(pts, app.viewport.root);
 			this.obj = pts;
 			this._relief = c.depth && c.relief !== 'none';
+			this._hadHide = pm.hidesPoints;
 		} finally {
 			this._rebuilding = false;
 		}
@@ -248,11 +248,18 @@ export class MediaController {
 		const c = this.cfg;
 		const relief = !!c.depth && c.relief !== 'none';
 		const pos = relief || this._relief ? g.attributes.position : null;
-		this.pm.applyTo({ positions: pos?.array, colors: g.attributes.color.array, hide: g.attributes.aHide?.array }, rgb, c.relief, c.depth);
-		if (g.attributes.aHide) g.attributes.aHide.needsUpdate = true;
+		const wantHide = this.pm.hidesPoints;
+		const hideAttr = (wantHide || this._hadHide) ? g.attributes.aHide : null;
+		this.pm.applyTo({ positions: pos?.array, colors: g.attributes.color.array, hide: hideAttr?.array }, rgb, c.relief, c.depth);
+		if (hideAttr) hideAttr.needsUpdate = true;
 		g.attributes.color.needsUpdate = true;
-		if (pos) pos.needsUpdate = true;
+		if (pos) {
+			pos.needsUpdate = true;
+			g.boundingBox = null;
+			g.boundingSphere = null;
+		}
 		this._relief = relief;
+		this._hadHide = wantHide;
 	}
 
 	update(dt) {

@@ -110,7 +110,7 @@ if (set) for (const fn of [...set]) fn(data);
 };
 }
 export const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
-export const yieldUI = () => new Promise((r) => setTimeout(r, 16));
+export const yieldUI = () => new Promise((r) => setTimeout(r, 0));
 export function debounce(fn, ms) {
 let t;
 return (...a) => {

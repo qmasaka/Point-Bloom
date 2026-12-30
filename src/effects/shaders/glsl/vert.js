@@ -1,4 +1,5 @@
 import { common } from './common.js';
+import { generativeColor } from './generative.js';
 
 export const vert = `
 attribute vec3 aOrigin;
@@ -628,14 +629,19 @@ void main() {
 			colM = mix(colM, split, min(uTsplit.x, 1.0));
 		}
 		if (uMrel.x > 0.001) {
+			int hx1 = min(hx + 1, hmax.x);
+			int hy1 = min(hy + 1, hmax.y);
 			vec3 present = histColor(hx, hy, 0.0);
+			vec3 presentRight = histColor(hx1, hy, 0.0);
+			vec3 presentDown = histColor(hx, hy1, 0.0);
 			float energy = 0.0;
 			float energyMax = 0.0;
 			for (int i = 1; i <= 4; i++) {
-				vec3 past = histColor(hx, hy, float(i) * uMrel.w * 0.25);
-				vec3 pastRight = histColor(min(hx + 1, hmax.x), hy, float(i) * uMrel.w * 0.25);
-				vec3 pastDown = histColor(hx, min(hy + 1, hmax.y), float(i) * uMrel.w * 0.25);
-				float d = length(present - past) * 0.5 + length(histColor(min(hx + 1, hmax.x), hy, 0.0) - pastRight) * 0.25 + length(histColor(hx, min(hy + 1, hmax.y), 0.0) - pastDown) * 0.25;
+				float age = float(i) * uMrel.w * 0.25;
+				vec3 past = histColor(hx, hy, age);
+				vec3 pastRight = histColor(hx1, hy, age);
+				vec3 pastDown = histColor(hx, hy1, age);
+				float d = length(present - past) * 0.5 + length(presentRight - pastRight) * 0.25 + length(presentDown - pastDown) * 0.25;
 				energy += d * 0.25;
 				energyMax = max(energyMax, d);
 			}
@@ -706,11 +712,12 @@ void main() {
 		vColor = mix(vColor, hc * uBright * (0.55 + 0.9 * dot(vColor, vec3(0.3, 0.59, 0.11))), uHypP.y * min(uHyp.x, 1.0));
 	}
 
+` + generativeColor + `
 	vColor *= 1.0 - 0.6 * gHypF;
 
 	if (uShade > 0.001 && dot(nrmM, nrmM) > 0.01) {
 		vec3 nv = normalize(normalMatrix * nrmM);
-		float lit = dot(nv, normalize(vec3(-0.45, 0.65, 0.6)));
+		float lit = dot(nv, vec3(-0.4534135, 0.6549305, 0.6045513));
 		float f = 0.18 + 1.05 * pow(clamp(lit * 0.5 + 0.5, 0.0, 1.0), 1.6);
 		f *= nv.z < 0.0 ? mix(1.0, 0.55, clamp(-nv.z * 1.6, 0.0, 1.0)) : 1.0;
 		vColor *= mix(1.0, f, uShade);
@@ -1117,12 +1124,13 @@ void main() {
 			else if (qdet > 0.0) {
 				gl_PointSize = clamp(qside, 1.0, uSplat.z);
 				vSp = vec4(vec3(qd, -qb, qa) * (qside * qside / qdet), min(scb.z, 0.99));
+				vD = spw;
 			}
 		}
 	}
 #endif
 #endif
-	if (gScopeD > 0.97 || dkv > 0.97 || gDrop > 0.5 || gGrow < 0.03 || gHypF > 0.97 || bite > 0.97) {
+	if (gScopeD > 0.97 || dkv > 0.97 || gDrop > 0.5 || gGrow < 0.03 || gHypF > 0.97 || bite > 0.97 || gGenHide > 0.97) {
 		gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 		gl_PointSize = 0.0;
 	}

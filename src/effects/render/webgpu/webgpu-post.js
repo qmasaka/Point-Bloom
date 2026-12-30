@@ -48,9 +48,14 @@ export class WebGPUPost {
 		const D = this.device;
 		const t0 = performance.now();
 		const jobs = [];
+		const modules = new Map();
 		for (const [name, p] of Object.entries(PASSES)) {
 			if (this.pipelines[name]) continue;
-			const module = D.createShaderModule({ code: p.wgsl });
+			let module = modules.get(p.wgsl);
+			if (!module) {
+				module = D.createShaderModule({ code: p.wgsl });
+				modules.set(p.wgsl, module);
+			}
 			const format = name === 'out' || name === 'outSplat' ? this.canvasFormat : RT_FORMAT;
 			const blend = name === 'outSplat' ? SPLAT_OUT_BLEND : undefined;
 			jobs.push(
@@ -212,6 +217,35 @@ export class WebGPUPost {
 		post.rts.sceneB = scene;
 		this.moshHist = true;
 		return moshB.createView();
+	}
+
+	liquidStep(enc, source, values, size) {
+		const [w, h] = size;
+		const key = w + 'x' + h;
+		if (this.liquidKey !== key) {
+			this.liquidKey = key;
+			this.liquidHist = false;
+		}
+		const prev = this.rt('liquidA', w, h);
+		const next = this.rt('liquidB', w, h);
+		this.run(enc, 'liquid', next.createView(), size, { ...values, uRes: size, uHasPrev: this.liquidHist ? 1 : 0 }, { uScene: source, uPrev: prev.createView() });
+		this.rts.liquidA = next;
+		this.rts.liquidB = prev;
+		this.liquidHist = true;
+		return next.createView();
+	}
+
+	liquidOff() {
+		this.liquidHist = false;
+	}
+
+	rasterStep(enc, source, values, size) {
+		const grid = [Math.max(1, Math.ceil(size[0] / values.uCell[0])), Math.max(1, Math.ceil(size[1] / values.uCell[1]))];
+		const cells = this.rt('cells', grid[0], grid[1]);
+		this.run(enc, 'cells', cells.createView(), grid, { uRes: size, uCell: values.uCell }, { uCur: source });
+		const styled = this.rt('raster', size[0], size[1]);
+		this.run(enc, 'raster', styled.createView(), size, { ...values, uRes: size, uGrid: grid }, { uCur: source, uCells: cells.createView() });
+		return styled.createView();
 	}
 
 	moshOff() {

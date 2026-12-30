@@ -6,15 +6,15 @@
 
 | Шейдер | Строк | Назначение |
 |---|---:|---|
-| common | 1372 | общий код: шум, смещения всех эффектов, зоны, руки, физика |
-| vert | 2056 | вершинный шейдер точек (подключает common) |
-| frag | 59 | фрагментный шейдер точек |
-| lineVert | 1459 | вершинный шейдер линий «Связи» |
+| common | 2033 | общий код: шум, смещения всех эффектов, зоны, руки, физика |
+| vert | 3192 | вершинный шейдер точек (подключает common) |
+| frag | 80 | фрагментный шейдер точек |
+| lineVert | 2120 | вершинный шейдер линий «Связи» |
 | lineFrag | 65 | фрагментный шейдер линий «Связи» |
-| scopeVert | 1424 | вершинный шейдер линии «Осциллограф» |
+| scopeVert | 2102 | вершинный шейдер линии «Осциллограф» |
 | scopeFrag | 12 | фрагментный шейдер линии «Осциллограф» |
 
-Значений кадра (uniform) всего: **138**; условий включения эффекта в шейдере: **57**.
+Значений кадра (uniform) всего: **204**; условий включения эффекта в шейдере: **59**.
 
 ## Эффекты
 
@@ -25,9 +25,23 @@
 | Видео | `depth` | Объём по глубине |  |  |  |
 | Видео | `pixelsort` | Пиксельная сортировка |  |  |  |
 | Видео | `frames` | Раскадровка |  |  |  |
+| Видео | `chrono` | Шлейф движения |  |  |  |
 | Видео | `slitscan` | Слит-скан |  |  |  |
+| Видео | `tsplit` | Цветоделение |  |  |  |
+| Видео | `mrelief` | Рельеф движения |  |  |  |
 | Анимация | `trail` | Шлейф |  |  |  |
-| Движение | `curl` | Вихри и течение | 32 | `uCurl.x>0.001` `uCurlP.z>1.5` `uFlow.x>0.001` | `uCurl` `uCurlP` `uFlow` |
+| Анимация | `temporalFabric` | Ткань движения |  |  |  |
+| Генеративные | `attractor` | Аттрактор |  |  |  |
+| Генеративные | `ferro` | Феррожидкость |  |  |  |
+| Генеративные | `slime` | Слизевик |  |  |  |
+| Генеративные | `octree` | Октодерево |  |  |  |
+| Генеративные | `foam` | Пена |  |  |  |
+| Генеративные | `peel` | Серпантин |  |  |  |
+| Генеративные | `rutt` | Рутт-Этра |  |  |  |
+| Генеративные | `arcs` | Разряды |  |  |  |
+| Генеративные | `raster` | Растр |  |  |  |
+| Генеративные | `liquid` | Жидкий след |  |  |  |
+| Движение | `curl` | Вихри и течение | 31 | `uCurl.x>0.001` `uFlow.x>0.001` | `uCurl` `uCurlP` `uFlow` |
 | Движение | `gravity` | Гравитация |  |  |  |
 | Движение | `twist` | Деформация | 23 | `uTwist.x>0.001` | `uTwist` |
 | Движение | `flow` | Течение | 7 | `uFlow.x>0.001` | `uFlow` |
@@ -40,63 +54,74 @@
 | Звук и ритм | `scope` | Осциллограф |  |  |  |
 | Разрушение | `physics` | Распад |  |  |  |
 | Разрушение | `explode` | Разбор на части |  |  |  |
-| Разрушение | `dissolve` | Растворение |  | `uDisP.x>0.5` | `uDisP` |
+| Разрушение | `dissolve` | Растворение |  |  | `uDisP` |
 | Цифровые | `voxel` | Воксели | 26 | `uVoxel.x>0.01` | `uShape` `uVoxel` `uVoxelP` |
-| Цифровые | `glitch` | Глитч | 56 | `uGlitch.x>0.001` `uGlitchP.x>0.5` | `uGlitch` `uGlitchP` |
+| Цифровые | `glitch` | Глитч | 51 | `uGlitch.x>0.001` | `uGlitch` `uGlitchP` |
 | Цифровые | `datamosh` | Датамош |  |  |  |
-| Графика | `vscreen` | Экран |  |  |  |
 | Графика | `shadow` | Тень на стене |  |  |  |
-| Графика | `links` | Связи (скрыт из списка, всегда выключен) |  |  | `uLink` `uLinkW` |
+| Графика | `links` | Связи |  |  | `uLink` `uLinkW` |
 | Графика | `slice` | Срез |  |  |  |
 | Графика | `feedback` | Следы времени |  |  |  |
 | Графика | `echo` | Эхо |  |  |  |
 | Графика | `tracking` | Рамки слежения |  |  |  |
-| Управление | `cursor` | Курсор |  | `uCursor.z>1.5` | `uCursor` |
+| Управление | `cursor` | Курсор |  |  | `uCursor` |
 | Управление | `brush` | Кисть | 7 | `uPaintP.x>0.5` | `uPaintP` |
 | Управление | `camTrack` | Руки (камера) |  |  |  |
 | Эксперименты | `hyper` | Гиперпространство |  |  |  |
+| Эксперименты | `vscreen` | Экран |  |  |  |
+| Эксперименты | `inners` | Внутренности |  |  |  |
+| Эксперименты | `autophagy` | Поглощение |  |  |  |
+| Эксперименты | `reactionSkin` | Узор |  |  |  |
+| Эксперименты | `impossible` | Ракурс |  |  |  |
+| Эксперименты | `causalWounds` | Шрамы |  |  |  |
+| Эксперименты | `phaseInterference` | Фаза |  |  |  |
+| Эксперименты | `recursiveAnatomy` | Фрактал |  |  |  |
 
 ## Все условия включения в шейдере
 
 | Условие | Строк в vert | в line | в scope |
 |---|---:|---:|---:|
+| `uArc.x>0.001` | 45 | 45 | 45 |
+| `uAttr.x>0.001` | 39 | 39 | 39 |
 | `uBlast.x>0.001` | 9 | 9 | 9 |
 | `uBrushParam.x>0.001` | 26 | 13 | 13 |
 | `uCh.x>0.001` | 23 | 22 | 22 |
-| `uCh.y>0.999` | 1 | 1 | 1 |
+| `uChemistry.x>0.001` | 37 |  |  |
 | `uContact.x>0.001` | 10 | 10 | 10 |
-| `uContact.z>6.5` | 4 |  |  |
-| `uCurl.x>0.001` | 25 | 25 | 25 |
-| `uCurlP.z>1.5` |  |  |  |
-| `uCursor.z>1.5` |  |  |  |
+| `uCurl.x>0.001` | 24 | 24 | 24 |
 | `uDepth.x>0.001` | 26 | 1 | 1 |
-| `uDepthP.w>1.5` |  |  |  |
-| `uDisP.x>0.5` |  |  |  |
 | `uDof.x>0.5` | 4 |  |  |
-| `uExp.x>0.001` | 16 | 16 | 16 |
+| `uExp.x>0.001` | 22 | 22 | 22 |
+| `uExperimentSim.x>0.5` | 47 |  |  |
+| `uFerro.x>0.001` | 41 | 41 | 41 |
 | `uFlow.x>0.001` | 7 | 7 | 7 |
-| `uFr.x>0.5` | 100 | 6 | 6 |
-| `uFr3.w>0.0001` | 6 | 6 | 6 |
-| `uFr6.z>0.5` | 12 |  |  |
+| `uFoam.x>0.001` | 73 | 73 | 73 |
+| `uFr.x>0.5` | 132 | 6 | 6 |
+| `uFr8.x>0.5` | 11 |  |  |
+| `uGen.x>0.001` | 18 |  |  |
 | `uGlitch.x>0.001` | 51 | 51 | 51 |
-| `uGlitchP.x>0.5` | 5 | 5 | 5 |
-| `uGrav.x>0.001` | 94 | 94 | 94 |
+| `uGrav.x>0.001` | 93 | 93 | 93 |
 | `uGrowP.z>0.5` | 8 | 7 | 7 |
 | `uHandP.x>0.001` | 33 | 24 | 24 |
 | `uHyp.x>0.001` | 13 | 8 | 8 |
+| `uImpossible.x>0.001` | 44 |  |  |
+| `uJelP.z>0.001` | 12 | 12 | 12 |
 | `uJitter.x>0.001` | 3 | 3 | 3 |
-| `uLinkP.x>1.5` |  | 1 |  |
-| `uLinkP.y>0.5` |  |  |  |
-| `uLinkP.z>0.5` |  | 4 |  |
 | `uLookP2.x>0.001` | 3 |  |  |
 | `uLookP2.y>0.001` | 4 |  |  |
+| `uLookP3.x>0.001` | 4 |  |  |
+| `uLookP4.w>0.001` | 4 |  |  |
 | `uMark.x>3.5` | 5 | 5 | 5 |
-| `uMask.w>0.5` | 1 | 1 | 1 |
 | `uMask.x>0.5` | 18 | 17 | 17 |
+| `uMorphO.w>0.5` | 276 | 276 | 276 |
+| `uMrel.x>0.001` | 37 |  |  |
+| `uOct.x>0.001` | 38 | 38 | 38 |
 | `uPaintP.x>0.5` | 7 |  |  |
-| `uPhysics.x>0.001` | 58 | 58 | 58 |
-| `uPulseP.x>0.5` | 12 | 12 | 12 |
-| `uPulseP.x>1.5` | 5 | 5 | 5 |
+| `uPeel.x>0.001` | 55 | 55 | 55 |
+| `uPhysics.x>0.001` | 104 | 104 | 104 |
+| `uPulse.x>0.001` | 17 | 17 | 17 |
+| `uRecursion.x>0.001` | 40 |  |  |
+| `uRutt.x>0.001` | 35 | 35 | 35 |
 | `uScope.x>0.001` | 22 |  |  |
 | `uScr.x>0.001` | 58 |  |  |
 | `uScrD.x>0.5` | 10 |  |  |
@@ -105,20 +130,18 @@
 | `uShd.w>0.001` | 6 |  |  |
 | `uShockP.x>0.001` | 9 | 9 | 9 |
 | `uShoot.x>0.001` | 105 |  |  |
-| `uShootD.x>0.5` |  |  |  |
 | `uSlice.x>0.001` | 16 |  |  |
-| `uSliceM.x>0.5` | 1 | 1 | 1 |
-| `uSliceM.x>1.5` |  |  |  |
+| `uSlime.x>0.001` | 16 | 16 | 16 |
 | `uSlit.x>0.001` | 26 |  |  |
-| `uSlitP.w>1.5` | 1 |  |  |
-| `uSlitP.y>0.001` | 1 |  |  |
 | `uSort.x>0.001` | 14 |  |  |
 | `uSpec.x>0.001` | 14 | 14 | 14 |
+| `uSplat.x>0.5` | 41 |  |  |
+| `uTsplit.x>0.001` | 27 |  |  |
 | `uTwist.x>0.001` | 23 | 23 | 23 |
 | `uVoxel.x>0.01` | 26 | 26 | 26 |
 | `uWave.x>0.001` | 24 | 24 | 24 |
 
 ## Значения кадра
 
-`uTime`, `uMorph`, `uMorphS`, `uMorphO`, `uMorphD`, `uSettle`, `uFr`, `uFr2`, `uFr3`, `uFr4`, `uFr5`, `uHero`, `uFr6`, `uFr7`, `uHeroTex`, `uFrTex`, `uSize`, `uPR`, `uBeat`, `uColorBy`, `uBright`, `uGlow`, `uAdd`, `uDens`, `uP0`, `uP1`, `uP2`, `uYR`, `uShade`, `uGlyph`, `uAtlas`, `uMouse`, `uMouseOn`, `uSpecTex`, `uCurl`, `uSpec`, `uWave`, `uTwist`, `uPulse`, `uVoxel`, `uJitter`, `uCursor`, `uGlitch`, `uSlice`, `uSliceM`, `uSliceC`, `uMark`, `uMarkC`, `uLink`, `uLinkP`, `uContact`, `uShockP`, `uTrk`, `uImp`, `uShock`, `uMask`, `uMaskA`, `uMaskShow`, `uPhysics`, `uCollapseTime`, `uBrushHits`, `uBrushParam`, `uPaintP`, `uLookP2`, `uDof`, `uHyp`, `uHypP`, `uCh`, `uChA`, `uShoot`, `uShootP`, `uShootD`, `uShootE`, `uShootC`, `uShootS`, `uShootN`, `uShootB`, `uScr`, `uScrP`, `uScrTex`, `uScrD`, `uScrQ`, `uScrDep`, `uScrMTex`, `uScrMN`, `uSlit`, `uSlitP`, `uSlitG`, `uSlitTex`, `uSort`, `uSortP`, `uSortTex`, `uScopeC`, `uScopeW`, `uScopeLB`, `uDepth`, `uDepthP`, `uDepthQ`, `uFlat`, `uScope`, `uScopeP`, `uScopeQ`, `uShape`, `uCurlP`, `uSpecP`, `uWaveP`, `uWaveSrc`, `uPulseP`, `uVoxelP`, `uGlitchP`, `uBlast`, `uFlow`, `uDisP`, `uSolid`, `uAtt`, `uHand`, `uHandP`, `uGrav`, `uGravT`, `uPhysP`, `uAsm`, `uDis`, `uDisT`, `uAnimN`, `uCen`, `uExp`, `uExpP`, `uPieceTex`, `uGrow`, `uGrowP`, `uGrowSeed`, `uJel`, `uJelO`, `uJelP`, `uDisQ`, `uGravP`, `uRes`, `uLinkW`
+`uExperimentField`, `uExperimentShapes`, `uExperimentShapeInfo`, `uExperimentSim`, `uChemistry`, `uLive`, `uHist`, `uTsplit`, `uTsplit2`, `uMrel`, `uMrel2`, `uMrel3`, `uChemistryB`, `uExperimentTint`, `uImpossibleMix`, `uExperimentView`, `uImpossible`, `uRecursion`, `uImpossibleStyle`, `uRecursionStyle`, `uRecursionLook`, `uTime`, `uMorph`, `uMorphS`, `uMorphO`, `uMorphD`, `uSettle`, `uFr`, `uFr2`, `uFr3`, `uFr4`, `uFr5`, `uHero`, `uFr6`, `uFr7`, `uFr8`, `uFr9`, `uFrE`, `uHeroTex`, `uFrTex`, `uSize`, `uPR`, `uBeat`, `uColorBy`, `uBright`, `uGlow`, `uAdd`, `uDens`, `uP0`, `uP1`, `uP2`, `uYR`, `uShade`, `uGlyph`, `uAtlas`, `uMouse`, `uMouseOn`, `uSpecTex`, `uCurl`, `uSpec`, `uWave`, `uTwist`, `uPulse`, `uVoxel`, `uJitter`, `uCursor`, `uGlitch`, `uSlice`, `uSliceM`, `uSliceC`, `uMark`, `uMarkC`, `uLink`, `uLinkP`, `uContact`, `uShockP`, `uTrk`, `uImp`, `uShock`, `uMask`, `uMaskA`, `uMaskShow`, `uPhysics`, `uCollapseTime`, `uCrumble`, `uCrumbleT`, `uBrushHits`, `uBrushParam`, `uPaintP`, `uLookP2`, `uLookP3`, `uLookP4`, `uLookP5`, `uDof`, `uHyp`, `uHypP`, `uCh`, `uChA`, `uShoot`, `uShootP`, `uShootD`, `uShootE`, `uShootC`, `uShootS`, `uShootN`, `uShootB`, `uScr`, `uScrP`, `uScrTex`, `uScrD`, `uScrQ`, `uScrDep`, `uScrMTex`, `uScrMN`, `uSlit`, `uSlitP`, `uSlitG`, `uSlitTex`, `uSort`, `uSortP`, `uSortTex`, `uGen`, `uGenT`, `uGenU`, `uAttr`, `uAttrP`, `uAttrQ`, `uFerro`, `uFerroP`, `uFerroQ`, `uFerroM`, `uFerroN`, `uSlime`, `uSlimeP`, `uSlimeQ`, `uSlimeG`, `uSlimeD`, `uSlimeTex`, `uOct`, `uOctP`, `uOctQ`, `uFoam`, `uFoamP`, `uFoamQ`, `uPeel`, `uPeelP`, `uPeelQ`, `uRutt`, `uRuttP`, `uRuttQ`, `uArc`, `uArcP`, `uArcQ`, `uArcA`, `uArcB`, `uSplat`, `uSplatTex`, `uPx`, `uScopeC`, `uScopeW`, `uScopeLB`, `uDepth`, `uDepthP`, `uDepthQ`, `uFlat`, `uScope`, `uScopeP`, `uScopeQ`, `uShape`, `uCurlP`, `uSpecP`, `uWaveP`, `uWaveSrc`, `uPulseP`, `uVoxelP`, `uGlitchP`, `uBlast`, `uFlow`, `uDisP`, `uSolid`, `uAtt`, `uHand`, `uHandP`, `uGrav`, `uGravT`, `uPhysP`, `uAsm`, `uDis`, `uDisT`, `uAnimN`, `uCen`, `uExp`, `uExpP`, `uPieceTex`, `uGrow`, `uGrowP`, `uGrowSeed`, `uJel`, `uJelO`, `uJelP`, `uDisQ`, `uGravP`, `uRes`, `uLinkW`
 

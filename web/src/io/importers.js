@@ -129,25 +129,32 @@ m.addHandler(/\.tga$/i, new TGALoader(m));
 return m;
 }
 function waitManager(manager, ms = 20000) {
-return new Promise((resolve) => {
 let started = false;
-let done = false;
+let finished = false;
+let idleTimer = 0;
+let maxTimer = 0;
+let resolveFn = null;
 const finish = () => {
-if (!done) {
-done = true;
-resolve();
-}
+if (finished) return;
+finished = true;
+clearTimeout(idleTimer);
+clearTimeout(maxTimer);
+if (resolveFn) resolveFn();
 };
+const promise = new Promise((resolve) => {
+resolveFn = resolve;
 manager.onStart = () => {
 started = true;
+clearTimeout(idleTimer);
 };
 manager.onLoad = finish;
 manager.onError = () => {};
-setTimeout(() => {
-if (!started) finish();
-}, 60);
-setTimeout(finish, ms);
+maxTimer = setTimeout(finish, ms);
 });
+promise.arm = () => {
+if (!started && !finished) idleTimer = setTimeout(() => { if (!started) finish(); }, 60);
+};
+return promise;
 }
 async function readTextSmart(file) {
 const buf = await file.arrayBuffer();
@@ -173,20 +180,25 @@ if (mtls.length === 1) mtlFile = mtls[0];
 }
 if (mtlFile) {
 const creator = new MTLLoader().parse(await readTextSmart(mtlFile), '');
+const absent = new Set();
 creator.loadTexture = (url) => {
-const tex = new THREE.Texture();
 const f = res.find(url, mtlFile);
-if (f && isImageFile(f)) {
+const tex = new THREE.Texture();
+if (!f || !isImageFile(f)) {
+ctx.missing.add(baseName(url));
+absent.add(tex);
+return tex;
+}
 res.usedImages.add(f);
 ctx.pending.push(
 fillTextureFromFile(tex, f).catch((e) => ctx.warnings.push(`Текстура «${baseName(url)}»: ${e.message}`))
 );
-} else {
-ctx.missing.add(baseName(url));
-}
 return tex;
 };
 creator.preload();
+for (const m of Object.values(creator.materials)) {
+for (const [slot, value] of Object.entries(m)) if (absent.has(value)) m[slot] = null;
+}
 materials = creator;
 } else if (wanted.length) {
 ctx.warnings.push(`Файл материалов «${wanted[0]}» не найден. Перетащите .mtl и текстуры вместе с моделью.`);
@@ -203,6 +215,7 @@ const ext = extOf(file.name);
 const data = ext === 'glb' ? await file.arrayBuffer() : await file.text();
 const wait = waitManager(manager);
 const gltf = await new Promise((resolve, reject) => loader.parse(data, '', resolve, (e) => reject(e && e.message ? e : new Error(String(e)))));
+wait.arm();
 await wait;
 gltf.scene.userData.clips = gltf.animations || [];
 return gltf.scene;
@@ -211,6 +224,7 @@ async function loadFBX(file, res, ctx) {
 const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new FBXLoader(manager).parse(await file.arrayBuffer(), '');
+wait.arm();
 await wait;
 obj.userData.clips = obj.animations || [];
 return obj;
@@ -219,6 +233,7 @@ async function loadDAE(file, res, ctx) {
 const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const dae = new ColladaLoader(manager).parse(await file.text(), '');
+wait.arm();
 await wait;
 return dae.scene;
 }
@@ -226,6 +241,7 @@ async function load3DS(file, res, ctx) {
 const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new TDSLoader(manager).parse(await file.arrayBuffer(), '');
+wait.arm();
 await wait;
 return obj;
 }
@@ -233,6 +249,7 @@ async function load3MF(file, res, ctx) {
 const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager);
 const obj = new ThreeMFLoader(manager).parse(await file.arrayBuffer());
+wait.arm();
 await wait;
 return obj;
 }
@@ -244,6 +261,7 @@ async function loadUSDZ(file, res, ctx) {
 const manager = makeManager(res, ctx, file);
 const wait = waitManager(manager, 8000);
 const obj = new USDZLoader(manager).parse(await file.arrayBuffer());
+wait.arm();
 await wait;
 return obj;
 }

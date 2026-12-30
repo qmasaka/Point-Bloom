@@ -80,7 +80,7 @@ void main() {
 
 		if (r2 > 0.25) discard;
 		vec3 n = vec3(c.x * 2.0, -c.y * 2.0, sqrt(max(0.0, 1.0 - 4.0 * r2)));
-		float l = max(dot(n, normalize(vec3(-0.4, 0.6, 0.7))), 0.0);
+		float l = max(dot(n, vec3(-0.3980149, 0.5970223, 0.6965260)), 0.0);
 		col *= 0.4 + 0.75 * l;
 	} else if (uShape < 3.5) {
 		if (r2 > 0.25 || r2 < 0.085) discard;
@@ -132,11 +132,11 @@ constructor(app) {
 this.app = app;
 this.orig = new WeakMap();
 this.overlays = new WeakMap();
-this.checker = makeUVChecker();
+this.checker = null;
 this.mats = {
 solid: new THREE.MeshStandardMaterial({ color: 0xc8ccd3, roughness: 0.8, metalness: 0, side: THREE.DoubleSide }),
 normals: new THREE.MeshNormalMaterial({ side: THREE.DoubleSide }),
-uv: new THREE.MeshStandardMaterial({ map: this.checker, roughness: 0.85, metalness: 0, side: THREE.DoubleSide }),
+uv: new THREE.MeshStandardMaterial({ roughness: 0.85, metalness: 0, side: THREE.DoubleSide }),
 wire: new THREE.MeshBasicMaterial({ color: 0xb4bcc9, wireframe: true, toneMapped: false }),
 };
 const off = { polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 };
@@ -175,11 +175,23 @@ obj.layers.set(LAYER.MESH);
 obj.layers.enable(LAYER.POINTS);
 }
 }
+_disposePointsOverlay(pts) {
+if (!pts?.geometry) return;
+const g = pts.geometry;
+for (const k of ['position', 'normal', 'uv', 'skinIndex', 'skinWeight']) delete g.attributes[k];
+g.dispose();
+}
+_ensureChecker() {
+if (this.checker) return;
+this.checker = makeUVChecker();
+this.mats.uv.map = this.checker;
+this.mats.uv.needsUpdate = true;
+}
 detach(obj) {
 const ov = this.overlays.get(obj);
 if (ov) {
 for (const k of ['wire', 'faceF', 'faceB', 'points']) if (ov[k]) obj.remove(ov[k]);
-if (ov.points) ov.points.geometry.dispose();
+if (ov.points) this._disposePointsOverlay(ov.points);
 this.overlays.delete(obj);
 }
 this.orig.delete(obj);
@@ -213,6 +225,7 @@ if (s.overlays.faces) cam.layers.enable(LAYER.FACES);
 apply() {
 const s = this.app.settings;
 const mode = this.mode;
+if (mode === 'uv') this._ensureChecker();
 const light = (BACKGROUNDS[s.render.bg] || BACKGROUNDS.dark).light;
 this.mats.wire.color.set(light ? 0x2c303a : 0xb4bcc9);
 this.wireOverlay.color.set(light ? 0x000000 : 0xffffff);
@@ -298,6 +311,9 @@ this.overlays.set(mesh, ov);
 if (need.wire) {
 if (!ov.wire) ov.wire = make('wire', mesh.geometry, this.wireOverlay, LAYER.WIRE);
 else if (ov.wire.geometry !== mesh.geometry) ov.wire.geometry = mesh.geometry;
+} else if (ov.wire) {
+mesh.remove(ov.wire);
+ov.wire = null;
 }
 if (need.faces) {
 if (!ov.faceF) {
@@ -306,15 +322,26 @@ ov.faceB = make('faceB', mesh.geometry, this.faceBack, LAYER.FACES);
 } else if (ov.faceF.geometry !== mesh.geometry) {
 ov.faceF.geometry = ov.faceB.geometry = mesh.geometry;
 }
+} else if (ov.faceF) {
+mesh.remove(ov.faceF);
+mesh.remove(ov.faceB);
+ov.faceF = ov.faceB = null;
 }
 if (need.points) this.syncPoints(mesh, ov);
+else if (ov.points) {
+this._disposePointsOverlay(ov.points);
+mesh.remove(ov.points);
+ov.points = null;
+ov.sig = null;
+ov.geometryRef = null;
+}
 }
 syncPoints(mesh, ov) {
 const mats = this.orig.get(mesh);
 const sig = colorSignature(mesh, mats);
 if (ov.points && ov.sig === sig && ov.geometryRef === mesh.geometry) return;
 if (ov.points) {
-ov.points.geometry.dispose();
+this._disposePointsOverlay(ov.points);
 mesh.remove(ov.points);
 ov.points = null;
 }
@@ -350,7 +377,10 @@ u.uCur.value = nav.distance;
 u.uPR.value = this.app.viewport.renderer.getPixelRatio();
 u.uMode.value = COLOR_MODE[s.color] ?? 0;
 u.uShape.value = Math.max(0, POINT_SHAPES.indexOf(s.shape));
+if (this._solidCol !== s.solidColor) {
+this._solidCol = s.solidColor;
 u.uColor.value.set(s.solidColor);
+}
 const box = this.app.viewport.sceneBox;
 if (box && !box.isEmpty()) u.uYRange.value.set(box.min.y, box.max.y);
 }

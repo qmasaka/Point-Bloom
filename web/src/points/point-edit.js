@@ -128,6 +128,8 @@ const r = screenRect(vp.canvas);
 const W = r.width;
 const H = r.height;
 const pos = o.geometry.attributes.position;
+const hideAttr = o.geometry.attributes.aHide;
+const hide = hideAttr ? hideAttr.array : null;
 const n = pos.count;
 const a = pos.array;
 const pool = this._projPool || (this._projPool = { cap: 0 });
@@ -153,6 +155,7 @@ grid.fill(Infinity, 0, gw * gh);
 let dmin = Infinity;
 let dmax = -Infinity;
 for (let i = 0; i < n; i++) {
+if (hide && hide[i] > 0.5) continue;
 const x = a[i * 3], y = a[i * 3 + 1], z = a[i * 3 + 2];
 const w = e[3] * x + e[7] * y + e[11] * z + e[15];
 if (w <= 1e-6) continue;
@@ -200,14 +203,16 @@ return this._cursor?.currentCSSZoom || parseFloat(document.documentElement.style
 _move(e) {
 if (!this.active) return;
 const r = screenRect(this.app.viewport.canvas);
+const vpEl = document.getElementById('viewport');
+const vpR = vpEl ? screenRect(vpEl) : r;
 const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
 const scale = this._scale();
 if (this.tool === 'brush' && this.obj && !e.altKey) {
 const d = this.radius * 2;
 const s = this._cursor.style;
 s.width = s.height = d + 'px';
-s.left = (e.clientX - this._vpLeft()) / scale - d / 2 + 'px';
-s.top = (e.clientY - this._vpTop()) / scale - d / 2 + 'px';
+s.left = (e.clientX - vpR.left) / scale - d / 2 + 'px';
+s.top = (e.clientY - vpR.top) / scale - d / 2 + 'px';
 this._cursor.hidden = !inside;
 } else this._cursor.hidden = true;
 const d = this._drag;
@@ -220,8 +225,8 @@ this._lassoDraw(d.path, d.remove);
 } else {
 const s = this._rect.style;
 const l = Math.min(d.x0, e.clientX), t = Math.min(d.y0, e.clientY);
-s.left = (l - this._vpLeft()) / scale + 'px';
-s.top = (t - this._vpTop()) / scale + 'px';
+s.left = (l - vpR.left) / scale + 'px';
+s.top = (t - vpR.top) / scale + 'px';
 s.width = Math.abs(e.clientX - d.x0) / scale + 'px';
 s.height = Math.abs(e.clientY - d.y0) / scale + 'px';
 this._rect.hidden = false;
@@ -252,11 +257,13 @@ const xi = path[i][0], yi = path[i][1], xj = path[j][0], yj = path[j][1];
 if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
 }
 return inside;
-}, d.remove);
+}, d.remove, [x0, y0, x1, y1]);
 }
 } else if (this.tool === 'rect') {
 this._rect.hidden = true;
-this._apply((x, y) => x >= Math.min(d.x0, e.clientX) && x <= Math.max(d.x0, e.clientX) && y >= Math.min(d.y0, e.clientY) && y <= Math.max(d.y0, e.clientY), d.remove);
+const rx0 = Math.min(d.x0, e.clientX), rx1 = Math.max(d.x0, e.clientX);
+const ry0 = Math.min(d.y0, e.clientY), ry1 = Math.max(d.y0, e.clientY);
+this._apply((x, y) => x >= rx0 && x <= rx1 && y >= ry0 && y <= ry1, d.remove, [rx0, ry0, rx1, ry1]);
 }
 }
 _lassoDraw(path, remove) {

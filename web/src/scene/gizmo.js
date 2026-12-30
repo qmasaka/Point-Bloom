@@ -17,19 +17,21 @@ this.hover = null;
 this.dragging = null;
 this.items = [];
 this.qInv = new THREE.Quaternion();
+this._lastQ = new THREE.Quaternion(NaN, 0, 0, 0);
+this._v = new THREE.Vector3();
 this.resize();
 canvas.addEventListener('pointermove', (e) => this.onMove(e));
 canvas.addEventListener('pointerleave', () => {
 if (!this.dragging) {
 this.hover = null;
-this.draw();
+this.draw(true);
 }
 });
 canvas.addEventListener('pointerdown', (e) => this.onDown(e));
 canvas.addEventListener('pointerup', (e) => this.onUp(e));
 canvas.addEventListener('pointercancel', (e) => this.onUp(e));
 canvas.addEventListener('wheel', (e) => e.preventDefault(), { passive: false });
-app.bus.on('camera', () => this.draw());
+app.bus.on('camera', () => this.draw(false));
 }
 resize() {
 const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -38,19 +40,27 @@ this.canvas.height = this.size * dpr;
 this.canvas.style.width = this.size + 'px';
 this.canvas.style.height = this.size + 'px';
 this.dpr = dpr;
-this.draw();
+this.draw(true);
 }
 project() {
 const q = this.app.nav.q;
 this.qInv.copy(q).invert();
 const R = this.size * 0.34;
 const c = this.size / 2;
+const v = this._v;
 this.items = AXES.map((a) => {
-const v = new THREE.Vector3(...a.v).applyQuaternion(this.qInv);
+v.set(a.v[0], a.v[1], a.v[2]).applyQuaternion(this.qInv);
 return { ...a, x: c + v.x * R, y: c - v.y * R, z: v.z, positive: a.id[0] === '+' };
 }).sort((a, b) => a.z - b.z);
 }
-draw() {
+draw(force = true) {
+const q = this.app.nav.q;
+if (!force) {
+if (this.canvas.offsetParent === null) return;
+const l = this._lastQ;
+if (Math.abs(q.x - l.x) + Math.abs(q.y - l.y) + Math.abs(q.z - l.z) + Math.abs(q.w - l.w) < 1e-5) return;
+}
+this._lastQ.copy(q);
 const ctx = this.canvas.getContext('2d');
 const dpr = this.dpr;
 ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

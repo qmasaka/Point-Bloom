@@ -69,6 +69,9 @@ app.display.updateUniforms(cam, { width: 1280, height: 720 }, app.nav);
 const px = new Uint8Array(4);
 const sync = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 const old = r.getRenderTarget();
+let msFrame = 1;
+let base = 0;
+try {
 r.setRenderTarget(rt);
 r.render(scene, cam);
 sync();
@@ -78,17 +81,19 @@ for (let i = 0; i < frames; i++) {
 r.render(scene, cam);
 sync();
 }
-const msFrame = (performance.now() - t0) / frames;
+msFrame = (performance.now() - t0) / frames;
 scene.remove(pts);
 const tb = performance.now();
 for (let i = 0; i < frames; i++) {
 r.render(scene, cam);
 sync();
 }
-const base = (performance.now() - tb) / frames;
+base = (performance.now() - tb) / frames;
+} finally {
 r.setRenderTarget(old);
 rt.dispose();
 g.dispose();
+}
 const ptsPerMs = N / Math.max(0.2, msFrame - base * 0.8);
 onProgress && onProgress('Измеряю процессор', 0.6);
 await yieldUI();
@@ -99,6 +104,7 @@ const sample = 150000;
 await sampleSurface([{ mesh: ico, mats: ico.material }], sample, { seed: 1 });
 const cpuPtsPerSec = (sample / Math.max(1, performance.now() - tc)) * 1000;
 ico.geometry.dispose();
+ico.material.dispose();
 const cap = memoryCap(info);
 const budget60 = Math.max(0, 14 - base) * ptsPerMs * 0.7;
 const budget15 = Math.max(0, 60 - base) * ptsPerMs * 0.7;

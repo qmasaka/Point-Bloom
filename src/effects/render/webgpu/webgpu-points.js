@@ -108,6 +108,7 @@ export class WebGPUPoints {
 		this.experimentField = this._tex2d(1, 1, 'rgba32float');
 		this.experimentShapes = this._tex2d(1, 1, 'rgba32float');
 		this.splatTex = this._tex2d(1, 1, 'rgba32float');
+		this.slimeTex = this._tex2d(1, 1, 'rgba32float');
 		D.queue.writeTexture({ texture: this.scrTex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
 
 		const C = GPUShaderStage.COMPUTE;
@@ -161,6 +162,7 @@ export class WebGPUPoints {
 			t(22, 'unfilterable-float'),
 			t(23, 'unfilterable-float'),
 			t(24, 'unfilterable-float'),
+			t(25, 'unfilterable-float'),
 		];
 	}
 
@@ -179,6 +181,7 @@ export class WebGPUPoints {
 			{ binding: 22, resource: this.experimentField.createView() },
 			{ binding: 23, resource: this.experimentShapes.createView() },
 			{ binding: 24, resource: this.splatTex.createView() },
+			{ binding: 25, resource: this.slimeTex.createView() },
 		];
 	}
 
@@ -650,7 +653,7 @@ export class WebGPUPoints {
 		for (const L of Object.values(this.layers)) for (const b of Object.values(L.bufs)) b.destroy();
 		this.layers = {};
 		for (const it of this.insts) it.buf.destroy();
-		for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex]) t.destroy();
+		for (const t of [this.specTex, this.pieceTex, this.frTex, this.heroTex, this.atlasTex, this.scrTex, this.scrDep, this.scrMTex, this.slitTex, this.sortTex, this.experimentField, this.experimentShapes, this.splatTex, this.slimeTex]) t.destroy();
 		this.dummyBuf.destroy();
 		this.pick?.buf?.destroy();
 		this.depth?.destroy();

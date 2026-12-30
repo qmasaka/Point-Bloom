@@ -42,7 +42,7 @@ export const MATERIAL_LAYERS = [
 		sound: false, noAmount: true, max: 1, def: { on: false, amount: 1, mode: 'ribbons', history: 1.8, density: 0.52 },
 		extras: [
 			{ key: 'mode', label: 'Рисунок', type: 'seg', options: [['threads', 'Нити'], ['ribbons', 'Ленты'], ['membrane', 'Полотно']] },
-			{ key: 'history', label: 'История', min: 0.25, max: 4, step: 0.05, noNorm: true, unit: 'с' },
+			{ key: 'history', label: 'История', min: 0.25, max: 4, step: 0.05, noNorm: true, unit: ' с' },
 			{ key: 'density', label: 'Плотность', min: 0, max: 1, step: 0.01 },
 		],
 	},

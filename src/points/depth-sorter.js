@@ -16,11 +16,10 @@ function makeSorter() {
 			const a = row[0];
 			const b = row[1];
 			const c = row[2];
-			const w = row[3];
 			let lo = Infinity;
 			let hi = -Infinity;
 			for (let i = 0; i < n; i++) {
-				const z = Math.fround(a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2] + w);
+				const z = a * centers[i * 3] + b * centers[i * 3 + 1] + c * centers[i * 3 + 2];
 				depth[i] = z;
 				if (z < lo) lo = z;
 				if (z > hi) hi = z;
@@ -69,21 +68,37 @@ export class DepthSorter {
 		this.Type = Type;
 		this.worker = startSortWorker();
 		this.local = this.worker ? null : makeSorter();
-		if (this.worker) this.worker.onmessage = (e) => this._done(e.data);
+		if (this.worker) {
+			this.worker.onmessage = (e) => this._done(e.data);
+			this.worker.onerror = () => {
+				try {
+					this.worker?.terminate();
+				} catch (e) {
+				}
+				this.worker = null;
+				this.local = makeSorter();
+				if (this._centers) this.local.load(this._centers);
+				this.inflight = 0;
+				this.wanted ||= this._sent;
+				this._send();
+			};
+		}
 		this.count = 0;
 		this.id = 0;
-		this.pending = false;
+		this.inflight = 0;
 		this.wanted = null;
 		this.lastRow = null;
 		this.spare = null;
+		this._centers = null;
 	}
 
 	load(centers) {
+		this._centers = new Float32Array(centers);
 		const copy = new Float32Array(centers);
 		this.count = copy.length / 3;
 		this.id++;
-		this.pending = false;
 		this.wanted = null;
+		this._sent = null;
 		this.lastRow = null;
 		this.lastLimit = 0;
 		this.spare = null;
@@ -94,11 +109,11 @@ export class DepthSorter {
 	want(row, limit = this.count) {
 		if (!this.count) return;
 		limit = Math.max(1, Math.min(this.count, Math.round(limit)));
-		const len = Math.hypot(row[0], row[1], row[2]) || 1;
-		const unit = [row[0] / len, row[1] / len, row[2] / len, row[3] / len];
+		const len = Math.sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]) || 1;
+		const ux = row[0] / len, uy = row[1] / len, uz = row[2] / len;
 		const last = this.lastRow;
-		if (limit === this.lastLimit && last && unit[0] * last[0] + unit[1] * last[1] + unit[2] * last[2] > 0.99995 && Math.abs(unit[3] - last[3]) < 1e-3 * (1 + Math.abs(last[3]))) return;
-		this.wanted = { row, unit, limit };
+		if (limit === this.lastLimit && last && ux * last[0] + uy * last[1] + uz * last[2] > 0.99995) return;
+		this.wanted = { row, unit: [ux, uy, uz], limit };
 		this._send();
 	}
 
@@ -107,8 +122,9 @@ export class DepthSorter {
 	}
 
 	_send() {
-		if (!this.wanted || this.pending) return;
+		if (!this.wanted || this.inflight > 0) return;
 		const { row, unit, limit } = this.wanted;
+		this._sent = this.wanted;
 		this.wanted = null;
 		this.lastRow = unit;
 		this.lastLimit = limit;
@@ -118,14 +134,14 @@ export class DepthSorter {
 			this.onSorted(this.local.sort(row, out, limit), limit);
 			return;
 		}
-		this.pending = true;
+		this.inflight++;
 		const out = this.spare;
 		this.spare = null;
 		this.worker.postMessage({ id: this.id, n: this.count, row, out, type: this.Type.name, limit }, out ? [out.buffer] : []);
 	}
 
 	_done(d) {
-		this.pending = false;
+		this.inflight = Math.max(0, this.inflight - 1);
 		if (d.id === this.id && d.out.length === this.count) this.onSorted(d.out, d.limit);
 		this._send();
 	}

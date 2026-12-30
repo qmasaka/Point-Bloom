@@ -515,6 +515,7 @@ showTab(name) {
 if (this.workspace === 'fx') return;
 $$('.tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === name)));
 for (const [k, el] of Object.entries(this.tabs)) el.hidden = k !== name;
+if (name === 'scene') this.scenePanel.refresh();
 if (name === 'material') this.materialPanel.refresh();
 const ws = $('.workspace');
 if (ws.classList.contains('sidebar-hidden')) this.toggleSidebar(false);
@@ -560,6 +561,7 @@ this.updateStatus();
 }, 700);
 for (const el of Object.values(this.tabs)) el.hidden = true;
 fxPanel.hidden = false;
+this.effectsPanel.sync();
 if ($('.workspace').classList.contains('sidebar-hidden') && !window.matchMedia('(max-width: 900px)').matches) this.toggleSidebar(false);
 } else {
 this.workspace = 'edit';
@@ -567,6 +569,7 @@ this.refreshHistory();
 this.updateStatus();
 this.effectsEngine.exit();
 fxPanel.hidden = true;
+this.effectsPanel.sync();
 this.showTab(this.prevTab || 'scene');
 }
 $$('#modeSwitch [data-ws]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.ws === this.workspace)));
@@ -592,6 +595,7 @@ document.documentElement.style.setProperty('--sidebar-w', `${w}px`);
 let isResizing = false;
 let startX = 0;
 let startW = 0;
+let resizeRaf = 0;
 const onPointerDown = (e) => {
 if (e.button !== 0) return;
 isResizing = true;
@@ -613,11 +617,20 @@ const minW = SIDEBAR_MIN;
 const maxW = Math.max(minW, Math.min(420, Math.floor((window.innerWidth / z) * 0.38)));
 newW = Math.max(minW, Math.min(maxW, newW));
 document.documentElement.style.setProperty('--sidebar-w', `${newW}px`);
+if (!resizeRaf) {
+resizeRaf = requestAnimationFrame(() => {
+resizeRaf = 0;
 this.app.viewport.resize();
+});
+}
 };
 const onPointerUp = (e) => {
 if (!isResizing) return;
 isResizing = false;
+if (resizeRaf) {
+cancelAnimationFrame(resizeRaf);
+resizeRaf = 0;
+}
 ws.classList.remove('is-resizing');
 document.body.style.cursor = '';
 try {
@@ -662,7 +675,6 @@ html = `Режим: ${names[tool]}. Тяните стрелки на модел�
 $('#statusHint').innerHTML = html;
 }
 updateStatus() {
-const st = this.app.model.stats();
 const el = $('#statusStats');
 const parts = [];
 if (this.workspace === 'fx') {
@@ -674,6 +686,7 @@ parts.push(`Эффектов включено <b>${on}</b>`);
 el.innerHTML = parts.map((p) => `<span>${p}</span>`).join('');
 return;
 }
+const st = this.app.model.stats();
 if (st.verts) parts.push(`Вершин <b>${formatInt(st.verts)}</b>`, `Треугольников <b>${formatInt(st.tris)}</b>`);
 if (st.points) parts.push(`Точек <b>${formatInt(st.points)}</b>`);
 parts.push(`Материалов <b>${st.materials}</b>`, `Текстур <b>${st.textures}</b>`);
@@ -711,15 +724,21 @@ this.updateStatus();
 buildTooltips() {
 const tip = $('#tooltip');
 let timer = null;
+let tipRaf = 0;
 let current = null;
 const hide = () => {
 clearTimeout(timer);
 timer = null;
+if (tipRaf) {
+cancelAnimationFrame(tipRaf);
+tipRaf = 0;
+}
 current = null;
 tip.classList.remove('is-on');
 tip.hidden = true;
 };
 const cutLabel = (target) => {
+if (!target || target === document.body || target.tagName === 'CANVAS') return null;
 const label = target.closest(CUT_LABELS) || target.closest('.field-cap, .seg-btn, .btn, .slot-info')?.querySelector(CUT_LABELS);
 return label && label.scrollWidth > label.clientWidth + 1 ? label : null;
 };
@@ -763,7 +782,10 @@ x = Math.round(Math.max(EDGE, Math.min(window.innerWidth / z - tw - EDGE, x)));
 y = Math.round(Math.max(EDGE, y));
 tip.style.left = x + 'px';
 tip.style.top = y + 'px';
-requestAnimationFrame(() => tip.classList.add('is-on'));
+tipRaf = requestAnimationFrame(() => {
+tipRaf = 0;
+if (!tip.hidden) tip.classList.add('is-on');
+});
 };
 document.addEventListener('pointerover', (e) => {
 if (!e.target.closest) return;
@@ -1111,33 +1133,25 @@ revealObjects(objs) {
 if (!objs.length || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 const vp = this.app.viewport;
 const saved = new Map();
-const mats = () => {
-const list = [];
+const matList = [];
+const seenMat = new Set();
 for (const o of objs) {
 o.traverse((n) => {
 if (!(n.isMesh || n.isPoints || n.isLine) || n.userData.helper) return;
-for (const m of Array.isArray(n.material) ? n.material : [n.material]) if (m) list.push(m);
+for (const m of Array.isArray(n.material) ? n.material : [n.material]) {
+if (m && !seenMat.has(m)) {
+seenMat.add(m);
+matList.push(m);
+saved.set(m, m.userData._fade || { opacity: m.opacity, transparent: m.transparent, depthWrite: m.depthWrite });
+}
+}
 });
 }
-return list;
-};
 const startScale = new Map(objs.map((o) => [o, o.scale.clone()]));
 const t0 = performance.now();
 const dur = 620;
 const ease = (t) => 1 - Math.pow(1 - t, 3);
-const step = (now) => {
-const t = Math.min(1, (now - t0) / dur);
-const e = ease(t);
-for (const m of mats()) {
-if (!saved.has(m)) saved.set(m, m.userData._fade || { opacity: m.opacity, transparent: m.transparent, depthWrite: m.depthWrite });
-const o = saved.get(m);
-m.transparent = true;
-m.depthWrite = t >= 1 ? o.depthWrite : false;
-m.opacity = o.opacity * e;
-m.needsUpdate = t === 0 || t >= 1;
-}
-for (const [o, s0] of startScale) o.scale.copy(s0).multiplyScalar(0.94 + 0.06 * e);
-if (t >= 1) {
+const restore = () => {
 for (const [m, o] of saved) {
 m.opacity = o.opacity;
 m.transparent = o.transparent;
@@ -1145,6 +1159,28 @@ m.depthWrite = o.depthWrite;
 m.needsUpdate = true;
 delete m.userData._fade;
 }
+for (const [o, s0] of startScale) o.scale.copy(s0);
+};
+let firstFrame = true;
+const step = (now) => {
+if (!objs.some((o) => o.parent)) {
+restore();
+return;
+}
+const t = Math.max(0, Math.min(1, (now - t0) / dur));
+const e = ease(t);
+for (let i = 0; i < matList.length; i++) {
+const m = matList[i];
+const o = saved.get(m);
+m.transparent = true;
+m.depthWrite = t >= 1 ? o.depthWrite : false;
+m.opacity = o.opacity * e;
+if (firstFrame || t >= 1) m.needsUpdate = true;
+}
+firstFrame = false;
+for (const [o, s0] of startScale) o.scale.copy(s0).multiplyScalar(0.94 + 0.06 * e);
+if (t >= 1) {
+restore();
 this.materialPanel.refresh();
 }
 vp.invalidate();
@@ -1165,7 +1201,7 @@ const st = app.model.stats(true, r.objects);
 this.toast(st.tris ? `Загружено: ${r.models.join(', ')}. Треугольников: ${formatInt(st.tris)}` : `Загружено: ${r.models.join(', ')}. Точек: ${formatInt(st.points || 0)}`, 'ok');
 const hasTex = app.model.materials().some((m) => m.map);
 if (!hasTex && st.tris) {
-setTimeout(() => this.toast('Текстур нет. Перетащите картинку на модель или нажмите «Текстура» вверху', 'info', 6500), 1200);
+setTimeout(() => this.toast('Текстур нет. Перетащите картинку на модель или добавьте её во вкладке «Материал»', 'info', 6500), 1200);
 }
 if (r.assigned && r.assigned.length) this.toast(`Текстуры назначены: ${r.assigned.length}`, 'ok');
 const sz = app.viewport.getBounds(app.viewport.root).getSize(new THREE.Vector3());
@@ -1221,6 +1257,31 @@ if (typing) {
 if (e.key === 'Escape') e.target.blur();
 return;
 }
+if (mod && (code === 'Equal' || code === 'NumpadAdd' || e.key === '+' || e.key === '=')) {
+e.preventDefault();
+this.changeUiScale?.(1);
+return;
+}
+if (mod && (code === 'Minus' || code === 'NumpadSubtract' || e.key === '-')) {
+e.preventDefault();
+this.changeUiScale?.(-1);
+return;
+}
+if (mod && (code === 'Digit0' || code === 'Numpad0')) {
+e.preventDefault();
+this.resetUiScale?.();
+return;
+}
+if (this._locked) {
+if (!mod && !e.altKey) {
+if (code === 'KeyO') this.openFiles('auto');
+else if (code === 'F1' || e.key === '?' || (e.shiftKey && code === 'Slash')) {
+e.preventDefault();
+this.showHelp();
+}
+}
+return;
+}
 if (mod && code === 'KeyZ') {
 e.preventDefault();
 e.shiftKey ? this.redo() : this.undo();
@@ -1240,21 +1301,6 @@ const editing = this.workspace !== 'fx';
 if (mod && code === 'KeyD') {
 e.preventDefault();
 if (editing) app.ops.duplicateSelected();
-return;
-}
-if (mod && (code === 'Equal' || code === 'NumpadAdd' || e.key === '+' || e.key === '=')) {
-e.preventDefault();
-this.changeUiScale?.(1);
-return;
-}
-if (mod && (code === 'Minus' || code === 'NumpadSubtract' || e.key === '-')) {
-e.preventDefault();
-this.changeUiScale?.(-1);
-return;
-}
-if (mod && (code === 'Digit0' || code === 'Numpad0')) {
-e.preventDefault();
-this.resetUiScale?.();
 return;
 }
 const numView = { Numpad1: 'front', Numpad3: 'right', Numpad7: 'top' };

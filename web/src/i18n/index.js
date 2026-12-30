@@ -134,6 +134,16 @@ cache.set(s, res);
 if (res.trim() === core || (lang !== 'uk' && CY.test(res))) missing.add(lang + ':' + core);
 return res;
 }
+const MEASURE = /^([^А-Яа-яЁё]*\d\s?)([А-Яа-яЁё][А-Яа-яЁё/.]*)$/;
+export function trValue(s) {
+if (lang === 'ru' || typeof s !== 'string' || !CY.test(s)) return s;
+const m = MEASURE.exec(s);
+return m ? m[1] + tr(m[2]) : tr(s);
+}
+export function showValue(input, text) {
+input.__ruValue = text;
+input.value = trValue(text);
+}
 const ORIG = Symbol('ru');
 const ORIG_EN = Symbol('tr');
 let observer = null;
@@ -190,6 +200,7 @@ n[ORIG_EN] = out;
 if (n.nodeValue !== out) n.nodeValue = out;
 } else if (CY.test(n.nodeValue) && !['SCRIPT', 'STYLE'].includes(n.parentNode && n.parentNode.tagName)) textNode(n);
 } else if (n.nodeType === 1) {
+if (n.__ruValue !== undefined && n !== document.activeElement) n.value = trValue(n.__ruValue);
 if (n.__ruAttrs) {
 for (const [a, v] of Object.entries(n.__ruAttrs)) {
 if (n.getAttribute(a) !== n.__trAttrs[a]) continue;

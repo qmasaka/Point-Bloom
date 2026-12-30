@@ -156,7 +156,7 @@ export class WebGPUTrail {
 		});
 		if (pipe && this.count) {
 			rp.setPipeline(pipe);
-			const data = new Float32Array(44);
+			const data = this._data || (this._data = new Float32Array(44));
 			for (let k = tr.ghosts.length - 1; k >= 0; k--) {
 				const p = tr.ghosts[k];
 				const g = this.ghosts[k];
@@ -166,9 +166,18 @@ export class WebGPUTrail {
 				data.set(ctx.mv.elements, 0);
 				data.set(ctx.proj.elements, 16);
 				const c = mt.uTintC.value;
-				data.set([c.r, c.g, c.b, mt.uTint.value], 32);
-				data.set([mt.uSize.value, mt.uAlpha.value, ctx.size[0], ctx.size[1]], 36);
-				data.set([ctx.exposure, ctx.tone ?? 1, 0, 0], 40);
+				data[32] = c.r;
+				data[33] = c.g;
+				data[34] = c.b;
+				data[35] = mt.uTint.value;
+				data[36] = mt.uSize.value;
+				data[37] = mt.uAlpha.value;
+				data[38] = ctx.size[0];
+				data[39] = ctx.size[1];
+				data[40] = ctx.exposure;
+				data[41] = ctx.tone ?? 1;
+				data[42] = 0;
+				data[43] = 0;
 				D.queue.writeBuffer(g.ubuf, 0, data);
 				rp.setBindGroup(0, g.group);
 				rp.setVertexBuffer(0, g.pos);

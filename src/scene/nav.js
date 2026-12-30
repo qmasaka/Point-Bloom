@@ -147,7 +147,9 @@ export class Nav {
 		this.target.lerpVectors(tw.from.target, tw.to.target, e);
 		this.yaw = tw.from.yaw + (tw.to.yaw - tw.from.yaw) * e;
 		this.pitch = tw.from.pitch + (tw.to.pitch - tw.from.pitch) * e;
-		this.distance = Math.exp(Math.log(tw.from.distance) + (Math.log(tw.to.distance) - Math.log(tw.from.distance)) * e);
+		const dFrom = Math.max(tw.from.distance, 1e-7);
+		const dTo = Math.max(tw.to.distance, 1e-7);
+		this.distance = Math.exp(Math.log(dFrom) + (Math.log(dTo) - Math.log(dFrom)) * e);
 		this.applyCamera();
 		if (t >= 1) this.tween = null;
 		return true;
@@ -235,19 +237,21 @@ export class Nav {
 	zoom(factor, cx, cy) {
 		this.cancelTween();
 		const { min, max } = this.limits;
-		const d0 = this.distance;
+		const d0 = Math.max(this.distance, 1e-7);
 		const d1 = clamp(d0 * factor, min, max);
 		const k = d1 / d0;
 		if (this.settings.zoomToCursor && cx !== undefined) {
 			const rect = screenRect(this.dom);
-			const nx = ((cx - rect.left) / rect.width) * 2 - 1;
-			const ny = -(((cy - rect.top) / rect.height) * 2 - 1);
-			const fov = THREE.MathUtils.degToRad(this.app.settings.render.fov);
-			const halfH = d0 * Math.tan(fov / 2);
-			const halfW = halfH * (rect.width / rect.height);
-			const right = tmpV.set(1, 0, 0).applyQuaternion(this.q).multiplyScalar(nx * halfW);
-			const up = new THREE.Vector3(0, 1, 0).applyQuaternion(this.q).multiplyScalar(ny * halfH);
-			this.target.addScaledVector(right.add(up), 1 - k);
+			if (rect.width > 0 && rect.height > 0) {
+				const nx = ((cx - rect.left) / rect.width) * 2 - 1;
+				const ny = -(((cy - rect.top) / rect.height) * 2 - 1);
+				const fov = THREE.MathUtils.degToRad(this.app.settings.render.fov);
+				const halfH = d0 * Math.tan(fov / 2);
+				const halfW = halfH * (rect.width / rect.height);
+				const right = tmpV.set(1, 0, 0).applyQuaternion(this.q).multiplyScalar(nx * halfW);
+				const up = (this._upTmp || (this._upTmp = new THREE.Vector3())).set(0, 1, 0).applyQuaternion(this.q).multiplyScalar(ny * halfH);
+				this.target.addScaledVector(right.add(up), 1 - k);
+			}
 		}
 		this.distance = d1;
 		this.applyCamera();

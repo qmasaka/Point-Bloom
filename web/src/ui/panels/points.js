@@ -81,7 +81,6 @@ return shown.length ? shown : base;
 }
 const cloudState = (c) => ({ geometry: c.obj.geometry, anim: c.obj.userData.animPts || null, name: c.obj.name, kind: c.kind, count: c.count });
 function applyCloudState(c, st) {
-const old = c.obj.geometry;
 c.obj.geometry = st.geometry;
 c.obj.userData.animPts = st.anim;
 c.obj.name = st.name;
@@ -89,7 +88,6 @@ c.kind = st.kind;
 c.count = st.count;
 pt.source = st.kind;
 pt.surfaceCount = st.count;
-if (old !== st.geometry) old.dispose();
 app.saveSettings({ record: false });
 model.changed();
 app.bus.emit('geometry');
@@ -234,6 +232,7 @@ const showTex = () => {
 texName.textContent = app.pointTexture ? `Своя текстура: ${app.pointTexture.name || 'картинка'}` : 'Цвет берётся из текстуры самой модели.';
 };
 const applyTex = async (tex) => {
+if (app.pointTexture && app.pointTexture !== tex) app.pointTexture.dispose();
 app.pointTexture = tex;
 showTex();
 app.bus.emit('pointtex');

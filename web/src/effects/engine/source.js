@@ -428,9 +428,16 @@ g.attributes.aHide.array.fill(0);
 g.attributes.aHide.needsUpdate = true;
 }
 const k = this.morphing ? 1 : this.morph * this.morph * (3 - 2 * this.morph);
-for (let i = 0; i < o.array.length; i++) {
-o.array[i] = o.array[i] * (1 - k) + t.array[i] * k;
-t.array[i] = target.positions[i];
+if (k >= 1) {
+o.array.set(t.array);
+t.array.set(target.positions);
+} else {
+const oa = o.array, ta = t.array, tp = target.positions;
+const ik = 1 - k;
+for (let i = 0; i < oa.length; i++) {
+oa[i] = oa[i] * ik + ta[i] * k;
+ta[i] = tp[i];
+}
 }
 g.attributes.aNormal.array.set(g.attributes.aNormalB.array);
 g.attributes.aNormalB.array.set(target.normals);
@@ -486,6 +493,11 @@ this.app.settings.point.surfaceCount = n;
 this.app.saveSettings();
 this.app.bus.emit('pointsettings');
 this.cache.clear();
+if (this._mt) {
+this._mt.clouds.clear();
+this._mt.loading.clear();
+this._mt.bad.clear();
+}
 this.touch();
 if (this.active) {
 this.app.ui.busy('Пересобираю частицы', 0.3);
@@ -506,6 +518,11 @@ this._sceneT = setTimeout(async () => {
 if (!this.active) return;
 const session = this._saved;
 this.cache.clear();
+if (this._mt) {
+this._mt.clouds.clear();
+this._mt.loading.clear();
+this._mt.bad.clear();
+}
 if (this.hasModel && !(this.pm.ready && this.state.source === 'media')) {
 this.state.source = 'model';
 this.syncLookFromPoints();

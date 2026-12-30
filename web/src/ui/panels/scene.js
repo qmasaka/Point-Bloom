@@ -160,11 +160,14 @@ h('div', { class: 'xform-row' }, h('span', {}, 'Положение'), mk('p', 'X
 h('div', { class: 'xform-row' }, h('span', {}, 'Поворот °'), mk('r', 'X', 1, 'ax-x', 3), mk('r', 'Y', 1, 'ax-y', 3), mk('r', 'Z', 1, 'ax-z', 3)),
 h('div', { class: 'xform-row' }, h('span', {}, 'Масштаб'), mk('s', 'X', 0.05, 'ax-x', 4, 1e-6), mk('s', 'Y', 0.05, 'ax-y', 4, 1e-6), mk('s', 'Z', 0.05, 'ax-z', 4, 1e-6))
 );
-const dims = h('div', { class: 'dims' }, h('span', {}, 'Размер'), h('b', { id: 'dimsVal' }, ''));
+const dimsVal = h('b', { id: 'dimsVal' }, '');
+const dims = h('div', { class: 'dims' }, h('span', {}, 'Размер'), dimsVal);
 const noSel = empty('Ничего не выбрано', 'Кликните по модели в сцене или выберите её в списке');
 const objBody = h('div', { class: 'sec-body', style: { padding: 0 } }, field('Имя', nameInput), xform, dims);
 const secObject = section('Выбранный объект', { key: 'object' }, noSel, objBody);
-function refreshObject() {
+const _sizeVec = new THREE.Vector3();
+const _boundsBox = new THREE.Box3();
+function refreshObject(precise = true) {
 const o = model.selected;
 noSel.hidden = !!o;
 objBody.hidden = !o;
@@ -174,9 +177,9 @@ for (const kind of Object.keys(tf)) {
 const now = TRANSFORM_READ[kind](o);
 tf[kind].forEach((f, i) => f.set(now[PERM[i]]));
 }
-const b = app.viewport.getBounds(o);
-const s = b.getSize(new THREE.Vector3());
-root.querySelector('#dimsVal').textContent = b.isEmpty() ? 'нет геометрии' : `${fmt(s.z, 3)} × ${fmt(s.x, 3)} × ${fmt(s.y, 3)}`;
+const b = app.viewport.getBounds(o, _boundsBox, precise);
+const s = b.getSize(_sizeVec);
+dimsVal.textContent = b.isEmpty() ? 'нет геометрии' : `${fmt(s.z, 3)} × ${fmt(s.x, 3)} × ${fmt(s.y, 3)}`;
 }
 const need = [];
 const meshOnly = [];
@@ -248,21 +251,39 @@ const hasMesh = !!sel && (sel.isMesh || model.meshesOf(sel).length > 0);
 for (const b of meshOnly) b.hidden = has && !hasMesh;
 secMesh.el.hidden = has && !hasMesh;
 };
+let dirty = false;
 const refreshAll = () => {
+if (root.hidden) {
+dirty = true;
+return;
+}
+dirty = false;
 renderTree();
-refreshObject();
+refreshObject(true);
 syncEnabled();
 refreshSplat();
 updateSimplifyHint();
 };
-app.bus.on('scene', () => {
-renderTree();
-refreshObject();
-updateSimplifyHint();
-});
+app.bus.on('scene', refreshAll);
 app.bus.on('selection', refreshAll);
-app.bus.on('transform', refreshObject);
-app.bus.on('history', refreshObject);
+app.bus.on('transform', () => {
+if (root.hidden) {
+dirty = true;
+return;
+}
+refreshObject(false);
+});
+app.bus.on('history', () => {
+if (root.hidden) {
+dirty = true;
+return;
+}
+refreshObject(true);
+});
 refreshAll();
-return { refresh: refreshAll };
+return {
+refresh() {
+if (dirty || !root.hidden) refreshAll();
+},
+};
 }

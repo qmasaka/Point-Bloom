@@ -4,6 +4,9 @@ import { shadowFrag, surfaceFrag, surfaceVert } from '../shaders/glsl/shadow-fra
 const _box = new THREE.Box3();
 const _m = new THREE.Matrix4();
 const _inv = new THREE.Matrix4();
+const _sc = new THREE.Matrix4();
+const _rotX = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+const SHADOW_COLOR = { dark: 0, glow: 1, model: 2 };
 
 export class ShadowPart {
 	_shadowTick(dt, C, u) {
@@ -28,25 +31,29 @@ export class ShadowPart {
 		const cx = (_box.min.x + _box.max.x) / 2, cy = (_box.min.y + _box.max.y) / 2, cz = (_box.min.z + _box.max.z) / 2;
 		const planeAt = wall ? _box.min.z - (C.dist ?? 0.6) : _box.min.y - 0.02;
 		U.uShdP.value.set(planeAt, (C.fall ?? 0.3) * 1.5, 0, 0);
-		U.uShd.value.set(Math.min(1, se), C.soft ?? 0.5, { dark: 0, glow: 1, model: 2 }[C.color] ?? 0, C.flicker || 0);
+		U.uShd.value.set(Math.min(1, se), C.soft ?? 0.5, SHADOW_COLOR[C.color] ?? 0, C.flicker || 0);
 		U.uTOff.value = C.delay || 0;
 		const glow = C.color === 'glow' || C.color === 'model';
 		const bl = glow ? THREE.AdditiveBlending : THREE.NormalBlending;
-		if (S.pts.material.blending !== bl) {
-			S.pts.material.blending = bl;
-			S.pts.material.needsUpdate = true;
-		}
+		if (S.pts.material.blending !== bl) S.pts.material.blending = bl;
 		S.pts.visible = this._gate('shadow', true);
 		const P = S.plane;
 		P.visible = C.surface !== 'off';
-		const size = Math.max(_box.max.x - _box.min.x, _box.max.y - _box.min.y, _box.max.z - _box.min.z) * 3.2 + 2;
-		if (wall) _m.makeTranslation(cx, cy, planeAt).multiply(new THREE.Matrix4().makeScale(size, size, 1));
-		else _m.makeTranslation(cx, planeAt, cz).multiply(new THREE.Matrix4().makeRotationX(-Math.PI / 2)).multiply(new THREE.Matrix4().makeScale(size, size, 1));
-		this.points.updateMatrixWorld();
-		P.matrix.copy(_inv.copy(this.points.matrixWorld).invert()).multiply(_m);
-		const light = document.documentElement.dataset.theme === 'light';
-		P.material.uniforms.uC.value.set(glow ? '#0d0f13' : light ? '#ffffff' : '#9aa1ad');
-		P.material.uniforms.uA.value = (C.wallBright ?? 0.5) * 0.35 * Math.min(1, se);
+		if (P.visible) {
+			const size = Math.max(_box.max.x - _box.min.x, _box.max.y - _box.min.y, _box.max.z - _box.min.z) * 3.2 + 2;
+			_sc.makeScale(size, size, 1);
+			if (wall) _m.makeTranslation(cx, cy, planeAt).multiply(_sc);
+			else _m.makeTranslation(cx, planeAt, cz).multiply(_rotX).multiply(_sc);
+			this.points.updateMatrixWorld();
+			P.matrix.copy(_inv.copy(this.points.matrixWorld).invert()).multiply(_m);
+			const light = document.documentElement.dataset.theme === 'light';
+			const col = glow ? '#0d0f13' : light ? '#ffffff' : '#9aa1ad';
+			if (S.planeCol !== col) {
+				S.planeCol = col;
+				P.material.uniforms.uC.value.set(col);
+			}
+			P.material.uniforms.uA.value = (C.wallBright ?? 0.5) * 0.35 * Math.min(1, se);
+		}
 	}
 
 	_shadowMake() {

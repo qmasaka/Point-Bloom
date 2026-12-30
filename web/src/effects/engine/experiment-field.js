@@ -7,13 +7,19 @@ const CELLS = SIDE ** 3;
 const STEP = 1 / 24;
 const HISTORY = 18;
 function cellOf(x, y, z) {
-const axis = (v) => clamp(Math.floor(v * 8 + 16), 0, 31);
-return axis(x) + SIDE * (axis(y) + SIDE * axis(z));
+const ax = Math.floor(x * 8 + 16);
+const ay = Math.floor(y * 8 + 16);
+const az = Math.floor(z * 8 + 16);
+return (ax < 0 ? 0 : ax > 31 ? 31 : ax) + SIDE * ((ay < 0 ? 0 : ay > 31 ? 31 : ay) + SIDE * (az < 0 ? 0 : az > 31 ? 31 : az));
 }
 function packedFieldCoordinate(x, y, z) {
-const axis = (v) => clamp(v * 8 + 15.5, 0, SIDE - 1);
-const gx = axis(x), gy = axis(y), gz = axis(z);
-const ix = Math.min(SIDE - 2, Math.floor(gx)), iy = Math.min(SIDE - 2, Math.floor(gy)), iz = Math.min(SIDE - 2, Math.floor(gz));
+const gx0 = x * 8 + 15.5, gy0 = y * 8 + 15.5, gz0 = z * 8 + 15.5;
+const gx = gx0 < 0 ? 0 : gx0 > 31 ? 31 : gx0;
+const gy = gy0 < 0 ? 0 : gy0 > 31 ? 31 : gy0;
+const gz = gz0 < 0 ? 0 : gz0 > 31 ? 31 : gz0;
+const ix = gx >= 30 ? 30 : Math.floor(gx);
+const iy = gy >= 30 ? 30 : Math.floor(gy);
+const iz = gz >= 30 ? 30 : Math.floor(gz);
 const cell = ix + SIDE * (iy + SIDE * iz);
 const fraction = Math.round((gx - ix) * 7) + 8 * (Math.round((gy - iy) * 7) + 8 * Math.round((gz - iz) * 7));
 return cell * 512 + fraction;
@@ -222,7 +228,7 @@ this.chem.step(settings, hit >= 0 ? this.slot[hit] : -1, STEP);
 }
 pick(ndc, viewport, object) {
 const camera = viewport.camera;
-const matrix = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(object.matrixWorld);
+const matrix = (this.pickMat ||= new THREE.Matrix4()).multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).multiply(object.matrixWorld);
 let best = -1, score = Infinity;
 for (const id of this.cells) {
 const j = id * 4;
@@ -281,34 +287,44 @@ this.historyTime = this.time;
 this.historyHead = ((this.historyHead ?? -1) + 1) % HISTORY;
 snapshot = this.history[this.historyHead] ||= new Float32Array(CELLS * 3);
 }
+const woundsOn = !!wounds.on;
 for (let index = 0; index < this.cells.length; index++) {
 const id = this.cells[index], j = id * 3, p = id * 4, i = this.indices[id];
 const chem = colonies ? colonies.value[index] * chemGain : 0;
 const front = colonies ? colonies.front[index] * chemGain : 0;
+if (woundsOn) {
 let w = this.wounds[id];
-if (wounds.on) {
 let nearby = 0;
 for (const n of this.neighbours[index]) nearby = Math.max(nearby, this.wounds[n] - w);
 const grain = (Math.sin(id * 1.618) * 0.5 + 0.5) ** 3;
 this.cracks[id] = Math.max(w * decay, 0) + nearby * grain * wounds.spread * 0.17;
-}
-w = wounds.on ? Math.min(1.2, w * woundGain) : 0;
+w = Math.min(1.2, w * woundGain);
 const ribbon = Math.sin(this.centers[j] * 4.8 + this.centers[j + 1] * 8 - this.centers[j + 2] * 5.5);
 const strand = wounds.style === 'crack' ? Math.abs(ribbon) * 0.8 + 0.2 : wounds.style === 'peel' ? w : ribbon * 0.5 + 0.5;
 const layer = Math.floor(clamp(strand, 0, 0.999) * wounds.layers);
 const back = Math.min(this.history.length - 1, 2 + Math.round(layer * (HISTORY - 3) / Math.max(1, wounds.layers - 1)));
 const past = back >= 0 ? this.history[(this.historyHead - back + HISTORY) % HISTORY] : null;
+const lift = wounds.style === 'crack' ? 0.12 - layer * wounds.spacing : 0.19 + layer * wounds.spacing;
+const rough = 0.04 + wounds.roughness * 0.12;
 for (let k = 0; k < 3; k++) {
 const noise = Math.sin(this.centers[j + (k + 1) % 3] * 19 + k * 2 + this.time * 0.7);
-const local = this.autoOn ? this.feedback[j + k] * autoGain : 0;
-const offset = local;
+const offset = this.autoOn ? this.feedback[j + k] * autoGain : 0;
 const live = this.current[j + k] + offset;
-const lift = wounds.style === 'crack' ? 0.12 - layer * wounds.spacing : 0.19 + layer * wounds.spacing;
-const cut = lift * normals[i + k] + noise * (0.04 + wounds.roughness * 0.12);
+const cut = lift * normals[i + k] + noise * rough;
 this.output[p + k] = offset + w * wounds.depth * ((past ? past[j + k] - live : 0) + cut);
 if (snapshot) snapshot[j + k] = live;
 }
 this.output[p + 3] = 2 + Math.min(1.3, chem) - Math.min(1, w * (0.82 + layer * 0.08));
+} else {
+if (this.autoOn) {
+this.output[p] = this.feedback[j] * autoGain;
+this.output[p + 1] = this.feedback[j + 1] * autoGain;
+this.output[p + 2] = this.feedback[j + 2] * autoGain;
+} else {
+this.output[p] = this.output[p + 1] = this.output[p + 2] = 0;
+}
+this.output[p + 3] = 2 + Math.min(1.3, chem);
+}
 const detail = CELLS * 4 + p;
 this.output[detail] = Math.min(1, (this.hunger?.bite[id] ?? 0) * autoGain);
 this.output[detail + 1] = (this.hunger?.pressure[id] ?? 0) * autoGain;

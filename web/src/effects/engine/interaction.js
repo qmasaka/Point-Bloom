@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { clamp, screenRect } from '../../core/util.js';
+const _ndc = new THREE.Vector2();
+const _norm = new THREE.Vector3();
+const _zero = new THREE.Vector3();
+const _hit = new THREE.Vector3();
+const MOSH_STYLE = { bleed: 0, blocks: 1, melt: 2, trails: 3, broken: 4, scatter: 5 };
 export class InteractionPart {
 addShock(pos) {
 if (!pos) return;
@@ -33,16 +38,19 @@ if (mp) {
 const v = (this._mVel ||= { x: 0, y: 0 });
 v.x += (e.clientX - mp.x - v.x) * 0.35;
 v.y += (e.clientY - mp.y - v.y) * 0.35;
-}
+mp.x = e.clientX;
+mp.y = e.clientY;
+} else {
 this._mScr = { x: e.clientX, y: e.clientY };
+}
 const vp = this.app.viewport;
 const r = screenRect(vp.canvas);
-const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1));
-this._ray.setFromCamera(ndc, vp.camera);
-this._plane.setFromNormalAndCoplanarPoint(vp.camera.getWorldDirection(new THREE.Vector3()).negate(), new THREE.Vector3());
-const hit = new THREE.Vector3();
-if (this._ray.ray.intersectPlane(this._plane, hit)) {
-this.mouse.copy(this.points.worldToLocal(hit));
+if (r.width < 1 || r.height < 1) return;
+_ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -(((e.clientY - r.top) / r.height) * 2 - 1));
+this._ray.setFromCamera(_ndc, vp.camera);
+this._plane.setFromNormalAndCoplanarPoint(vp.camera.getWorldDirection(_norm).negate(), _zero);
+if (this._ray.ray.intersectPlane(this._plane, _hit)) {
+this.mouse.copy(this.points.worldToLocal(_hit));
 this.mouseOn = true;
 this._moveT = this._time;
 if (brush.on && e.pointerId === this._brushPointer && e.buttons === 1 && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
@@ -91,7 +99,7 @@ else {
 const x = (t - S.kickAt) / Math.max(0.1, +L.recover || 2.5);
 hold = x >= 1 ? 0 : Math.pow(1 - Math.max(0, x), 0.7);
 }
-const style = { bleed: 0, blocks: 1, melt: 2, trails: 3, broken: 4, scatter: 5 }[L.style] ?? 0;
+const style = MOSH_STYLE[L.style] ?? 0;
 return {
 on: true,
 hold,

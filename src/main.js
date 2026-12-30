@@ -32,7 +32,7 @@ function revealApp() {
 	window.addEventListener('drop', early, { once: true, capture: true });
 	setTimeout(() => done(false), 4000);
 	const fonts = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
-	Promise.all([fonts, new Promise((r) => setTimeout(r, 450))]).then(() => requestAnimationFrame(() => requestAnimationFrame(() => done(true))));
+	Promise.race([fonts, new Promise((r) => setTimeout(r, 250))]).then(() => requestAnimationFrame(() => done(true)));
 }
 
 function showFatal(e) {

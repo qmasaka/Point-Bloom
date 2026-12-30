@@ -26,8 +26,9 @@ return null;
 }
 }
 const TAP_SRC = `class PbTap extends AudioWorkletProcessor {
-	constructor() { super(); this.l = []; this.r = []; this.n = 0; this.z = new Float32Array(128); }
+	constructor() { super(); this.l = []; this.r = []; this.n = 0; this.z = new Float32Array(128); this.alive = true; this.port.onmessage = () => { this.alive = false; }; }
 	process(inputs) {
+		if (!this.alive) return false;
 		const i = inputs[0];
 		const L = i && i[0] ? i[0] : this.z;
 		const R = i && i[1] ? i[1] : L;
@@ -43,19 +44,28 @@ const TAP_SRC = `class PbTap extends AudioWorkletProcessor {
 	}
 }
 registerProcessor('pb-tap', PbTap);`;
+const TAP_LOADED = new WeakSet();
 async function tapAudio(ctx, node, onData) {
 const mute = ctx.createGain();
 mute.gain.value = 0;
 mute.connect(ctx.destination);
 if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-const url = URL.createObjectURL(new Blob([TAP_SRC], { type: 'text/javascript' }));
+let url = '';
 try {
+if (!TAP_LOADED.has(ctx)) {
+url = URL.createObjectURL(new Blob([TAP_SRC], { type: 'text/javascript' }));
 await ctx.audioWorklet.addModule(url);
+TAP_LOADED.add(ctx);
+}
 const w = new AudioWorkletNode(ctx, 'pb-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
 w.port.onmessage = (e) => onData(e.data.l, e.data.r, e.data.t);
 node.connect(w);
 w.connect(mute);
 return () => {
+try {
+w.port.postMessage(0);
+} catch (e) {
+}
 try {
 node.disconnect(w);
 } catch (e) {
@@ -66,7 +76,7 @@ mute.disconnect();
 };
 } catch (e) {
 } finally {
-URL.revokeObjectURL(url);
+if (url) URL.revokeObjectURL(url);
 }
 }
 const sp = ctx.createScriptProcessor(2048, 2, 2);
@@ -100,8 +110,23 @@ if (!acfg && audio.required) return null;
 }
 const r = new WebCodecsRecorder();
 r.quant = pick.quant;
+try {
 await r._init(vcfg, acfg, audio, fps, perf0);
+} catch (e) {
+r.cancel();
+throw e;
+}
 return r;
+}
+_dropAudio() {
+const aenc = this.aenc;
+this.aenc = null;
+this.untap?.();
+this.untap = null;
+try {
+aenc?.close();
+} catch (e) {
+}
 }
 async _init(vcfg, acfg, audio, fps, perf0) {
 this.fps = fps;
@@ -115,7 +140,7 @@ this.venc = new VideoEncoder({ output: (c, m) => this.mux.addVideo(c, m), error:
 this.venc.configure(vcfg);
 this.codec = vcfg.codec;
 if (acfg && audio) {
-this.aenc = new AudioEncoder({ output: (c, m) => this.mux.addAudio(c, m), error: () => (this.aenc = null) });
+this.aenc = new AudioEncoder({ output: (c, m) => this.mux.addAudio(c, m), error: () => this._dropAudio() });
 this.aenc.configure(acfg);
 const ctx = audio.ctx;
 const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null;
@@ -129,12 +154,14 @@ if (us < 0) return;
 const data = new Float32Array(l.length * 2);
 data.set(l, 0);
 data.set(r, l.length);
+let ad = null;
 try {
-const ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: l.length, numberOfChannels: 2, timestamp: us, data });
+ad = new AudioData({ format: 'f32-planar', sampleRate: sr, numberOfFrames: l.length, numberOfChannels: 2, timestamp: us, data });
 this.aenc.encode(ad);
-ad.close();
 } catch (e) {
-this.aenc = null;
+this._dropAudio();
+} finally {
+ad?.close();
 }
 });
 }
@@ -162,6 +189,8 @@ while (!this.closed && !this.error && this.venc.encodeQueueSize > max) await new
 async finish() {
 this.closed = true;
 this.untap?.();
+this.untap = null;
+try {
 if (this.error) throw this.error;
 await this.venc.flush();
 if (this.aenc) {
@@ -170,21 +199,32 @@ await this.aenc.flush();
 } catch (e) {
 }
 }
-this.venc.close();
+if (this.error) throw this.error;
+return this.mux.finish();
+} finally {
+try {
+this.venc?.close();
+} catch (e) {
+}
 try {
 this.aenc?.close();
 } catch (e) {
 }
-if (this.error) throw this.error;
-return this.mux.finish();
+this.venc = this.aenc = null;
+}
 }
 cancel() {
 this.closed = true;
 this.untap?.();
+this.untap = null;
 try {
-this.venc.close();
+this.venc?.close();
+} catch (e) {
+}
+try {
 this.aenc?.close();
 } catch (e) {
 }
+this.venc = this.aenc = null;
 }
 }

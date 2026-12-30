@@ -315,8 +315,8 @@ const cmd = {
 label: list.length > 1 ? `Удалить объекты (${list.length})` : 'Удалить «' + (list[0].name || 'объект') + '»',
 redo: () => infos.forEach((i) => this.model.remove(i.o)),
 undo: () => {
-[...infos].reverse().forEach((i) => {
-i.parent.children.splice(i.index, 0, i.o);
+[...infos].sort((a, b) => a.index - b.index).forEach((i) => {
+i.parent.children.splice(Math.min(i.index, i.parent.children.length), 0, i.o);
 i.o.parent = i.parent;
 i.o.dispatchEvent({ type: 'added' });
 });
@@ -366,6 +366,7 @@ nodes.forEach((o, i) => (o.userData = kept[i]));
 }
 const pair = (a, b) => {
 b.userData = { ...a.userData };
+if (a.userData.helper) return;
 if (a.userData.splat) b.userData.splat = cloneSplatData(a.userData.splat);
 if (a.isPoints) b.geometry = a.geometry.clone();
 if (a.isMesh || a.isPoints) {

@@ -55,8 +55,8 @@ export function makeVolume(key, cloud, meshes, media) {
 		const front = new Float32Array(N * N).fill(-Infinity);
 		const back = new Float32Array(N * N).fill(Infinity);
 		for (let i = 0; i < p.length; i += 3) {
-			const x = Math.floor((p[i] - min[0]) / d[0]);
-			const y = Math.floor((p[i + 1] - min[1]) / d[1]);
+			const x = Math.max(0, Math.min(N - 1, Math.floor((p[i] - min[0]) / d[0])));
+			const y = Math.max(0, Math.min(N - 1, Math.floor((p[i + 1] - min[1]) / d[1])));
 			const j = y * N + x;
 			back[j] = Math.min(back[j], p[i + 2] - 0.055);
 			front[j] = Math.max(front[j], p[i + 2] + 0.055);
@@ -94,7 +94,10 @@ function rasterMesh(mesh, norm, min, d, cells) {
 	const v = new THREE.Vector3();
 	for (let i = 0; i < position.count; i++) {
 		mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld);
-		p.set([(v.x - norm.cx) * norm.k, (v.y - norm.cy) * norm.k, (v.z - norm.cz) * norm.k], i * 3);
+		const o = i * 3;
+		p[o] = (v.x - norm.cx) * norm.k;
+		p[o + 1] = (v.y - norm.cy) * norm.k;
+		p[o + 2] = (v.z - norm.cz) * norm.k;
 	}
 	const hits = Array.from({ length: N * N }, () => []);
 	const count = index?.count ?? position.count;

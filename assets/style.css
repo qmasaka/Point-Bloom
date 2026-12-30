@@ -5701,9 +5701,9 @@ html.perf-lite #app.no-model .stage canvas.gl { filter: brightness(0.8); transfo
 .fx-mode .fx-anim .fx-anim-dur { width: 28px !important; padding: 0 !important; text-align: right !important; background: transparent !important; }
 .fx-mode .fx-anim-dur-unit { font-size: 12px; color: var(--text-dim); }
 
-.fx-mode .fx-anim { background: rgba(19, 21, 26, 0.9); backdrop-filter: blur(34px) saturate(1.3); -webkit-backdrop-filter: blur(34px) saturate(1.3); border-color: rgba(255, 255, 255, 0.1); }
+.fx-mode .fx-anim { background: rgba(19, 21, 26, 0.9); backdrop-filter: var(--fxg-blur); -webkit-backdrop-filter: var(--fxg-blur); border-color: rgba(255, 255, 255, 0.1); }
 .fx-mode .fx-anim .fx-anim-topbar { background: rgba(255, 255, 255, 0.025); border-radius: 12px 12px 0 0; }
-.fx-mode .fx-anim .fx-anim-shelf { background: rgba(14, 16, 20, 0.55); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border-color: rgba(255, 255, 255, 0.08); }
+.fx-mode .fx-anim .fx-anim-shelf { background: rgba(14, 16, 20, 0.72); border-color: rgba(255, 255, 255, 0.08); }
 .fx-mode .fx-anim .fx-anim-inspector { background: rgba(255, 255, 255, 0.03); }
 .fx-anim-stage .fx-anim-track-label, .fx-mode .fx-anim-ruler-title { background: transparent; }
 .fx-anim-stage.is-scrolled .fx-anim-track-label, .fx-anim-stage.is-scrolled .fx-anim-ruler-title { background: rgba(19, 21, 26, 0.96); }
@@ -6553,7 +6553,7 @@ html.perf-flat .pe-panel, html.perf-flat .fx-clip-panel, html.perf-flat .support
 
 	.ui-float[data-sheet='full'] .toolrail, .ui-float[data-sheet='full'] .vp-top-right { opacity: 0; visibility: hidden; pointer-events: none; }
 
-	.ui-float .sidebar, .ui-float .workspace.sidebar-hidden .sidebar, .ui-float.fx-mode .fx-left, .ui-float.fx-mode .fx-left.fx-left-open { margin: 0 var(--m-gap) calc(var(--m-gap) + env(safe-area-inset-bottom, 0px)); border: 1px solid var(--fxg-line); border-radius: 14px; background: linear-gradient(rgba(21, 23, 28, 0.6), rgba(21, 23, 28, 0.6)), var(--fxg-bg); backdrop-filter: blur(48px) saturate(1.6); -webkit-backdrop-filter: blur(48px) saturate(1.6); box-shadow: var(--fxg-shadow); }
+	.ui-float .sidebar, .ui-float .workspace.sidebar-hidden .sidebar, .ui-float.fx-mode .fx-left, .ui-float.fx-mode .fx-left.fx-left-open { margin: 0 var(--m-gap) calc(var(--m-gap) + env(safe-area-inset-bottom, 0px)); border: 1px solid var(--fxg-line); border-radius: 14px; background: linear-gradient(rgba(21, 23, 28, 0.65), rgba(21, 23, 28, 0.65)), var(--fxg-bg); backdrop-filter: var(--fxg-blur); -webkit-backdrop-filter: var(--fxg-blur); box-shadow: var(--fxg-shadow); }
 	.ui-float .panels, .ui-float .panel, .ui-float .fx-left-list { background: transparent; }
 
 	.ui-float .seg, .ui-float .fx-card, .ui-float .field input[type='text'], .ui-float .select { background: rgba(255, 255, 255, 0.045); border-color: var(--fxg-line); }
@@ -6567,7 +6567,7 @@ html.perf-flat .pe-panel, html.perf-flat .fx-clip-panel, html.perf-flat .support
 	.ui-float .tabs { padding: 2px 10px 10px; gap: 6px; background: transparent; border-bottom: 0; }
 	.ui-float .tabs .tab { border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; background: rgba(255, 255, 255, 0.05); }
 	.ui-float .tabs .tab[aria-selected='true'] { background: rgba(229, 138, 69, 0.14); border-color: rgba(229, 138, 69, 0.55); color: var(--accent-text); }
-	.ui-float .fx-tabs { position: sticky; top: 0; z-index: 10; background: var(--fxg-bg); backdrop-filter: var(--fxg-blur); -webkit-backdrop-filter: var(--fxg-blur); padding: 4px 10px 10px; gap: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+	.ui-float .fx-tabs { position: sticky; top: 0; z-index: 10; background: rgba(20, 22, 27, 0.9); padding: 4px 10px 10px; gap: 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
 	.ui-float .sheet-switch { max-width: 320px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--fxg-line); padding: 3px; gap: 4px; }
 	.ui-float .sheet-switch button { flex: 1; height: 32px; border: 0; border-radius: 999px; background: transparent; color: var(--text-dim); font: 600 13px var(--font); letter-spacing: -0.01em; cursor: pointer; transition: all 0.18s var(--ease); }
 	.ui-float .sheet-switch button:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
@@ -6892,7 +6892,7 @@ html.perf-flat .custom-select-pop { backdrop-filter: none; -webkit-backdrop-filt
 .fx-insp.is-off { opacity: 0.72; filter: none; }
 .fx-insp.is-off:hover, .fx-insp.is-off:focus-within { opacity: 1; }
 
-.fx-mode .fx-anim .fx-clip-panel:not(.is-shut) { background: color-mix(in srgb, var(--bg-raised) 55%, transparent); border-color: var(--fxg-line, var(--line)); backdrop-filter: blur(18px) saturate(1.2); -webkit-backdrop-filter: blur(18px) saturate(1.2); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05); }
+.fx-mode .fx-anim .fx-clip-panel:not(.is-shut) { background: color-mix(in srgb, var(--bg-raised) 82%, transparent); border-color: var(--fxg-line, var(--line)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05); }
 
 .fx-mode .fx-anim-block .fx-anim-handle { width: 12px; cursor: ew-resize; }
 .fx-mode .fx-anim-block .fx-anim-handle::after { content: ''; position: absolute; top: 50% !important; bottom: auto !important; width: 3px !important; height: 14px; margin-top: -7px; border-radius: 999px; background: rgba(255, 255, 255, 0.7) !important; box-shadow: none !important; opacity: 0 !important; transition: opacity 0.15s var(--ease), height 0.15s var(--ease), margin 0.15s var(--ease) !important; }
@@ -6931,6 +6931,8 @@ html.perf-flat .custom-select-pop { backdrop-filter: none; -webkit-backdrop-filt
 	height: 7px;
 	border-radius: 50%;
 	background: var(--accent);
+}
+.fx-prep.is-on::before {
 	animation: fx-pulse 1s ease-in-out infinite;
 }
 
@@ -7143,4 +7145,33 @@ html .slider.cap.cap-steps input.num-out { top: 2px; color: var(--accent-text); 
 }
 .px-clear[hidden] {
 	display: none;
+}
+
+body.is-resizing-h .fx-anim,
+body.is-resizing-h .fx-bar,
+body.is-resizing-h .fx-left,
+body.is-resizing-h .sidebar {
+	transition: none !important;
+}
+
+html.perf-lite #app.ui-float {
+	--fxg-blur: blur(12px);
+}
+html.perf-flat #app.ui-float {
+	--fxg-blur: none;
+	--fxg-bg: #15181d;
+}
+html.perf-lite .fx-prep,
+html.perf-lite .tooltip,
+html.perf-lite .export-pop {
+	backdrop-filter: blur(8px);
+	-webkit-backdrop-filter: blur(8px);
+}
+html.perf-flat .fx-prep,
+html.perf-flat .tooltip,
+html.perf-flat .export-pop,
+html.perf-flat .fx-mode .fx-anim {
+	backdrop-filter: none;
+	-webkit-backdrop-filter: none;
+	background: #15181d;
 }

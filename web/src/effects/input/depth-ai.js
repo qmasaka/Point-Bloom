@@ -84,8 +84,11 @@ this._ready = new Promise((resolve, reject) => {
 let url = '';
 try {
 url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+this._workerUrl = url;
 this.worker = new Worker(url, { type: 'module' });
 } catch (e) {
+if (url) URL.revokeObjectURL(url);
+this._workerUrl = '';
 this._fail(e, reject);
 return;
 }
@@ -105,6 +108,10 @@ this.prog = t ? Math.min(0.98, l / t) : 0;
 this._emit();
 }
 } else if (m.type === 'ready') {
+if (this._workerUrl) {
+URL.revokeObjectURL(this._workerUrl);
+this._workerUrl = '';
+}
 this.phase = 'ready';
 this.prog = 1;
 this.device = m.device;
@@ -136,6 +143,10 @@ try {
 this.worker?.terminate();
 } catch (e) {
 }
+if (this._workerUrl) {
+URL.revokeObjectURL(this._workerUrl);
+this._workerUrl = '';
+}
 this.worker = null;
 this._ready = null;
 this._emit();
@@ -153,6 +164,10 @@ dispose() {
 try {
 this.worker?.terminate();
 } catch (e) {
+}
+if (this._workerUrl) {
+URL.revokeObjectURL(this._workerUrl);
+this._workerUrl = '';
 }
 this.worker = null;
 this._ready = null;
@@ -194,7 +209,14 @@ return new Promise((resolve) => {
 const inp = document.createElement('input');
 inp.type = 'file';
 inp.accept = 'image/*';
-inp.addEventListener('change', () => resolve((inp.files && inp.files[0]) || null));
+let done = false;
+const finish = (f) => {
+if (done) return;
+done = true;
+resolve(f);
+};
+inp.addEventListener('change', () => finish((inp.files && inp.files[0]) || null), { once: true });
+inp.addEventListener('cancel', () => finish(null), { once: true });
 inp.click();
 });
 }

@@ -79,23 +79,30 @@ export class Model {
 	clear() {
 		this.select(null);
 		const d = this.app.display;
+		const sharedMats = new Set([...Object.values(d.mats), d.pointMat, d.wireOverlay, d.faceFront, d.faceBack, this.app.viewport.splatView?.hiddenMat].filter(Boolean));
 		const geos = new Set();
 		const mats = new Set();
 		const texs = new Set();
+		const objs = [];
 		this.root.traverse((o) => {
+			if (o.userData.helper) return;
+			objs.push(o);
 			if (o.geometry) geos.add(o.geometry);
 			const orig = d.orig.get(o);
 			for (const m of uniqueMaterials([orig, o.material])) {
+				if (sharedMats.has(m)) continue;
 				mats.add(m);
 				for (const { texture } of materialTextures(m)) texs.add(texture);
+				for (const v of Object.values(m)) if (v && v.isTexture) texs.add(v);
 			}
 		});
+		for (const o of objs) d.detach(o);
 		for (const o of [...this.root.children]) o.removeFromParent();
 		geos.forEach((g) => g.dispose());
-		texs.forEach((t) => t.dispose());
-		mats.forEach((m) => {
-			if (!Object.values(d.mats).includes(m) && m !== d.pointMat) m.dispose();
+		texs.forEach((t) => {
+			if (t !== d.checker) t.dispose();
 		});
+		mats.forEach((m) => m.dispose());
 		this.activeMaterial = null;
 		this.app.history.clear();
 		this.changed();

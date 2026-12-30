@@ -1,12 +1,14 @@
 import { saveJSON } from '../../core/util.js';
 import { KEY } from '../state/defaults.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
+import { GENERATIVE_IDS } from '../state/generative-layers.js';
 import { FX_SHAPES, MORPH_STYLES } from '../state/options.js';
 import { fitCount } from '../shapes/cloud-utils.js';
 import { recDefaults } from './recording.js';
+const LATE_IDS = [...EXPERIMENT_IDS, ...GENERATIVE_IDS];
 export class KeyframesPart {
 _animLayers() {
-return ['curl', 'spectrum', 'wave', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
+return ['curl', 'spectrum', 'wave', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...LATE_IDS];
 }
 animCapture() {
 const nav = this.app.nav;
@@ -685,7 +687,7 @@ s += (c.amount ?? 1) * (area[i] + (area[Math.min(i + 1, n)] - area[i]) * (x - i)
 }
 return s;
 }
-animApply(t) {
+animApply(t, save = false) {
 const A = this.state.anim;
 const keys = A.keys || [];
 const clips = A.clips || [];
@@ -700,7 +702,7 @@ if (clips.length === 0 && a.layers && b.layers) {
 const L = this.state.layers;
 for (const id of this._animLayers()) {
 if (!L[id]) continue;
-if (EXPERIMENT_IDS.includes(id) && !(id in a.layers) && !(id in b.layers)) continue;
+if (LATE_IDS.includes(id) && !(id in a.layers) && !(id in b.layers)) continue;
 const v = mix(a.layers[id] ?? 0, b.layers[id] ?? 0);
 this._drive(L[id], 'on', v > 0.003);
 if (L[id].on) this._drive(L[id], 'amount', v);
@@ -708,10 +710,16 @@ if (L[id].on) this._drive(L[id], 'amount', v);
 }
 }
 if (clips.length > 0) {
-const clipLayerIds = new Set(clips.map((c) => c.layerId));
+let hasMorph = false, hasRotate = false, hasBloom = false;
+for (let i = 0; i < clips.length; i++) {
+const lid = clips[i].layerId;
+if (lid === 'morph') hasMorph = true;
+else if (lid === 'rotate') hasRotate = true;
+else if (lid === 'bloom') hasBloom = true;
+}
 this._animGate(t);
-if (clipLayerIds.has('morph') && this.timelineOpen && !this.morphing && this._morphChain(clips).length) this._morphTrackApply(clips, t);
-if (clipLayerIds.has('rotate') && this.points) {
+if (hasMorph && this.timelineOpen && !this.morphing && this._morphChain(clips).length) this._morphTrackApply(clips, t);
+if (hasRotate && this.points) {
 const area = this._trackArea(clips, 'rotate', t);
 const d = area - (this._rotArea ?? area);
 this._rotArea = area;
@@ -720,14 +728,16 @@ this.points.rotation.y += 1.6 * d;
 this.points.updateMatrixWorld();
 }
 } else this._rotArea = undefined;
-this._animBloom = clipLayerIds.has('bloom') ? this._trackVal(clips, 'bloom', t) : 0;
+this._animBloom = hasBloom ? this._trackVal(clips, 'bloom', t) : 0;
 } else this._animBloom = 0;
+if (save) {
 clearTimeout(this._saveT);
 this._saveT = setTimeout(() => saveJSON(KEY, this.state), 500);
 }
+}
 animSeek(t) {
 this.animT = Math.max(0, Math.min(this.state.anim.dur, t));
-this.animApply(this.animT);
+this.animApply(this.animT, true);
 this.app.bus.emit('fxanim');
 }
 animPlay() {

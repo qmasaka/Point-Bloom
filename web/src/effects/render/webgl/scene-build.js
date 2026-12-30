@@ -103,6 +103,7 @@ this.geometry = g;
 this._mtB = null;
 this._mtPair = '';
 this._mtActive = false;
+this._mediaRelief = this._mediaHide = true;
 this.material = mat;
 this.shared = shared;
 this.points = pts;
@@ -118,6 +119,7 @@ this._computeLinks();
 _disposePoints() {
 if (!this.points) return;
 this._disposeExperiments();
+this._disposeGenerative();
 this._disposeMaterialGeometry();
 this._disposeSplat();
 this.app.viewport.scene.remove(this.points);
@@ -126,9 +128,21 @@ if (o.geometry && o !== this.points) o.geometry.dispose();
 if (o.material) o.material.dispose();
 });
 this.geometry?.dispose();
-this.shared.uAtlas.value.dispose();
+this.shared?.uAtlas?.value?.dispose();
 this.points = this.geometry = this.material = this.linkObj = null;
 this.ghosts = [];
+this._trail = null;
+this._shadow = null;
+this._scopeLine = null;
+this._scopePath = null;
+this._scopeKey = '';
+this._fogBox = null;
+this._shS = null;
+this._mtB = null;
+this._mtPair = '';
+this._mtActive = false;
+this._pIdx = this._pD2 = this._pDep = null;
+this._D.geo = null;
 }
 applyBg() {
 const stage = document.querySelector('.stage');

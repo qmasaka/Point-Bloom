@@ -325,7 +325,8 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 			}
 		}
 		for (let i = nodes.length - 1; i >= 0; i--) if (nodes[i].parent >= 0) nodes[nodes[i].parent].weight += nodes[i].weight;
-		const heaviest = Math.max(...nodes.map((n) => n.weight));
+		let heaviest = 1;
+		for (let i = 0; i < nodes.length; i++) if (nodes[i].weight > heaviest) heaviest = nodes[i].weight;
 		const total = Math.max(1, used);
 		let tips = 0;
 		for (const node of nodes) {
@@ -351,21 +352,41 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 	const growNetwork = () => {
 		const count = Math.round(90 + layer.density * 520);
 		const separation = space * 0.62 / Math.cbrt(count);
+		const sep2 = separation * separation;
+		const sepGrid = new PointGrid(min, max, separation);
 		const points = [];
 		for (let attempt = 0; attempt < count * 14 && points.length < count; attempt++) {
 			const p = place();
 			if (!p) continue;
-			if (points.every((q) => Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) > separation)) points.push(p);
+			if (!sepGrid.near(p, (j) => distanceSq(points[j], p) <= sep2)) {
+				const idx = points.length;
+				points.push(p);
+				sepGrid.add(p, idx);
+			}
 		}
 		if (points.length < 2) return;
 		const neighbours = o.links;
 		const reachMax = separation * 3.6;
+		const reach2 = reachMax * reachMax;
+		const nearGrid = new PointGrid(min, max, reachMax);
+		for (let i = 0; i < points.length; i++) nearGrid.add(points[i], i);
 		const edges = new Map();
 		const adjacent = points.map(() => []);
-		points.forEach((p, i) => {
-			const order = points.map((q, j) => [Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]), j]).filter(([d, j]) => j !== i && d < reachMax).sort((a, b) => a[0] - b[0]).slice(0, neighbours);
-			for (const [, j] of order) {
-				const a = Math.min(i, j), b = Math.max(i, j);
+		const cands = [];
+		for (let i = 0; i < points.length; i++) {
+			const p = points[i];
+			cands.length = 0;
+			nearGrid.near(p, (j) => {
+				if (j === i) return false;
+				const d2 = distanceSq(points[j], p);
+				if (d2 < reach2) cands.push([d2, j]);
+				return false;
+			});
+			cands.sort((a, b) => a[0] - b[0]);
+			const lim = Math.min(neighbours, cands.length);
+			for (let ci = 0; ci < lim; ci++) {
+				const j = cands[ci][1];
+				const a = i < j ? i : j, b = i < j ? j : i;
 				const id = a * 100000 + b;
 				if (edges.has(id)) continue;
 				let clear = true;
@@ -378,19 +399,21 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 				adjacent[a].push(b);
 				adjacent[b].push(a);
 			}
-		});
+		}
 		const depth = new Array(points.length).fill(-1);
 		let farthest = 1;
 		const queue = [];
 		const visit = (start, offset) => {
 			depth[start] = offset;
+			queue.length = 0;
 			queue.push(start);
-			while (queue.length) {
-				const n = queue.shift();
+			let head = 0;
+			while (head < queue.length) {
+				const n = queue[head++];
 				for (const m of adjacent[n]) {
 					if (depth[m] >= 0) continue;
 					depth[m] = depth[n] + 1;
-					farthest = Math.max(farthest, depth[m]);
+					if (depth[m] > farthest) farthest = depth[m];
 					queue.push(m);
 				}
 			}

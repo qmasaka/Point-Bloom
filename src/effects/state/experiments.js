@@ -1,4 +1,4 @@
-const range = (key, label, min = 0, max = 1, step = 0.01, unit = '', when) => ({
+export const range = (key, label, min = 0, max = 1, step = 0.01, unit = '', when) => ({
 	key, label, min, max, step, ...(unit && { unit, noNorm: true, int: step === 1, digits: step === 1 ? 0 : step < 0.1 ? 2 : 1 }), ...(when && { when }),
 });
 const VIEW_FORMS = [
@@ -7,8 +7,8 @@ const VIEW_FORMS = [
 ];
 const FORM_ACTIVE = VIEW_FORMS.map(([id]) => id).filter((id) => id !== 'none');
 const formPick = (key, label) => ({ key, label, type: 'select', options: VIEW_FORMS });
-const seg = (key, label, options) => ({ type: 'seg', key, label, options });
-const action = (label, act) => ({ type: 'button', label, act, icon: 'arrow-counter-clockwise' });
+export const seg = (key, label, options) => ({ type: 'seg', key, label, options });
+export const action = (label, act) => ({ type: 'button', label, act, icon: 'arrow-counter-clockwise' });
 const experiment = (id, name, icon, hint, def, extras) => ({
 	id, name, icon, hint, group: 'Эксперименты', max: 1, def: { on: false, amount: 1, band: 'none', react: 0.65, ...def }, extras,
 });

@@ -1,4 +1,5 @@
 import { h, clamp, fmt, screenRect } from '../core/util.js';
+import { showValue } from '../i18n/index.js';
 import { icon } from './icons.js';
 
 const svg = (name, size = 16) => {
@@ -90,9 +91,26 @@ export function segmented({ options, value, onChange, cls = '', label }) {
 }
 
 let activeSelectClose = null;
+const selectLangListeners = new Set();
+const selectLangUpdate = new WeakMap();
+let selectLangBound = false;
+function registerSelectLang(wrap, cb) {
+	if (!selectLangBound) {
+		selectLangBound = true;
+		window.addEventListener('langchange', () => {
+			for (const ref of selectLangListeners) {
+				const live = ref.deref();
+				if (live) selectLangUpdate.get(live)();
+				else selectLangListeners.delete(ref);
+			}
+		});
+	}
+	selectLangUpdate.set(wrap, cb);
+	selectLangListeners.add(new WeakRef(wrap));
+}
 
 export function select({ options = [], value, onChange, placeholder = 'Выбрать…' }) {
-	let currentVal = value !== undefined ? String(value) : '';
+	let currentVal = value !== undefined && value !== null ? String(value) : '';
 	let currentOpts = [];
 	let open = false;
 	let pop = null;
@@ -222,8 +240,9 @@ export function select({ options = [], value, onChange, placeholder = 'Выбр�
 	}
 
 	function selectValue(v, fireChange = true) {
-		const changed = currentVal !== String(v);
-		currentVal = String(v);
+		const nv = v === undefined || v === null ? '' : String(v);
+		const changed = currentVal !== nv;
+		currentVal = nv;
 		updateTrigger();
 		if (changed && fireChange && onChange) {
 			onChange(currentVal);
@@ -362,7 +381,7 @@ export function select({ options = [], value, onChange, placeholder = 'Выбр�
 		}
 	});
 
-	window.addEventListener('langchange', () => {
+	registerSelectLang(wrap, () => {
 		updateTrigger();
 		if (open) renderItems();
 	});
@@ -389,11 +408,13 @@ export function select({ options = [], value, onChange, placeholder = 'Выбр�
 
 export function parseHuman(s) {
 	const t = String(s).toLowerCase().replace(/\s/g, '').replace(',', '.');
-	const m = /^(-?[\d.]+)(?:(млн|м|m|тыс\.?|к|k)(?![a-zа-яё/]))?/.exec(t);
+	const m = /^(-?[\d.]+)(?:(млн|mio\.?|м|m|тыс\.?|тис\.?|tsd\.?|mil|к|k)(?![a-zа-яё/]))?/.exec(t);
 	if (!m) return NaN;
-	const mult = !m[2] ? 1 : /^(млн|м|m)$/.test(m[2]) ? 1e6 : 1e3;
+	const mult = !m[2] ? 1 : /^(млн|mio\.?|м|m)$/.test(m[2]) ? 1e6 : 1e3;
 	return parseFloat(m[1]) * mult;
 }
+
+const typedNumber = (text, unit, parse) => (parse ? parse(text) : parseHuman(unit.trim() === 'м' ? text.replace(/[мm]\s*$/i, '') : text));
 
 export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onChange, digits = 2, unit = '', format, parse, log = false, norm = false }) {
 	let lo = min;
@@ -414,7 +435,7 @@ export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onCh
 		const v = log ? lo * Math.pow(hi / lo, f) : lo + f * (hi - lo);
 		return clamp(Math.round(v / step) * step, lo, hi);
 	};
-	const show = () => (out.value = norm ? fmt(Math.round(parseFloat(range.value) / 10) / 100, 2) : format ? format(cur()) : fmt(cur(), digits) + unit);
+	const show = () => showValue(out, norm ? fmt(Math.round(parseFloat(range.value) / 10) / 100, 2) : format ? format(cur()) : fmt(cur(), digits) + unit);
 	const lab = h('span', { class: 'field-label cap-label' });
 	const ticks = h('span', { class: 'cap-ticks', 'aria-hidden': 'true' });
 	const wrap = h('div', { class: 'slider cap' }, range, lab, out, ticks);
@@ -457,7 +478,7 @@ export function slider({ min = 0, max = 1, step = 0.01, value = 0, onInput, onCh
 	});
 	range.addEventListener('change', () => onChange && onChange(cur()));
 	const commitText = () => {
-		const t = parse ? parse(out.value) : parseHuman(out.value);
+		const t = typedNumber(out.value, unit, parse);
 		const v = norm && isFinite(t) ? unfrac(clamp(t, 0, 1)) : t;
 		if (isFinite(v)) {
 			range.value = toPos(clamp(v, lo, hi));
@@ -520,7 +541,7 @@ export function knob({ label, min = 0, max = 1, step = 0.01, value = 0, onInput,
 	const el = h('div', { class: 'knob' }, face, label ? h('span', { class: 'knob-label', title: label }, label) : null);
 	const paint = () => {
 		fill.setAttribute('stroke-dasharray', (80.1 * frac(v)).toFixed(2) + ' 106.8');
-		out.value = text(v);
+		showValue(out, text(v));
 		face.setAttribute('aria-valuenow', String(v));
 		face.setAttribute('aria-valuetext', out.value);
 	};
@@ -538,9 +559,13 @@ export function knob({ label, min = 0, max = 1, step = 0.01, value = 0, onInput,
 		face.focus();
 		face.setPointerCapture(e.pointerId);
 		const f0 = frac(v);
+		const v0 = v;
 		const x0 = e.clientX;
 		const y0 = e.clientY;
+		let moved = false;
 		const move = (ev) => {
+			if (!moved && Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 2) moved = true;
+			if (!moved) return;
 			const d = (y0 - ev.clientY + (ev.clientX - x0)) / (ev.shiftKey ? 600 : 150);
 			put(unfrac(f0 + d), false);
 		};
@@ -548,7 +573,7 @@ export function knob({ label, min = 0, max = 1, step = 0.01, value = 0, onInput,
 			face.removeEventListener('pointermove', move);
 			face.removeEventListener('pointerup', up);
 			face.removeEventListener('pointercancel', up);
-			onChange && onChange(v);
+			if (moved && v !== v0 && onChange) onChange(v);
 		};
 		face.addEventListener('pointermove', move);
 		face.addEventListener('pointerup', up);
@@ -567,7 +592,7 @@ export function knob({ label, min = 0, max = 1, step = 0.01, value = 0, onInput,
 		out.select();
 	});
 	const commit = () => {
-		const t = parse ? parse(out.value) : parseHuman(out.value);
+		const t = typedNumber(out.value, unit, parse);
 		el.classList.remove('is-edit');
 		out.tabIndex = -1;
 		if (isFinite(t)) put(t, true);
@@ -582,6 +607,7 @@ export function knob({ label, min = 0, max = 1, step = 0.01, value = 0, onInput,
 		else if (e.key === 'Escape') {
 			paint();
 			el.classList.remove('is-edit');
+			out.tabIndex = -1;
 			face.focus();
 		}
 	});
@@ -647,14 +673,14 @@ export function numberField({ value = 0, step = 0.1, onChange, axis, digits = 4,
 		label.addEventListener('pointerdown', (e) => {
 			e.preventDefault();
 			label.setPointerCapture(e.pointerId);
-			let acc = 0;
 			let last = e.clientX;
-			let base = v;
+			let cur = v;
 			const move = (ev) => {
-				acc += ev.clientX - last;
+				const dx = ev.clientX - last;
 				last = ev.clientX;
 				const k = ev.shiftKey ? 0.1 : ev.ctrlKey || ev.metaKey ? 10 : 1;
-				commit(base + (acc / 6) * step * k);
+				cur = clamp(cur + (dx / 6) * step * k, min, max);
+				commit(cur);
 			};
 			const up = () => {
 				label.removeEventListener('pointermove', move);
@@ -678,6 +704,7 @@ export function numberField({ value = 0, step = 0.1, onChange, axis, digits = 4,
 }
 
 const hexToRgb = (hx) => {
+	if (typeof hx !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hx)) return [255, 255, 255];
 	const n = parseInt(hx.slice(1), 16);
 	return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 };
@@ -709,10 +736,11 @@ function hsvToRgb(hh, sat, v) {
 let openPicker = null;
 
 export function colorField({ value = '#ffffff', onInput, onChange }) {
-	let hsv = rgbToHsv(...hexToRgb(value));
-	let cur = value;
+	const safe = typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : '#ffffff';
+	let hsv = rgbToHsv(...hexToRgb(safe));
+	let cur = safe;
 	const dot = h('button', { type: 'button', class: 'cp-dot', 'aria-label': 'Выбрать цвет' });
-	const hex = h('input', { type: 'text', class: 'num-in hex-in', value, spellcheck: 'false', maxlength: 7, 'aria-label': 'HEX' });
+	const hex = h('input', { type: 'text', class: 'num-in hex-in', value: cur, spellcheck: 'false', maxlength: 7, 'aria-label': 'HEX' });
 	const paintDot = () => {
 		dot.style.background = cur;
 		hex.value = cur;

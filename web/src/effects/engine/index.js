@@ -33,6 +33,7 @@ import { ChronoPart } from './chrono.js';
 import { PixelSortPart } from './pixelsort.js';
 import { TrackPickPart } from './track-pick.js';
 import { ExperimentsPart } from './experiments.js';
+import { GenerativePart } from './generative.js';
 import { MaterialPart } from './material-effects.js';
 import { mixin } from './mixin.js';
 export class EffectsEngine {
@@ -300,7 +301,7 @@ clearTimeout(this._histT);
 this._histT = null;
 this._hist = { undo: [], redo: [], last: this._snap() };
 this._lastT = performance.now();
-this._loop();
+vp.invalidate();
 this.emit();
 saved.entry = null;
 } catch (e) {
@@ -338,6 +339,34 @@ this._histT = null;
 this._histBusy = false;
 this._hist = null;
 this._cancelScreenLoad();
+if (this._scrFile?.media && this._scrFile.media.pause) this._scrFile.media.pause();
+this._scrCur?.tex.dispose();
+this._scrCur = null;
+this._scrDepTex?.dispose();
+this._scrDepTex = null;
+this._scrMTex?.dispose();
+this._scrMTex = null;
+this._scrMF = null;
+this._scrM = null;
+if (this._slit) {
+this._slit.tex.dispose();
+this._slit = null;
+}
+if (this._sort) {
+this._sort.tex.dispose();
+this._sort = null;
+}
+if (this._tp) {
+this._tp.pts.geometry.dispose();
+this._tp.pts.material.dispose();
+this._tp.rt.dispose();
+this._tp = null;
+}
+if (this._mt) {
+this._mt.clouds.clear();
+this._mt.loading.clear();
+this._mt.bad.clear();
+}
 this._D.request = null;
 this._D.busy = false;
 this._offScene?.();
@@ -447,4 +476,4 @@ nav.paintLock = want;
 this.app.viewport.container.classList.toggle('paint-lock', want);
 }
 }
-mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, MaterialPart, CrumblePart, SplatPart);
+mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, GenerativePart, MaterialPart, CrumblePart, SplatPart);

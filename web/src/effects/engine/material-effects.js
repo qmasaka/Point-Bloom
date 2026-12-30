@@ -106,6 +106,7 @@ o.material?.dispose();
 this._materialRoot = null;
 this._materialVolumes = null;
 this._materialFabric = null;
+this._materialInnerVideo = null;
 this._materialHideSource = false;
 }
 _materialVolume(media) {

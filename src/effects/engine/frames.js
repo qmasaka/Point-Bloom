@@ -311,7 +311,9 @@ export class FramesPart {
 	}
 
 	_blankFrame(cols, rows) {
-		return (this._blank ||= new Uint8Array(cols * rows * 4));
+		const n = cols * rows * 4;
+		if (!this._blank || this._blank.length !== n) this._blank = new Uint8Array(n);
+		return this._blank;
 	}
 
 	async disableFrames() {
@@ -424,6 +426,7 @@ export class FramesPart {
 	}
 
 	_framesTick() {
+		if (!this.shared) return;
 		this._chronoExclusive();
 		const F = this._frP();
 		if (!F.chrono) {

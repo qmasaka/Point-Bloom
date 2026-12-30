@@ -59,6 +59,10 @@ const TONE = {
 
 const _box = new THREE.Box3();
 const _tmpBox = new THREE.Box3();
+const _selTmp = new THREE.Box3();
+const _boundSphere = new THREE.Sphere();
+const _headOff = new THREE.Vector3();
+const _pickNdc = new THREE.Vector2();
 
 export class Viewport {
 	constructor(app, container, stage) {
@@ -101,7 +105,8 @@ export class Viewport {
 		});
 		this.canvas.addEventListener('webglcontextrestored', () => {
 			this.contextLost = false;
-			this.resize();
+			this._buildEnv();
+			this.resize(true);
 			app.display && app.display.apply();
 			this.invalidate();
 			app.toast && app.toast('Графика восстановлена, сцена обновлена', 'ok', 2500);
@@ -127,10 +132,7 @@ export class Viewport {
 		this.grid = new Grid();
 		this.scene.add(this.grid);
 
-		const pmrem = new THREE.PMREMGenerator(this.renderer);
-		this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-		pmrem.dispose();
-		this.scene.environment = this.envTexture;
+		this._buildEnv();
 		this.headlight = new THREE.DirectionalLight(0xffffff, 1.4);
 		this.scene.add(this.headlight, this.headlight.target);
 
@@ -157,10 +159,21 @@ export class Viewport {
 		);
 		this.tc.addEventListener('change', () => this.invalidate());
 
-		this.ro = new ResizeObserver(() => this.resize());
+		this.ro = new ResizeObserver(() => this.requestResize());
 		this.ro.observe(stage);
 		this.resize();
 		this.applyRenderSettings();
+	}
+
+	_buildEnv() {
+		this._envRT?.dispose();
+		const pmrem = new THREE.PMREMGenerator(this.renderer);
+		const envScene = new RoomEnvironment();
+		this._envRT = pmrem.fromScene(envScene, 0.04);
+		envScene.dispose();
+		pmrem.dispose();
+		this.envTexture = this._envRT.texture;
+		this.scene.environment = this.envTexture;
 	}
 
 	applyRenderSettings() {
@@ -182,14 +195,28 @@ export class Viewport {
 		this.invalidate();
 	}
 
-	resize() {
+	requestResize() {
+		this._resizePending = true;
+		this.invalidate();
+	}
+
+	_flushResize() {
+		if (!this._resizePending || this.recLock) return;
+		this._resizePending = false;
+		this.resize();
+	}
+
+	resize(force = false) {
 		if (this.recLock) return;
 		const pr = this._pr();
-		if (Math.abs(this.renderer.getPixelRatio() - pr) > 1e-6) this.renderer.setPixelRatio(pr);
 		const w = Math.max(1, this.stage.clientWidth);
 		const h = Math.max(1, this.stage.clientHeight);
 		this.size = { width: w, height: h };
-		this.renderer.setSize(w, h, false);
+		const samePr = Math.abs(this.renderer.getPixelRatio() - pr) <= 1e-6;
+		if (force || !samePr || this.canvas.width !== Math.floor(w * pr) || this.canvas.height !== Math.floor(h * pr)) {
+			if (!samePr) this.renderer.setPixelRatio(pr);
+			this.renderer.setSize(w, h, false);
+		}
 		this.app.nav?.applyCamera();
 		this.invalidate();
 	}
@@ -226,7 +253,7 @@ export class Viewport {
 	updateSceneBounds() {
 		this.getBounds(this.root, _box);
 		this.sceneBox = _box.clone();
-		this.sceneRadius = _box.isEmpty() ? 1 : Math.max(_box.getBoundingSphere(new THREE.Sphere()).radius, 1e-4);
+		this.sceneRadius = _box.isEmpty() ? 1 : Math.max(_box.getBoundingSphere(_boundSphere).radius, 1e-4);
 		this.updateSelectionBox();
 	}
 
@@ -237,8 +264,7 @@ export class Viewport {
 		} else {
 			const box = this.selBox.box;
 			box.makeEmpty();
-			const tmp = new THREE.Box3();
-			for (const o of list) box.union(this.getBounds(o, tmp, preciseSkin));
+			for (const o of list) box.union(this.getBounds(o, _selTmp, preciseSkin));
 			this.selBox.visible = !box.isEmpty();
 		}
 		this.invalidate();
@@ -251,8 +277,9 @@ export class Viewport {
 
 	pick(clientX, clientY) {
 		const rect = screenRect(this.canvas);
-		const ndc = new THREE.Vector2(((clientX - rect.left) / rect.width) * 2 - 1, -(((clientY - rect.top) / rect.height) * 2 - 1));
-		this.raycaster.setFromCamera(ndc, this.camera);
+		if (rect.width < 1 || rect.height < 1) return null;
+		_pickNdc.set(((clientX - rect.left) / rect.width) * 2 - 1, -(((clientY - rect.top) / rect.height) * 2 - 1));
+		this.raycaster.setFromCamera(_pickNdc, this.camera);
 		const nav = this.app.nav;
 		const fov = THREE.MathUtils.degToRad(this.app.settings.render.fov);
 		const wpp = (2 * nav.distance * Math.tan(fov / 2)) / this.size.height;
@@ -271,6 +298,7 @@ export class Viewport {
 	}
 
 	render() {
+		this._flushResize();
 		const app = this.app;
 		const nav = app.nav;
 		const o = app.settings.overlays;
@@ -279,16 +307,20 @@ export class Viewport {
 		this.grid.visible = showGrid;
 		this.grid.material.uniforms.uAxes.value = o.axes && !this.fxHide ? 1 : 0;
 		if (showGrid) this.grid.update(nav, this.camera);
-		app.display.updateUniforms(this.camera, this.size, nav);
+		if (!this.fxHide) app.display.updateUniforms(this.camera, this.size, nav);
 
 		if (this.headlight.visible) {
 			const cam = this.camera;
-			const off = new THREE.Vector3(-0.6, 0.9, 0.4).multiplyScalar(nav.distance).applyQuaternion(cam.quaternion);
-			this.headlight.position.copy(nav.target).add(off);
+			_headOff.set(-0.6, 0.9, 0.4).multiplyScalar(nav.distance).applyQuaternion(cam.quaternion);
+			this.headlight.position.copy(nav.target).add(_headOff);
 			this.headlight.target.position.copy(nav.target);
 			this.headlight.target.updateMatrixWorld();
 		}
-		this.splatView.update(this.camera);
+		if (this.fxHide) {
+			if (this.splatView.group.visible) this.splatView.group.visible = false;
+		} else {
+			this.splatView.update(this.camera);
+		}
 		if (this.renderHook) this.renderHook(this.renderer, this.scene, this.camera);
 		else this.renderer.render(this.scene, this.camera);
 		const now = performance.now();
@@ -310,6 +342,11 @@ export class Viewport {
 			return;
 		}
 		if (fx?.recording || fx?.animBusy) return;
+		if (!document.hasFocus()) {
+			this._qLow = 0;
+			this._qEma = 0;
+			return;
+		}
 		const sustained = !!fx?.active && dt > 150 && (this._prevDt || 0) > 150;
 		this._prevDt = dt;
 		if (dt > 150 && !sustained) return;
@@ -337,22 +374,18 @@ export class Viewport {
 
 	setScale(v) {
 		this._qs = v;
-		this.resize();
-		if (!this._rescaling) {
-			this._rescaling = true;
-			try {
-				this.render();
-			} finally {
-				this._rescaling = false;
-			}
-		}
+		this.requestResize();
 	}
 
 	frame(now) {
-		const off = this.app.ui?.effectsEngine?._recOff;
+		this._flushResize();
+		const fx = this.app.ui?.effectsEngine;
+		const off = fx?._recOff;
 		const dtA = off ? (off.busy ? 0 : 1 / off.fps) : Math.min(0.1, (now - (this._animT || now)) / 1000);
 		this._animT = now;
 		this.app.anim?.tick(dtA);
+		this.app.media?.update(dtA);
+		if (fx?.active) fx._tick(now);
 		const animating = this.app.nav.tick(now);
 		if (this.dirty || animating) {
 			this.dirty = false;
@@ -365,7 +398,8 @@ export class Viewport {
 		const loop = (now) => {
 			requestAnimationFrame(loop);
 			if (this.contextLost || document.hidden) return;
-			const cap = this.app.settings.render.fpsCap || perf.maxFps;
+			const off = this.app.ui?.effectsEngine?._recOff;
+			const cap = off ? 0 : this.app.settings.render.fpsCap || perf.maxFps;
 			if (cap && now - lastF < 1000 / cap - 3) return;
 			lastF = now;
 			this.frame(now);
@@ -374,7 +408,10 @@ export class Viewport {
 		document.addEventListener('visibilitychange', () => {
 			if (document.hidden) return;
 			lastF = 0;
-			this._animT = performance.now();
+			const now = performance.now();
+			this._animT = now;
+			const fx = this.app.ui?.effectsEngine;
+			if (fx?.active) fx._lastT = now;
 			this.invalidate();
 		});
 	}

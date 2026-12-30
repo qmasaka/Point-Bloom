@@ -69,7 +69,13 @@ export function createSplatControls(app, { selectedOnly = true, viewTitle = 'ÐŸÐ
 		if ('depth' in patch) app.viewport.updateSelectionBox();
 		clearTimeout(timer);
 		timer = setTimeout(() => {
-			for (const o of list) applySplat(o);
+			let updated = false;
+			for (const o of list) {
+				if (!o.parent || !o.userData.splat) continue;
+				applySplat(o);
+				updated = true;
+			}
+			if (!updated) return;
 			app.viewport.updateSceneBounds();
 			app.viewport.invalidate();
 			app.bus.emit('scene');

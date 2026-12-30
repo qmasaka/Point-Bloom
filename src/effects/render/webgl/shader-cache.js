@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { perf } from '../../../core/perf.js';
 import { waitPrograms } from './programs.js';
 import { FX_GUARDS, specializeFx } from './specialize.js';
 import { frag } from '../../shaders/glsl/frag.js';
@@ -45,7 +46,7 @@ export class ShaderCachePart {
 			return;
 		}
 		if (!this._fxDeb) this._fxDeb = now;
-		if (now - this._fxDeb < 250) return;
+		if (now - this._fxDeb < (add ? 60 : 250)) return;
 		this._fxDeb = 0;
 		this._fxApply(add || new Set(), add ? null : stale);
 	}
@@ -92,7 +93,7 @@ export class ShaderCachePart {
 		const L = this.state.layers;
 		const fb = L.feedback;
 		const dm = L.datamosh;
-		return this._gradeOn() || (this.state.look.bloom || 0) > 0.01 || (this.state.look.aberration || 0) > 0.01 || !!(fb && fb.on && fb.amount > 0.01) || !!(dm && dm.on);
+		return this._gradeOn() || (this.state.look.bloom || 0) > 0.01 || (this.state.look.aberration || 0) > 0.01 || !!(fb && fb.on && fb.amount > 0.01) || !!(dm && dm.on) || L.liquid.on || L.raster.on;
 	}
 
 	_fxSig(set) {
@@ -262,7 +263,8 @@ export class ShaderCachePart {
 		try {
 			if (this.hasModel && !this.pm.ready) {
 				const saved = this.state.count;
-				this.state.count = Math.max(20000, Math.min(2000000, this.app.settings.point.surfaceCount));
+				const maxFxCount = perf.isApple ? 2000000 : perf.windows ? (perf.tier === 'high' ? 450000 : perf.tier === 'mid' ? 160000 : 100000) : perf.tier === 'high' ? 1000000 : 250000;
+				this.state.count = Math.max(20000, Math.min(maxFxCount, this.app.settings.point.surfaceCount));
 				this._quiet = true;
 				try {
 					await this._cloudFor('model');

@@ -283,35 +283,38 @@ export class AudioPart {
 
 	_analyse(dt) {
 		const a = this.state.audio;
+		const lv = this.levels;
 		let bass = 0, mid = 0, high = 0;
 		if (this.analyser && this.playing) {
+			this._silentFrames = 0;
 			this.analyser.getByteFrequencyData(this.freqData);
 			const n = this.freqData.length;
 			const sr = this.ctx.sampleRate;
-			const binHz = sr / this.analyser.fftSize;
-			const bin = (hz) => Math.min(n, Math.max(0, Math.round(hz / binHz)));
+			const invBinHz = this.analyser.fftSize / sr;
+			const bin = (hz) => Math.min(n, Math.max(0, Math.round(hz * invBinHz)));
+			const freq = this.freqData;
 			const mean = (i0, i1) => {
 				let s = 0;
-				for (let i = i0; i < i1; i++) s += this.freqData[i];
+				for (let i = i0; i < i1; i++) s += freq[i];
 				return s / (Math.max(1, i1 - i0) * 255);
 			};
-			const bRaw = mean(bin(30), Math.max(bin(30) + 1, bin(250)));
-			const mRaw = mean(bin(250), bin(4000));
-			const hRaw = mean(bin(4000), bin(12000));
+			const b30 = bin(30), b250 = bin(250), b4k = bin(4000), b12k = bin(12000);
+			const bRaw = mean(b30, Math.max(b30 + 1, b250));
+			const mRaw = mean(b250, b4k);
+			const hRaw = mean(b4k, b12k);
 			const auto = a.auto !== false;
 			const g = a.gain;
 			const AG = (this._agc ||= {});
-			const norm = (key, raw) => (auto ? clamp(this._follow(AG, key, raw, dt, 0.1) * (g / 1.3), 0, 1) : clamp(raw * g * 1.15 * (key === 'mid' ? 1.2 : key === 'high' ? 1.8 : 1), 0, 1));
-			const bN = norm('bass', bRaw);
-			const mN = norm('mid', mRaw);
-			const hN = norm('high', hRaw);
-			const b0 = bin(30), b1 = Math.max(b0 + 2, bin(220));
+			const bN = auto ? clamp(this._follow(AG, 'bass', bRaw, dt, 0.1) * (g / 1.3), 0, 1) : clamp(bRaw * g * 1.15, 0, 1);
+			const mN = auto ? clamp(this._follow(AG, 'mid', mRaw, dt, 0.1) * (g / 1.3), 0, 1) : clamp(mRaw * g * 1.15 * 1.2, 0, 1);
+			const hN = auto ? clamp(this._follow(AG, 'high', hRaw, dt, 0.1) * (g / 1.3), 0, 1) : clamp(hRaw * g * 1.15 * 1.8, 0, 1);
+			const b0 = b30, b1 = Math.max(b0 + 2, bin(220));
 			const prev = (this._prevBass ||= new Float32Array(n));
 			let flux = 0;
 			for (let i = b0; i < b1; i++) {
-				const d = this.freqData[i] - prev[i];
+				const d = freq[i] - prev[i];
 				if (d > 0) flux += d;
-				prev[i] = this.freqData[i];
+				prev[i] = freq[i];
 			}
 			flux /= (b1 - b0) * 255;
 			const H = this._beatHist;
@@ -326,40 +329,55 @@ export class AudioPart {
 			const now = performance.now();
 			if (flux > thr && bN > 0.12 && now - this._lastBeat > 160) {
 				this._lastBeat = now;
-				this.levels.beat = clamp(0.65 + (flux - thr) / Math.max(thr, 0.02), 0.65, 1);
+				lv.beat = clamp(0.65 + (flux - thr) / Math.max(thr, 0.02), 0.65, 1);
 				this._markBeat();
 			}
 			const kA = 1 - Math.pow(0.001, dt * 9);
 			const kR = 1 - Math.pow(0.001, dt * 2.6);
-			const lag = (cur, raw) => cur + (raw - cur) * (raw > cur ? kA : kR);
-			bass = lag(this.levels.bass, bN);
-			mid = lag(this.levels.mid, mN);
-			high = lag(this.levels.high, hN);
+			bass = lv.bass + (bN - lv.bass) * (bN > lv.bass ? kA : kR);
+			mid = lv.mid + (mN - lv.mid) * (mN > lv.mid ? kA : kR);
+			high = lv.high + (hN - lv.high) * (hN > lv.high ? kA : kR);
 			const gs = a.gain * 1.15;
+			const spanN = n * 0.55;
 			for (let i = 0; i < 64; i++) {
-				const f0 = Math.floor(Math.pow(i / 64, 2) * n * 0.55);
-				const f1 = Math.max(f0 + 1, Math.floor(Math.pow((i + 1) / 64, 2) * n * 0.55));
+				const q0 = i / 64, q1 = (i + 1) / 64;
+				const f0 = Math.floor(q0 * q0 * spanN);
+				const f1 = Math.max(f0 + 1, Math.floor(q1 * q1 * spanN));
 				let s = 0;
-				for (let j = f0; j < f1; j++) s += this.freqData[j];
+				for (let j = f0; j < f1; j++) s += freq[j];
 				const v = Math.min(1, (s / ((f1 - f0) * 255)) * gs * (1 + i / 40));
 				this.spec[i] += (v - this.spec[i]) * (v > this.spec[i] ? 0.6 : 0.15);
 			}
 		} else if (a.idle) {
+			this._silentFrames = 0;
 			const t = this._time;
 			bass = 0.3 + 0.22 * Math.sin(t * 1.3);
 			mid = 0.28 + 0.2 * Math.sin(t * 1.9 + 1);
 			high = 0.22 + 0.15 * Math.sin(t * 2.7 + 2);
-			if (Math.sin(t * 2.2) > 0.96) this.levels.beat = Math.max(this.levels.beat, 0.8);
+			if (Math.sin(t * 2.2) > 0.96) lv.beat = Math.max(lv.beat, 0.8);
 			for (let i = 0; i < 64; i++) this.spec[i] = 0.2 + 0.15 * Math.sin(t * 2 + i * 0.4) * Math.sin(t * 0.7 + i * 0.1);
 		} else {
-			const k = 1 - Math.pow(0.001, dt * 3);
-			bass = this.levels.bass * (1 - k);
-			mid = this.levels.mid * (1 - k);
-			high = this.levels.high * (1 - k);
-			for (let i = 0; i < 64; i++) this.spec[i] *= 1 - k;
+			if (lv.bass < 1e-4 && lv.mid < 1e-4 && lv.high < 1e-4 && lv.beat < 1e-4 && this._silentFrames) return;
+			const decay = Math.pow(0.001, dt * 3);
+			bass = lv.bass * decay;
+			mid = lv.mid * decay;
+			high = lv.high * decay;
+			let maxS = 0;
+			for (let i = 0; i < 64; i++) {
+				const v = (this.spec[i] *= decay);
+				if (v > maxS) maxS = v;
+			}
+			if (bass < 1e-4 && mid < 1e-4 && high < 1e-4 && lv.beat < 1e-4 && maxS < 1e-4) {
+				bass = mid = high = 0;
+				this.spec.fill(0);
+				this._silentFrames = 1;
+			}
 		}
-		const beat = this.levels.beat * Math.pow(0.0008, dt);
-		this.levels = { bass, mid, high, beat };
+		const beat = lv.beat * Math.pow(0.0008, dt);
+		lv.bass = bass;
+		lv.mid = mid;
+		lv.high = high;
+		lv.beat = beat < 1e-4 ? 0 : beat;
 		if (!this.specTex) return;
 		const d = this.specTex.image.data;
 		let changed = false;

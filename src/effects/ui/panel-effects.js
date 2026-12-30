@@ -12,6 +12,7 @@ import { attachPreview } from './fx-previews.js';
 import { SHAPES as POINT_SHAPE_LIST } from '../../ui/panels/points.js';
 import { FX_GROUP_NAMES, FX_LAYERS } from '../state/layers.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
+import { GENERATIVE_IDS } from '../state/generative-layers.js';
 import { FX_PALETTES, BANDS, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
 import { createSplatControls } from '../../ui/splat-controls.js';
@@ -197,7 +198,7 @@ function colorChoice(L, key, done, natural = false) {
 	if (natural) mkChip('model', 'Естественные цвета модели', { background: 'conic-gradient(#ff3d6e, #ffd90f, #7cff6b, #00f0ff, #b06bff, #ff3d6e)' });
 	mkChip('auto', 'Цвета палитры');
 	for (const c of TRACK_COLORS) mkChip(c, c, { background: c });
-	const custom = colorField({ value: L[key] === 'auto' ? '#ffffff' : L[key], onInput: (v) => pick(v, true), onChange: done });
+	const custom = colorField({ value: L[key] === 'auto' || L[key] === 'model' ? '#ffffff' : L[key], onInput: (v) => pick(v, true), onChange: done });
 	wrap.append(row, custom.el);
 	function mark() {
 		for (const [v, b] of chips) b.classList.toggle('is-active', v === L[key]);
@@ -450,6 +451,10 @@ export function createEffectsPanel(app, root, engine) {
 	const secMorph = section('Морфинг', { key: 'fx-morph' }, morphBox);
 
 	const pickers = new Set();
+	const meterVis = new WeakMap();
+	const meterIO = new IntersectionObserver((es) => {
+		for (let i = 0; i < es.length; i++) meterVis.set(es[i].target, es[i].isIntersecting);
+	});
 	function levelMeter(L, onThr, onSave) {
 		const fill = h('div', { class: 'fx-lvl-fill' });
 		const mark = h('div', { class: 'fx-lvl-mark' });
@@ -457,10 +462,9 @@ export function createEffectsPanel(app, root, engine) {
 		const num = h('div', { class: 'fx-lvl-num' });
 		const lab = h('div', { class: 'fx-lvl-lab' });
 		const el = h('div', { class: 'fx-lvl' }, bar, h('div', { class: 'fx-lvl-row' }, lab, num));
-		let vis = false;
-		new IntersectionObserver((es) => { vis = es[es.length - 1].isIntersecting; }).observe(el);
+		meterIO.observe(el);
 		function draw() {
-			if (!vis || el.hidden) return;
+			if (!meterVis.get(el) || el.hidden) return;
 			const v = engine._bandLevel(L);
 			const gate = L.amode === 'gate';
 			const hot = gate && v > L.thr;
@@ -482,28 +486,58 @@ export function createEffectsPanel(app, root, engine) {
 			const up = () => {
 				bar.removeEventListener('pointermove', set);
 				bar.removeEventListener('pointerup', up);
+				bar.removeEventListener('pointercancel', up);
 				onSave();
 			};
 			bar.setPointerCapture(e.pointerId);
 			bar.addEventListener('pointermove', set);
 			bar.addEventListener('pointerup', up);
+			bar.addEventListener('pointercancel', up);
 			set(e);
 		});
 		const api = { el, draw };
 		pickers.add(api);
 		return api;
 	}
-	(function pickerLoop() {
-		let last = 0;
-		const tick = (now) => {
-			requestAnimationFrame(tick);
-			if (!engine.active || now - last < 40) return;
-			last = now;
-			for (const p of pickers) p.draw();
-			if (!engine._scrubUser) morphScrub.set(engine.morphing ? Math.round(engine.morph * 100) : 0);
-		};
-		requestAnimationFrame(tick);
-	})();
+	const liveTasks = [];
+	let prepChip = null;
+	let pickerRaf = 0;
+	let pickerLast = 0;
+	let slowLast = 0;
+	let lastMorphPct = -1;
+	let prepT = 0;
+	const runPickerTick = (now) => {
+		pickerRaf = 0;
+		if (!engine.active) {
+			prepT = 0;
+			if (prepChip) prepChip.classList.remove('is-on');
+			return;
+		}
+		pickerRaf = requestAnimationFrame(runPickerTick);
+		if (now - pickerLast < 40) return;
+		pickerLast = now;
+		for (const p of pickers) p.draw();
+		if (engine._scrubUser) lastMorphPct = -1;
+		else {
+			const pct = engine.morphing ? Math.round(engine.morph * 100) : 0;
+			if (pct !== lastMorphPct) {
+				lastMorphPct = pct;
+				morphScrub.set(pct);
+			}
+		}
+		if (now - slowLast >= 120) {
+			slowLast = now;
+			for (let i = 0; i < liveTasks.length; i++) liveTasks[i]();
+			if (prepChip) {
+				const busy = engine.fxPreparing?.();
+				prepT = busy ? prepT || now : 0;
+				prepChip.classList.toggle('is-on', !!busy && now - prepT > 330);
+			}
+		}
+	};
+	const ensurePicker = () => {
+		if (engine.active && !pickerRaf) pickerRaf = requestAnimationFrame(runPickerTick);
+	};
 
 	{
 		const pct = (v) => Math.round(v * 100);
@@ -599,7 +633,7 @@ export function createEffectsPanel(app, root, engine) {
 		bloom: { id: 'bloom', name: 'Блум', icon: 'sparkle', hint: 'Вспышка и усиление свечения точек' },
 	};
 	const getLayerDef = (id) => EXTRA_ANIM_LAYERS[id] || FX_LAYERS.find((x) => x.id === id) || { id, name: id, icon: 'sparkle', hint: '' };
-	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS];
+	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS, ...GENERATIVE_IDS];
 	let toggleAnim = () => {};
 	let chronoStat = null;
 	const animQuickBtn = button({
@@ -687,14 +721,16 @@ export function createEffectsPanel(app, root, engine) {
 					stat.textContent = t;
 					map.hidden = !I.hasMap;
 					const now = performance.now();
-					if (I.hasMap && now - (depthUpd.t || 0) > 160) {
-						depthUpd.t = now;
-						engine.drawDepthMap(map);
-					} else if (I.hasMap && !depthUpd.pend) {
-						depthUpd.pend = setTimeout(() => {
-							depthUpd.pend = 0;
-							depthUpd();
-						}, 200);
+					if (I.hasMap && engine.active && map.offsetParent) {
+						if (now - (depthUpd.t || 0) > 160) {
+							depthUpd.t = now;
+							engine.drawDepthMap(map);
+						} else if (!depthUpd.pend) {
+							depthUpd.pend = setTimeout(() => {
+								depthUpd.pend = 0;
+								depthUpd();
+							}, 200);
+						}
 					}
 					goBtn.hidden = I.src !== 'ai';
 					goBtn.disabled = !I.media || I.phase === 'loading';
@@ -794,7 +830,7 @@ export function createEffectsPanel(app, root, engine) {
 					};
 					const keys = ['a', 'b', 'c'];
 					const live = () => {
-						if (!row.isConnected) return;
+						if (!row.isConnected || !engine.active) return;
 						const active = engine.parallaxActiveSlot();
 						slots.forEach((s, i) => {
 							s.slot.hidden = L[keys[i]] !== 'photo';
@@ -802,7 +838,7 @@ export function createEffectsPanel(app, root, engine) {
 						});
 						row.hidden = slots.every((s) => s.slot.hidden);
 					};
-					setInterval(live, 140);
+					liveTasks.push(live);
 					app.bus.on('fx', refresh);
 					refresh();
 				} else if (ex.type === 'select') {
@@ -1393,11 +1429,11 @@ export function createEffectsPanel(app, root, engine) {
 	let lastRenderSig = '';
 
 	const formatTimecode = (sec) => {
-		const s = Math.max(0, sec || 0);
-		const m = Math.floor(s / 60);
-		const rem = (s % 60).toFixed(1);
+		const total = Math.round(Math.max(0, sec || 0) * 10);
+		const m = Math.floor(total / 600);
+		const rem = (total % 600) / 10;
 		const mm = String(m).padStart(2, '0');
-		const ss = rem < 10 ? '0' + rem : rem;
+		const ss = (rem < 10 ? '0' : '') + rem.toFixed(1);
 		return `${mm}:${ss}`;
 	};
 
@@ -1519,6 +1555,7 @@ export function createEffectsPanel(app, root, engine) {
 	});
 
 	const addCamKey = () => {
+		selSet.clear();
 		selKey = engine.animAddKey();
 		selClip = null;
 		animSync();
@@ -1579,12 +1616,13 @@ export function createEffectsPanel(app, root, engine) {
 		};
 		b.addEventListener('pointerdown', (e) => {
 			e.preventDefault();
+			stop();
 			stepDur(dir, e.shiftKey);
 			t1 = setTimeout(() => {
 				t2 = setInterval(() => stepDur(dir, e.shiftKey), 70);
 			}, 380);
 		});
-		for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) b.addEventListener(ev, stop);
+		for (const ev of ['pointerup', 'pointerleave', 'pointercancel', 'blur']) b.addEventListener(ev, stop);
 		return b;
 	};
 	aDurBox.append(h('span', { class: 'fx-anim-stepper' }, mkStep(1, 'caret-up'), mkStep(-1, 'caret-down')));
@@ -2634,6 +2672,7 @@ export function createEffectsPanel(app, root, engine) {
 				e.stopPropagation();
 				e.preventDefault();
 				engine.animPause();
+				selSet.clear();
 				selKey = k;
 				selClip = null;
 				isDraggingItem = true;
@@ -3014,20 +3053,27 @@ export function createEffectsPanel(app, root, engine) {
 		for (const [k, el] of keyEls) el.classList.toggle('is-sel', k === selKey);
 	};
 	let shownPlaying = null;
+	let lastTimeStr = '';
 	function syncPlayhead() {
 		const durTotal = st.anim.dur || 8;
 		const frac = Math.min(1, Math.max(0, engine.animT / durTotal));
 		const pct = (frac * 100).toFixed(2) + '%';
-
-		rulerNeedle.style.left = pct;
+		let nextScroll = -1;
 		if (animZoom > 1 && !isScrubbing && !isDraggingItem && engine.animPlaying) {
 			const viewW = scroller.clientWidth;
+			const curLeft = scroller.scrollLeft;
 			const x = frac * viewW * animZoom;
-			if (x < scroller.scrollLeft + viewW * 0.04 || x > scroller.scrollLeft + viewW * 0.92) scroller.scrollLeft = Math.max(0, x - viewW * 0.12);
+			if (x < curLeft + viewW * 0.04 || x > curLeft + viewW * 0.92) nextScroll = Math.max(0, x - viewW * 0.12);
 		}
+		rulerNeedle.style.left = pct;
 		playheadLine.style.left = pct;
+		if (nextScroll >= 0) scroller.scrollLeft = nextScroll;
 
-		aTimeCur.textContent = formatTimecode(engine.animT);
+		const timeStr = formatTimecode(engine.animT);
+		if (timeStr !== lastTimeStr) {
+			lastTimeStr = timeStr;
+			aTimeCur.textContent = timeStr;
+		}
 		if (shownPlaying === engine.animPlaying) return;
 		shownPlaying = engine.animPlaying;
 		aPlay.replaceChildren(h('span', { class: 'ic-wrap', html: icon(shownPlaying ? 'pause' : 'play', 18) }));
@@ -3160,14 +3206,8 @@ export function createEffectsPanel(app, root, engine) {
 	const recOpts = recDefaults();
 	const saveRecOpts = () => saveRecDefaults(recOpts);
 
-	const prepChip = h('div', { class: 'fx-prep', role: 'status' }, 'Готовлю эффект…');
+	prepChip = h('div', { class: 'fx-prep', role: 'status' }, 'Готовлю эффект…');
 	document.getElementById('viewport').append(prepChip);
-	let prepT = 0;
-	setInterval(() => {
-		const busy = engine.active && engine.fxPreparing?.();
-		prepT = busy ? prepT || performance.now() : 0;
-		prepChip.classList.toggle('is-on', !!busy && performance.now() - prepT > 330);
-	}, 120);
 
 	const recPop = h('div', { class: 'fx-rec-pop popover', hidden: true });
 	document.getElementById('viewport').append(recPop);
@@ -3278,7 +3318,19 @@ export function createEffectsPanel(app, root, engine) {
 	const leftBtn = iconButton({ icon: 'stack', title: 'Список эффектов', cls: 'fx-left-btn', onClick: () => document.getElementById('fxLeft').classList.toggle('fx-left-open') });
 	bar.append(leftBtn, playBtn, camBtn, paintBtn, barMeters.el, h('span', { class: 'fx-bar-sep' }), bgWrap, orthoBtn, focusBtn, h('span', { class: 'fx-bar-sep' }), recBtn, keyAnimBtn, recTime);
 
+	let formsDirty = false;
 	function sync() {
+		if (!engine.active) {
+			if (prepChip) prepChip.classList.remove('is-on');
+			prepT = 0;
+			return;
+		}
+		ensurePicker();
+		if (formsDirty) {
+			formsDirty = false;
+			renderForms();
+			syncMorph();
+		}
 		if (chronoStat) {
 			const I = engine.chronoInfo();
 			const ai = I.mask === 'person';
@@ -3422,11 +3474,16 @@ export function createEffectsPanel(app, root, engine) {
 		if (!engine.recording) recTime.textContent = '';
 	}
 	app.bus.on('fx', () => {
+		if (!engine.active) return;
 		sync();
 		refreshForms();
 		syncMorph();
 	});
 	app.bus.on('media', () => {
+		if (!engine.active) {
+			formsDirty = true;
+			return;
+		}
 		sync();
 		refreshForms();
 		setTimeout(sync, 700);
@@ -3436,6 +3493,10 @@ export function createEffectsPanel(app, root, engine) {
 		sync();
 	});
 	app.bus.on('scene', () => {
+		if (!engine.active) {
+			formsDirty = true;
+			return;
+		}
 		renderForms();
 		syncMorph();
 		sync();
@@ -3466,16 +3527,24 @@ function $bar() {
 function makeMeters(small = false) {
 	const items = [['bass', 'Бас'], ['mid', 'Сер.'], ['high', 'Верх'], ['beat', 'Бит']];
 	const bars = {};
+	const prev = {};
 	const el = h('div', { class: 'fx-meters' + (small ? ' is-small' : '') });
 	for (const [k, label] of items) {
 		const i = h('i');
 		bars[k] = i;
+		prev[k] = -1;
 		el.append(h('div', { class: 'fx-meter', 'data-tip': label }, h('div', { class: 'fx-meter-track' }, i), small ? null : h('span', {}, label)));
 	}
 	return {
 		el,
 		set(lv) {
-			for (const k in bars) bars[k].style.transform = `scaleY(${Math.max(0.03, Math.min(1, lv[k] || 0))})`;
+			for (const k in bars) {
+				const v = Math.max(0.03, Math.min(1, lv[k] || 0));
+				if (Math.abs(v - prev[k]) > 0.004) {
+					prev[k] = v;
+					bars[k].style.transform = `scaleY(${v})`;
+				}
+			}
 		},
 	};
 }

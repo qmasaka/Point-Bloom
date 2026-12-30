@@ -1,9 +1,13 @@
-const CACHE = 'point-bloom-v3';
+const CACHE = 'point-bloom-v4';
 const PINNED = /^https:\/\/cdn\.jsdelivr\.net\/npm\/(three|@fontsource[^/]*\/[^/]+)@/;
 const isPinned = (u) => PINNED.test(u.href);
 const isOwn = (u) => u.origin === location.origin && !u.pathname.startsWith('/vendor/mediapipe/');
 const keep = async (r, res) => {
-	if (res.ok && res.type !== 'opaque') (await caches.open(CACHE)).put(r, res.clone());
+	if (res.ok && res.type !== 'opaque') {
+		try {
+			await (await caches.open(CACHE)).put(r, res.clone());
+		} catch (_) {}
+	}
 	return res;
 };
 
@@ -18,7 +22,7 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('message', (e) => {
-	if (!e.data || e.data.type !== 'warm') return;
+	if (!e.data || e.data.type !== 'warm' || !Array.isArray(e.data.urls)) return;
 	e.waitUntil(
 		Promise.allSettled(
 			e.data.urls.map(async (href) => {
@@ -47,7 +51,7 @@ self.addEventListener('fetch', (e) => {
 				const hit = await caches.match(r);
 				if (hit) return hit;
 				if (r.mode === 'navigate') {
-					const idx = await caches.match('/');
+					const idx = (await caches.match('./')) || (await caches.match('/'));
 					if (idx) return idx;
 				}
 				throw err;

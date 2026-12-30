@@ -253,9 +253,7 @@ export function createTextSection(app) {
 		if (target) {
 			pts.material.dispose();
 			const apply = (state) => {
-				const old = target.geometry;
 				target.geometry = state.geometry;
-				if (old !== state.geometry) old.dispose();
 				target.name = state.name;
 				textOptions.set(target, state.options);
 				textPanels.get(app)?.sync(target, state.options);
@@ -267,9 +265,11 @@ export function createTextSection(app) {
 			const now = performance.now();
 			const top = history.mergeTarget((c) => c.textTarget === target, 1200);
 			if (top) {
+				const stale = top.after?.geometry;
 				top.after = after;
 				top.t = now;
 				history.replay(() => top.redo());
+				if (stale && stale !== top.before?.geometry && stale !== after.geometry) stale.dispose();
 				history.emit();
 			} else {
 				history.push({
@@ -290,7 +290,6 @@ export function createTextSection(app) {
 				label: 'Создать текст из точек',
 				undo() {
 					app.model.remove(pts);
-					pts.geometry.dispose();
 					save(display);
 				},
 				redo() {

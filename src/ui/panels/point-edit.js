@@ -103,26 +103,31 @@ export function createPointEditSection(app) {
 	const sideNote = h('div', { class: 'field-hint hint' });
 	const sec = section('Правка точек', { key: 'p-edit' }, sideNote, toggle);
 
+	let wasOpen = false;
 	function sync() {
 		const t = pe.target();
 		const n = t ? t.geometry.attributes.position.count : 0;
 		const text = !t ? 'Выберите облако точек в сцене. Если у вас сетка, сначала создайте из неё облако точек выше.' : `Облако: ${formatInt(n)} точек. Выделите нужные и удалите или перекрасьте их.`;
-		note.textContent = text;
-		sideNote.textContent = text;
+		if (note.textContent !== text) note.textContent = sideNote.textContent = text;
 		toggle.disabled = !t && !pe.active;
-		toggle.querySelector('.btn-label').textContent = pe.active ? 'Готово' : 'Выделять точки';
+		const lbl = pe.active ? 'Готово' : 'Выделять точки';
+		const lblEl = toggle.querySelector('.btn-label');
+		if (lblEl.textContent !== lbl) lblEl.textContent = lbl;
 		toggle.classList.toggle('is-active', pe.active);
-		panel.hidden = !pe.active;
+		const open = !!pe.active;
+		panel.hidden = !open;
 		methodBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.method === pe.tool)));
 		mode.set(pe.mode);
 		rowRadius.hidden = pe.tool !== 'brush';
 		radius.set(pe.radius);
-		count.textContent = t ? `Выбрано: ${formatInt(pe.count)} из ${formatInt(n)}` : '';
+		const cntTxt = t ? `Выбрано: ${formatInt(pe.count)} из ${formatInt(n)}` : '';
+		if (count.textContent !== cntTxt) count.textContent = cntTxt;
 		const has = !!t && pe.count > 0;
 		bDel.disabled = !has;
 		bPaint.disabled = !has;
-		keys.hidden = !pe.active;
-		place();
+		keys.hidden = !open;
+		if (open && !wasOpen) place();
+		wasOpen = open;
 	}
 	app.bus.on('pointedit', sync);
 	app.bus.on('selection', sync);

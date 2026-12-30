@@ -77,26 +77,31 @@ export async function runBenchmark(app, onProgress) {
 	const px = new Uint8Array(4);
 	const sync = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 	const old = r.getRenderTarget();
-	r.setRenderTarget(rt);
-	r.render(scene, cam);
-	sync();
-	const t0 = performance.now();
-	const frames = 6;
-	for (let i = 0; i < frames; i++) {
+	let msFrame = 1;
+	let base = 0;
+	try {
+		r.setRenderTarget(rt);
 		r.render(scene, cam);
 		sync();
+		const t0 = performance.now();
+		const frames = 6;
+		for (let i = 0; i < frames; i++) {
+			r.render(scene, cam);
+			sync();
+		}
+		msFrame = (performance.now() - t0) / frames;
+		scene.remove(pts);
+		const tb = performance.now();
+		for (let i = 0; i < frames; i++) {
+			r.render(scene, cam);
+			sync();
+		}
+		base = (performance.now() - tb) / frames;
+	} finally {
+		r.setRenderTarget(old);
+		rt.dispose();
+		g.dispose();
 	}
-	const msFrame = (performance.now() - t0) / frames;
-	scene.remove(pts);
-	const tb = performance.now();
-	for (let i = 0; i < frames; i++) {
-		r.render(scene, cam);
-		sync();
-	}
-	const base = (performance.now() - tb) / frames;
-	r.setRenderTarget(old);
-	rt.dispose();
-	g.dispose();
 	const ptsPerMs = N / Math.max(0.2, msFrame - base * 0.8);
 
 	onProgress && onProgress('Измеряю процессор', 0.6);
@@ -108,6 +113,7 @@ export async function runBenchmark(app, onProgress) {
 	await sampleSurface([{ mesh: ico, mats: ico.material }], sample, { seed: 1 });
 	const cpuPtsPerSec = (sample / Math.max(1, performance.now() - tc)) * 1000;
 	ico.geometry.dispose();
+	ico.material.dispose();
 
 	const cap = memoryCap(info);
 	const budget60 = Math.max(0, 14 - base) * ptsPerMs * 0.7;

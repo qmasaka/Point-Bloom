@@ -164,7 +164,7 @@ const e = this.engine;
 const pts = this.pts;
 const sh = e.shared;
 const S = this.sync;
-for (const [key, tex] of [['experimentField', sh.uExperimentField.value], ['experimentShapes', sh.uExperimentShapes.value]]) {
+for (const [key, tex] of [['experimentField', sh.uExperimentField.value], ['experimentShapes', sh.uExperimentShapes.value], ['slimeTex', sh.uSlime.value.x > 0 ? sh.uSlimeTex.value : null]]) {
 if (!tex || (S[key]?.tex === tex && S[key].version === tex.version)) continue;
 const row = key === 'experimentShapes' && S[key]?.tex === tex ? e._experimentShapes?.dirtyRow ?? null : null;
 pts.setExperimentTexture(key, tex.image, row);
@@ -317,6 +317,7 @@ if (wantGl) this.wakeGl();
 const wasGl = this.useGl;
 this.useGl = wantGl && this.glWarm && e._fxCovered();
 if (this.useGl) {
+this._glBlank = false;
 this.stats.gl++;
 if (!wasGl) {
 for (const [key, tex] of [['fr', e.shared.uFrTex.value], ['slit', e.shared.uSlitTex.value]]) {
@@ -335,14 +336,26 @@ this.gl.hook(renderer, scene, camera);
 return;
 }
 if (!gpuReady) {
+this._glBlank = false;
 e.points.visible = false;
 renderer.setRenderTarget(null);
 renderer.render(scene, camera);
 return;
 }
 e.points.visible = false;
+const vp = e.app.viewport;
+const needGl = vp.grid.visible || !!e._materialRoot?.visible || vp.root.visible || vp.selBox.visible || !!vp.splatView?.group.visible;
+const glSz = vp.canvas.width + 'x' + vp.canvas.height;
+if (needGl) {
+this._glBlank = false;
 renderer.setRenderTarget(null);
 renderer.render(scene, camera);
+} else if (!this._glBlank || this._glSize !== glSz) {
+this._glBlank = true;
+this._glSize = glSz;
+renderer.setRenderTarget(null);
+renderer.clear();
+}
 if (e._materialHideSource) {
 this.canvas.style.visibility = 'hidden';
 this.hasHistory = false;
@@ -394,21 +407,25 @@ const useAb = ab > 0.01 || e._gradeOn();
 const dm = L.datamosh;
 const mosh = dm && dm.on ? e._moshParams(dm) : null;
 const useMosh = !!(mosh && mosh.on);
+const generative = e._generativePost();
+const liquid = generative.liquid(h);
+const raster = generative.raster(h);
 if (this.canvas.width !== w) this.canvas.width = w;
 if (this.canvas.height !== h) this.canvas.height = h;
 const D = this.gpu.device;
 const post = this.post;
 const enc = D.createCommandEncoder();
 const size = [w, h];
-if (!useFb && !useBloom && !useAb && !useMosh) {
+if (!useFb && !useBloom && !useAb && !useMosh && !liquid && !raster) {
 this.hasHistory = false;
+post.liquidOff();
 post.moshOff();
 this._scene(enc, pts.ctx.getCurrentTexture().createView(), size, false, list, common, camera);
 D.queue.submit([enc.finish()]);
 pts.pickMap();
 return;
 }
-if (!pts.ready(add, true) || (useFb && !post.ready('fb')) || (useMosh && !(post.ready('mv') && post.ready('mosh') && post.mipPipeline))) {
+if (!pts.ready(add, true) || (useFb && !post.ready('fb')) || (useMosh && !(post.ready('mv') && post.ready('mosh') && post.mipPipeline)) || (liquid && !post.ready('liquid')) || (raster && !(post.ready('cells') && post.ready('raster')))) {
 this._scene(enc, pts.ctx.getCurrentTexture().createView(), size, false, list, common, camera);
 D.queue.submit([enc.finish()]);
 pts.pickMap();
@@ -449,6 +466,9 @@ src = pong.createView();
 } else {
 this.hasHistory = false;
 }
+if (liquid) src = post.liquidStep(enc, src, liquid, size);
+else post.liquidOff();
+if (raster) src = post.rasterStep(enc, src, raster, size);
 const splatAlpha = !add && shared.uSplat.value.x > 0.5;
 post.run(enc, splatAlpha ? 'outSplat' : 'out', pts.ctx.getCurrentTexture().createView(), size, { uBloom: bloom, uAberration: ab, uSat: e.state.look.sat ?? 1, uMerge: e.state.look.merge || 0, uMergeR: e.state.look.mergeR ?? 0.4, uRes: size, uSplatAlpha: splatAlpha ? 1 : 0, uExposure: common.uExposure, uTone: common.uTone }, { uTex: src });
 D.queue.submit([enc.finish()]);

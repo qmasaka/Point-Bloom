@@ -104,7 +104,7 @@ export class RecordingPart {
 		vp.viewRef = s.ref;
 		vp.renderer.setPixelRatio(s.pr);
 		vp.stage.classList.remove('is-rec-frame');
-		vp.resize();
+		vp.resize(true);
 	}
 
 	async saveAnimation({ format = 'gif', seconds = 4, fps = 15, maxW = 480 }) {

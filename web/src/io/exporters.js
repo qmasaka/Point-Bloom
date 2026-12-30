@@ -26,6 +26,18 @@ function pairUp(a, b, out) {
 out.push([a, b]);
 for (let i = 0; i < a.children.length; i++) pairUp(a.children[i], b.children[i], out);
 }
+const INTERNAL_DATA = new Set(['clips', 'animPts', 'splat', 'media']);
+function cloneForExport(src, skinned) {
+const nodes = [];
+src.traverse((n) => nodes.push(n));
+const kept = nodes.map((n) => n.userData);
+for (const n of nodes) n.userData = Object.fromEntries(Object.entries(n.userData).filter(([k, v]) => !INTERNAL_DATA.has(k) && !k.startsWith('_') && !ArrayBuffer.isView(v)));
+try {
+return skinned ? SkeletonUtils.clone(src) : src.clone(true);
+} finally {
+nodes.forEach((n, i) => (n.userData = kept[i]));
+}
+}
 export function pointWorldSize(app) {
 const s = app.settings.point;
 const vp = app.viewport;
@@ -57,7 +69,7 @@ return f;
 for (const r of roots) {
 const skinned = hasSkin(r);
 if (r.userData.clips) clips.push(...r.userData.clips);
-const c = skinned ? SkeletonUtils.clone(r) : r.clone(true);
+const c = cloneForExport(r, skinned);
 if (skinned) {
 c.traverse((n) => {
 if (n.isSkinnedMesh && n.skeleton) n.skeleton.pose();
@@ -102,7 +114,25 @@ g2.add(pts);
 for (const p of keep) {
 p.updateWorldMatrix(true, false);
 const c = p.clone();
-if (p.geometry.attributes.aSel) {
+const hide = p.geometry.attributes.aHide;
+if (hide) {
+const pos = p.geometry.attributes.position;
+const keepIdx = [];
+for (let i = 0; i < pos.count; i++) if (hide.getX(i) <= 0.5) keepIdx.push(i);
+const ng = new THREE.BufferGeometry();
+for (const [k, attr] of Object.entries(p.geometry.attributes)) {
+if (k === 'aSel' || k === 'aHide') continue;
+const sz = attr.itemSize;
+const out = new attr.array.constructor(keepIdx.length * sz);
+for (let j = 0; j < keepIdx.length; j++) {
+const src = keepIdx[j] * sz;
+const dst = j * sz;
+for (let s = 0; s < sz; s++) out[dst + s] = attr.array[src + s];
+}
+ng.setAttribute(k, new THREE.BufferAttribute(out, sz, attr.normalized));
+}
+c.geometry = ng;
+} else if (p.geometry.attributes.aSel) {
 c.geometry = p.geometry.clone();
 c.geometry.deleteAttribute('aSel');
 }
@@ -144,7 +174,7 @@ n.userData.pointShape = app.settings.point.shape;
 });
 }
 if (clips.length && (!cloudMode || cloudMode === 'mesh')) {
-scene.userData.exportClips = clips.map((clip) => clip.clone());
+scene.exportClips = clips.map((clip) => clip.clone());
 }
 scene.updateMatrixWorld(true);
 if (o.dropUnusedUV !== false) {
@@ -214,7 +244,7 @@ if (!t.userData) t.userData = {};
 t.userData.mimeType = mime === 'image/jpeg' ? 'image/jpeg' : 'image/png';
 }
 const exporter = new GLTFExporter();
-const result = await exporter.parseAsync(scene, { binary, trs: true, onlyVisible: true, animations: scene.userData.exportClips || [], maxTextureSize: o.maxTex > 0 ? o.maxTex : Infinity });
+const result = await exporter.parseAsync(scene, { binary, trs: true, onlyVisible: true, animations: scene.exportClips || [], maxTextureSize: o.maxTex > 0 ? o.maxTex : Infinity });
 if (binary) return { blob: new Blob([result], { type: 'model/gltf-binary' }), buffer: result };
 const json = JSON.stringify(result);
 return { blob: new Blob([json], { type: 'model/gltf+json' }), buffer: null };
@@ -263,7 +293,12 @@ loadOk = !!gltf.scene;
 gltf.scene.traverse((n) => {
 if (n.geometry) n.geometry.dispose();
 if (n.material) (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => {
-for (const k of Object.keys(m)) if (m[k] && m[k].isTexture) m[k].dispose();
+for (const k of Object.keys(m)) {
+if (m[k] && m[k].isTexture) {
+if (typeof m[k].image?.close === 'function') m[k].image.close();
+m[k].dispose();
+}
+}
 m.dispose();
 });
 });
@@ -380,7 +415,7 @@ off += 13;
 }
 base += part.count;
 }
-return new Blob([head, body.slice(0, off)], { type: 'application/octet-stream' });
+return new Blob([head, new Uint8Array(body, 0, off)], { type: 'application/octet-stream' });
 }
 function exportSTL(scene) {
 const meshes = new THREE.Scene();
@@ -622,8 +657,9 @@ const grid = new Map();
 for (let i = 0; i < count; i++) {
 const k = key(Math.floor(pos[i * 3] / cell), Math.floor(pos[i * 3 + 1] / cell), Math.floor(pos[i * 3 + 2] / cell));
 const a = grid.get(k);
-if (a) a.push(i);
-else grid.set(k, [i]);
+if (a) {
+if (a.length < 32) a.push(i);
+} else grid.set(k, [i]);
 }
 const step = Math.max(1, Math.floor(count / 4000));
 const d = [];

@@ -293,7 +293,9 @@ this.emit();
 }
 }
 _blankFrame(cols, rows) {
-return (this._blank ||= new Uint8Array(cols * rows * 4));
+const n = cols * rows * 4;
+if (!this._blank || this._blank.length !== n) this._blank = new Uint8Array(n);
+return this._blank;
 }
 async disableFrames() {
 if (!this._framesOn || this._framesBusy) return;
@@ -400,6 +402,7 @@ g.attributes.aOrigin.needsUpdate = g.attributes.aTarget.needsUpdate = g.attribut
 }, 350);
 }
 _framesTick() {
+if (!this.shared) return;
 this._chronoExclusive();
 const F = this._frP();
 if (!F.chrono) {

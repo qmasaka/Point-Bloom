@@ -16,16 +16,6 @@ canvas.width = t.width;
 canvas.height = t.height;
 const id = new ImageData(new Uint8ClampedArray(t.data.buffer, t.data.byteOffset, t.data.byteLength), t.width, t.height);
 canvas.getContext('2d').putImageData(id, 0, 0);
-if (t.flipY) {
-const c2 = document.createElement('canvas');
-c2.width = t.width;
-c2.height = t.height;
-const g = c2.getContext('2d');
-g.translate(0, t.height);
-g.scale(1, -1);
-g.drawImage(canvas, 0, 0);
-canvas = c2;
-}
 } else {
 try {
 const bmp = await createImageBitmap(file);
@@ -188,13 +178,19 @@ throw e;
 } finally {
 if (this._loading === loading) this._loading = null;
 }
+const mw = rec ? 1 : isVideo ? el.videoWidth : el.naturalWidth;
+const mh = rec ? 1 : isVideo ? el.videoHeight : el.naturalHeight;
+if (!mw || !mh) {
+releaseMedia(el, url);
+throw new Error('Некорректный размер изображения или видео');
+}
 this._releaseSource();
 this.url = url;
 this.el = el;
 this.kind = rec ? 'rec' : isVideo ? 'video' : 'image';
 this.view = rec ? 'rec' : 'live';
 this.rec = rec;
-this.aspect = rec ? rec.aspect : isVideo ? el.videoWidth / el.videoHeight : el.naturalWidth / el.naturalHeight;
+this.aspect = rec ? rec.aspect : mw / mh;
 if (rec) {
 this.cols = rec.cols;
 this.rows = rec.rows;
@@ -292,18 +288,19 @@ return xy;
 sample() {
 if (this.isRec) {
 const f = this.rec.frames;
-return f[Math.min(f.length - 1, Math.floor(this.t * this.rec.fps))];
+return f[Math.max(0, Math.min(f.length - 1, Math.floor(this.t * this.rec.fps)))];
 }
-return this._sampleElement(this.el, this.cols, this.rows);
+return this._sampleElement(this.el, this.cols, this.rows, false);
 }
-_sampleElement(el, cols, rows) {
+_sampleElement(el, cols, rows, copy = false) {
 if (this.canvas.width !== cols || this.canvas.height !== rows) {
 this.canvas.width = cols;
 this.canvas.height = rows;
 }
 this.ctx.drawImage(el, 0, 0, cols, rows);
 const d = this.ctx.getImageData(0, 0, cols, rows).data;
-const out = new Uint8Array(cols * rows * 3);
+const len = cols * rows * 3;
+const out = copy ? new Uint8Array(len) : (this._rgbBuf && this._rgbBuf.length === len ? this._rgbBuf : (this._rgbBuf = new Uint8Array(len)));
 for (let i = 0, j = 0; i < d.length; i += 4, j += 3) {
 out[j] = d[i];
 out[j + 1] = d[i + 1];
@@ -320,7 +317,7 @@ const d = this.duration;
 if (this.t >= d) {
 if (this.loop) this.t %= d || 1;
 else {
-this.t = d - 1e-3;
+this.t = Math.max(0, d - 1e-3);
 this.playing = false;
 }
 }
@@ -358,6 +355,10 @@ const cloud = { positions, normals, colors, count: n, hide: new Float32Array(n) 
 this.applyTo(cloud, rgb, relief, depth);
 return cloud;
 }
+get hidesPoints() {
+const A = this.adjust;
+return !!A && (A.cutDark > 0 || A.cutLight < 1 || A.keyTol > 0 || A.edges > 0);
+}
 applyTo(cloud, rgb, relief, depth) {
 const n = this.cols * this.rows;
 const pos = cloud.positions;
@@ -365,7 +366,7 @@ const col = cloud.colors;
 const k = relief === 'bright' ? 1 : relief === 'dark' ? -1 : 0;
 const A = this.adjust;
 const hide = cloud.hide;
-const act = !!A && (A.cutDark > 0 || A.cutLight < 1 || A.keyTol > 0 || A.edges > 0 || A.contrast !== 1 || A.sat !== 1 || A.post > 0 || A.invert);
+const act = !!A && (this.hidesPoints || A.contrast !== 1 || A.sat !== 1 || A.post > 0 || A.invert);
 if (!act) {
 if (hide) hide.fill(0);
 for (let i = 0; i < n; i++) {
@@ -418,7 +419,10 @@ const rows = this.rows;
 const dark = A.cutDark;
 const light = A.cutLight;
 const tol = A.keyTol * 441.67;
+const tol2 = tol * tol;
 const edgeT = A.edges * 0.5;
+const edge2 = (edgeT * 0.5) ** 2;
+const kcr = kc ? kc[0] : 0, kcg = kc ? kc[1] : 0, kcb = kc ? kc[2] : 0;
 for (let i = 0; i < n; i++) {
 const r = out[i * 3], g = out[i * 3 + 1], b = out[i * 3 + 2];
 col[i * 3] = LUT[r];
@@ -427,12 +431,15 @@ col[i * 3 + 2] = LUT[b];
 if (pos) pos[i * 3 + 2] = k ? (lum[i] - 0.5) * 2 * depth * k : 0;
 if (!hide) continue;
 let h = lum[i] < dark || lum[i] > light;
-if (!h && kc) h = Math.hypot(r - kc[0], g - kc[1], b - kc[2]) < tol;
+if (!h && kc) {
+const dr = r - kcr, dg = g - kcg, db = b - kcb;
+h = dr * dr + dg * dg + db * db < tol2;
+}
 if (!h && edgeT > 0) {
 const x = i % cols, y = (i / cols) | 0;
 const xl = x > 0 ? i - 1 : i, xr = x < cols - 1 ? i + 1 : i, yu = y > 0 ? i - cols : i, yd = y < rows - 1 ? i + cols : i;
 const gx = lum[xr] - lum[xl], gy = lum[yd] - lum[yu];
-h = Math.hypot(gx, gy) < edgeT * 0.5;
+h = gx * gx + gy * gy < edge2;
 }
 hide[i] = h ? 1 : 0;
 }
@@ -444,18 +451,19 @@ const record = this._record = new AbortController();
 const { el: v, cols, rows, aspect } = this;
 const wasPlaying = this.playing;
 v.pause();
-const total = Math.max(1, Math.floor(Math.min(v.duration, seconds) * fps));
+const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : seconds;
+const total = Math.max(1, Math.floor(Math.min(dur, seconds) * fps));
 const frames = [];
 this._pendingSeek = null;
 try {
 for (let i = 0; i < total; i++) {
 if (record.signal.aborted) return null;
 if (cancel && cancel()) break;
-v.currentTime = Math.max(0, Math.min(v.duration - 0.001, i / fps));
+v.currentTime = Math.max(0, Math.min(dur - 0.001, i / fps));
 if (v.seeking) await waitForSeek(v, record.signal);
 if (record.signal.aborted) return null;
 if (cancel && cancel()) break;
-frames.push(this._sampleElement(v, cols, rows));
+frames.push(this._sampleElement(v, cols, rows, true));
 onProgress && onProgress(i + 1, total);
 if (i % 4 === 0) await new Promise((r) => setTimeout(r));
 }
@@ -476,6 +484,7 @@ return this.rec;
 setView(v) {
 if (this.recording) return;
 if (v === 'rec' && !this.rec) return;
+if (v === 'live' && !this.el) return;
 if (v === this.view) return;
 this.view = v;
 if (v === 'rec') {
@@ -552,8 +561,9 @@ this.kind = null;
 this.rec = null;
 this.view = 'live';
 this.cols = this.rows = 0;
+this.canvas.width = this.canvas.height = 0;
 this._xy = null;
-this._lum = this._adjBuf = null;
+this._lum = this._adjBuf = this._rgbBuf = null;
 this.name = '';
 this.onMute = null;
 }
