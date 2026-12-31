@@ -2,7 +2,7 @@ import { action, range, seg } from './experiments.js';
 const title = (label) => ({ type: 'title', label, open: true });
 const select = (key, label, options, when) => ({ type: 'select', key, label, options, ...(when && { when }) });
 const generative = (id, name, icon, hint, def, extras) => ({
-id, name, icon, hint, group: 'Генеративные', max: 1, def: { on: false, amount: 1, band: 'none', react: 0.65, ...def }, extras,
+id, name, icon, hint, max: 1, def: { on: false, amount: 1, band: 'none', react: 0.65, ...def }, extras,
 });
 const colour = (glow = 'Свечение') => [title('Цвет'), range('ink', 'Палитра'), range('hue', 'Сдвиг цвета'), range('glow', glow, 0, 2, 0.05, ' ×')];
 export const GENERATIVE_LAYERS = [
@@ -52,16 +52,6 @@ title('Движение'),
 range('speed', 'Скорость', 0, 3, 0.05, ' ×'), range('apart', 'Разъезд блоков'),
 ...colour('Вспышки'),
 ]),
-generative('foam', 'Пена', 'polygon', 'Форма закипает ячейками: стенки сот, отдельные пузыри или пустой каркас.', {
-kind: 'walls', cell: 0.26, chaos: 0.9, speed: 0.6, fill: 0.35, thick: 0.35, ink: 0.7, hue: 0, glow: 0.6,
-}, [
-seg('kind', 'Вид', [['walls', 'Соты'], ['bubbles', 'Пузыри'], ['struts', 'Каркас']]),
-title('Ячейки'),
-range('cell', 'Размер', 0.1, 0.7, 0.01, ' м'), range('chaos', 'Неровность'), range('fill', 'Заполнение', 0, 1, 0.01, '', ['kind', ['walls', 'struts']]), range('thick', 'Толщина стенок', 0, 1, 0.01, '', ['kind', ['walls', 'struts']]),
-title('Движение'),
-range('speed', 'Кипение', 0, 3, 0.05, ' ×'),
-...colour(),
-]),
 generative('peel', 'Серпантин', 'dna', 'Форма срезается одной лентой, как кожура, и разматывается в воздухе.', {
 kind: 'unwind', motion: 'cycle', open: 0.85, turns: 12, gap: 0.25, roll: 0.45, spread: 0.5, spin: 0.35, speed: 0.8, ink: 0.55, hue: 0, glow: 0.6,
 }, [
@@ -87,7 +77,7 @@ range('tear', 'Срыв строк'), range('beam', 'Скорость луча',
 ...colour('Свечение луча'),
 ]),
 generative('arcs', 'Разряды', 'line-segments', 'Между точками формы бьют ветвистые молнии, а места ударов накаляются.', {
-from: 'surface', trigger: 'always', count: 7, share: 0.3, reach: 0.7, life: 0.7, rough: 0.8, branches: 0.3, lift: 0.35, speed: 1, halo: 0.6, ink: 0.7, hue: 0.4, glow: 1,
+from: 'surface', trigger: 'always', count: 9, share: 0.2, reach: 0.6, life: 0.5, rough: 1, branches: 0.4, lift: 0.3, speed: 1, halo: 0.6, ink: 0.9, hue: 0, glow: 1,
 }, [
 seg('from', 'Откуда', [['surface', 'Поверхность'], ['cursor', 'Курсор'], ['core', 'Центр']]),
 seg('trigger', 'Удары молний', [['always', 'Всегда'], ['beat', 'По биту']]),

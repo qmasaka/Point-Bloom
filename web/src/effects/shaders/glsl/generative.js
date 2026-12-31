@@ -5,12 +5,12 @@ uniform vec4 uFerro, uFerroP, uFerroQ, uFerroM, uFerroN;
 uniform vec4 uSlime, uSlimeP, uSlimeQ, uSlimeG, uSlimeD;
 uniform highp sampler2D uSlimeTex;
 uniform vec4 uOct, uOctP, uOctQ;
-uniform vec4 uFoam, uFoamP, uFoamQ;
 uniform vec4 uPeel, uPeelP, uPeelQ;
 uniform vec4 uRutt, uRuttP, uRuttQ;
 uniform vec4 uArc, uArcP, uArcQ;
 uniform vec4 uArcA[12];
 uniform vec4 uArcB[12];
+uniform vec4 uArcN[12];
 float gGenInk = 0.0;
 float gGenMix = 0.0;
 float gGenGlow = 0.0;
@@ -68,7 +68,7 @@ float attractorSpan(float kind) {
 	return kind < 0.5 ? 1.5 : kind < 1.5 ? 5.2 : kind < 2.5 ? 17.0 : kind < 3.5 ? 1.9 : 11.0;
 }
 
-void foamCells(vec3 q, float t, float disorder, out vec3 c1, out vec3 c2, out vec3 c3, out vec3 id1) {
+void cellTrio(vec3 q, float t, float disorder, out vec3 c1, out vec3 c2, out vec3 c3, out vec3 id1) {
 	vec3 cell = floor(q);
 	float d1 = 1e5;
 	float d2 = 1e5;
@@ -147,18 +147,17 @@ vec3 boxPoint(vec3 p, vec3 c, float halfSide, float share, float a, float b, flo
 	return c + clamp(p - c, vec3(-halfSide), vec3(halfSide));
 }
 
-vec3 arcPath(float v, vec3 a, vec3 b, float seed, float t) {
+vec3 arcJag(float v, float seed, float knots) {
+	float x = v * knots;
+	float i = floor(x);
+	return mix(genHash3(vec3(i, seed, knots)), genHash3(vec3(i + 1.0, seed, knots)), x - i) - 0.5;
+}
+
+vec3 arcPath(float v, vec3 a, vec3 b, vec3 lift, float seed, float t, float loose) {
 	vec3 ab = b - a;
-	float span = length(ab);
-	vec3 mid = (a + b) * 0.5 - uCen;
-	vec3 lift = mid / max(length(mid), 0.05);
-	float env = pow(max(sin(v * PI), 0.0), 0.6);
-	float rough = uArc.z * (0.25 + 0.75 * min(span, 1.5));
-	float n1 = seed * 13.7;
-	vec3 wide = vec3(snoise(vec3(v * 2.6, n1, t * 0.7)), snoise(vec3(v * 2.6 + 17.0, n1, t * 0.7)), snoise(vec3(v * 2.6 + 31.0, n1, t * 0.7)));
-	vec3 mids = vec3(snoise(vec3(v * 9.0, n1 + 5.0, t * 1.6)), snoise(vec3(v * 9.0 + 23.0, n1 + 5.0, t * 1.6)), snoise(vec3(v * 9.0 + 47.0, n1 + 5.0, t * 1.6)));
-	vec3 fine = vec3(snoise(vec3(v * 31.0, n1 + 9.0, t * 2.8)), snoise(vec3(v * 31.0 + 11.0, n1 + 9.0, t * 2.8)), snoise(vec3(v * 31.0 + 29.0, n1 + 9.0, t * 2.8)));
-	return a + ab * v + lift * sin(v * PI) * span * uArcP.x + (wide * 0.17 + mids * 0.06 + fine * 0.018) * rough * env;
+	float env = smoothstep(0.0, 0.1, v) * (1.0 - smoothstep(0.9, 1.0, v) * (1.0 - loose));
+	vec3 kink = arcJag(v, seed, 5.0) * 0.3 + arcJag(v, seed + floor(t * 2.3) * 0.31, 13.0) * 0.13 + arcJag(v, seed + floor(t * 9.0) * 0.17, 37.0) * 0.05;
+	return a + ab * v + lift * sin(v * PI) + kink * uArc.z * min(length(ab), 1.4) * env;
 }
 `;
 export const generativeBody = `
@@ -269,79 +268,6 @@ export const generativeBody = `
 		gGenShade *= mix(1.0, mix(1.0 - uSlimeP.w, 1.15, vein), slimeK);
 		gGenSize *= mix(1.0, mix(1.0 - 0.45 * uSlimeP.w, 1.0 + uSlime.w * (0.6 + pulse), vein), slimeK);
 	}
-	if (uFoam.x > 0.001) {
-		float foamK = min(uFoam.x, 1.0);
-		float foamMode = uFoam.w;
-		float cell = max(uFoam.y, 0.05);
-		float foamT = uGenU.x + (t - uTime) * uFoamP.x;
-		vec3 nrm = uFlat > 0.5 ? vec3(0.0, 0.0, 1.0) : (dot(gNormal, gNormal) > 0.01 ? normalize(gNormal) : rad);
-		vec3 c1;
-		vec3 c2;
-		vec3 c3;
-		vec3 id1;
-		vec3 start = base;
-		float pick = hash11(aIdx * 37.1);
-		float wallShare = 1.0 - uFoamP.y;
-		if (foamMode > 1.5) start = uCen + (base - uCen) * mix(1.0, pow(hash11(aIdx * 19.3 + 2.0), 0.42), uFlat > 0.5 ? 0.0 : 1.0);
-		vec3 q = (start - uCen) / cell + 40.0;
-		foamCells(q, foamT, uFoam.z, c1, c2, c3, id1);
-		vec3 h1 = genHash3(id1 + 7.0);
-		vec3 dest = q;
-		float foamGlow = 0.0;
-		float foamInk = h1.x;
-		if (foamMode < 0.5) {
-			vec3 n12 = normalize(c2 - c1 + vec3(1e-5));
-			float w12 = dot(q - (c1 + c2) * 0.5, n12);
-			vec3 shift = -n12 * w12;
-			shift -= nrm * dot(shift, nrm);
-			float reach = pick < wallShare ? 1.0 : 0.0;
-			dest = q + shift * reach;
-			dest += nrm * reach * uFoamQ.x * 0.45 * (0.4 + 0.6 * hash11(aIdx * 71.0));
-			dest -= nrm * (1.0 - reach) * uFoamQ.x * 0.6 * smoothstep(0.0, 0.45, abs(w12));
-			foamGlow = reach;
-			gGenShade *= mix(1.0, mix(0.35, 1.1, reach), foamK);
-		} else if (foamMode < 1.5) {
-			float swell = 0.5 + 0.5 * sin(foamT * (0.8 + h1.y) + h1.z * 6.2831853);
-			float life = fract(foamT * 0.13 * (0.6 + h1.x) + h1.y);
-			float pop = smoothstep(0.93, 1.0, life);
-			float born = smoothstep(0.0, 0.12, life);
-			float ballR = (0.3 + 0.2 * h1.z + 0.06 * swell) * born * (1.0 + pop * 1.3);
-			vec3 dir = genBall(aIdx * 97.0);
-			dest = c1 + dir * ballR;
-			float film = 0.5 + 0.5 * sin(dir.y * 5.0 + dir.x * 3.0 + foamT * 2.0 + h1.x * 9.0);
-			foamInk = h1.x * 0.5 + film * 0.7;
-			foamGlow = pow(film, 3.0) * 0.6 + pop * 1.5;
-			gGenHide = max(gGenHide, step(0.98, pop) * foamK);
-			gGenSize *= mix(1.0, 0.8 + 0.5 * film * (1.0 - pop), foamK);
-			gGenNormal = dir;
-			gGenGloss = max(gGenGloss, 0.7 * foamK);
-		} else {
-			float strut = pick < wallShare ? 1.0 : 0.0;
-			vec3 spotQ = q;
-			vec3 firstId = id1;
-			for (int pass_ = 0; pass_ < 2; pass_++) {
-				vec3 wallN = normalize(c2 - c1 + vec3(1e-5));
-				vec3 side3 = normalize(c3 - c1 + vec3(1e-5));
-				vec3 flatStep = -wallN * dot(spotQ - (c1 + c2) * 0.5, wallN);
-				vec3 along3 = side3 - wallN * dot(side3, wallN);
-				float lean3 = max(dot(along3, side3), 0.12);
-				vec3 edgeStep = -along3 * (dot(spotQ + flatStep - (c1 + c3) * 0.5, side3) / lean3);
-				float edgeL = length(edgeStep);
-				if (edgeL > 0.6) edgeStep *= 0.6 / edgeL;
-				spotQ += flatStep + edgeStep * strut;
-				if (pass_ == 0) foamCells(spotQ, foamT, uFoam.z, c1, c2, c3, id1);
-			}
-			h1 = genHash3(firstId + 7.0);
-			dest = spotQ;
-			dest += genBall(aIdx * 97.0) * uFoamQ.x * 0.09 * strut;
-			foamGlow = strut;
-			gGenShade *= mix(1.0, mix(0.3, 1.1, strut), foamK);
-			gGenSize *= mix(1.0, mix(0.7, 1.15, strut), foamK);
-		}
-		pos += (uCen + (dest - 40.0) * cell - base) * foamK;
-		float beatWave = pow(0.5 + 0.5 * sin(foamT * 2.4 + h1.y * 6.2831853), 8.0);
-		genMark(uFoamP.w + foamInk, uFoamP.z * foamK, foamGlow * (0.18 + 0.7 * beatWave) * uFoamQ.y * foamK);
-	}
 	if (uOct.x > 0.001) {
 		float octK = min(uOct.x, 1.0);
 		float octT = uGenT.w + (t - uTime) * uOct.z;
@@ -399,7 +325,7 @@ export const generativeBody = `
 		vec3 c2;
 		vec3 c3;
 		vec3 id1;
-		foamCells(q, ferroT * 0.8, uFerroP.x, c1, c2, c3, id1);
+		cellTrio(q, ferroT * 0.8, uFerroP.x, c1, c2, c3, id1);
 		vec3 dv = q - c1;
 		float off = abs(dot(dv, nrm));
 		vec3 flat3 = dv - nrm * dot(dv, nrm);
@@ -464,45 +390,69 @@ export const generativeBody = `
 		float share = uArc.y * min(uArc.x, 1.0);
 		float draw = hash11(aIdx * 71.3 + 0.4);
 		float heat = 0.0;
-		for (int i = 0; i < 12; i++) {
-			if (float(i) >= uArcQ.w) break;
-			vec4 sa = uArcA[i];
-			if (sa.w < 0.01) continue;
-			vec3 da = base - sa.xyz;
-			vec3 db = base - uArcB[i].xyz;
-			heat = max(heat, sa.w * (exp(-dot(da, da) * 90.0) + exp(-dot(db, db) * 90.0)));
-		}
-		if (draw < share) {
+		if (draw >= share) {
+			float crackle = 1.0 - abs(snoise(base * 13.0));
+			crackle = crackle * crackle * crackle * crackle;
+			for (int i = 0; i < 12; i++) {
+				if (float(i) >= uArcQ.w) break;
+				vec4 sa = uArcA[i];
+				if (sa.w < 0.01) continue;
+				vec4 sb = uArcB[i];
+				vec3 da = base - sa.xyz;
+				vec3 db = base - sb.xyz;
+				float near2 = min(dot(da, da), dot(db, db) + step(uArcN[i].w, 0.98) * 9.0);
+				heat = max(heat, sa.w * (exp(-near2 * 420.0) + crackle * exp(-near2 * 34.0) * 0.8));
+			}
+			heat = min(heat, 1.0);
+			genMark(uArcP.w + 0.12, heat * uArcQ.z, heat * uArcQ.y * 0.8);
+			gGenHot += heat * heat * 0.55 * uArcQ.y;
+			gGenSize *= 1.0 + heat * 0.25;
+		} else {
 			int slot = int(floor(hash11(aIdx * 47.9 + 1.3) * uArcQ.w));
 			vec4 sa = uArcA[slot];
 			vec4 sb = uArcB[slot];
+			vec4 sn = uArcN[slot];
 			if (sa.w > 0.01) {
 				float v = hash11(aIdx * 5.3 + sb.w);
 				float limb = hash11(aIdx * 8.9 + 1.0);
-				float arcT = (uGenU.w + (t - uTime) * uArcQ.x) + sb.w * 3.0;
-				vec3 spot = arcPath(v, sa.xyz, sb.xyz, sb.w, arcT);
+				float arcT = uGenU.w + (t - uTime) * uArcQ.x + sb.w * 7.0;
 				float strand = 1.0;
+				float reached = v;
+				vec3 spot;
 				if (limb < uArcP.y) {
-					float which = floor(limb / max(uArcP.y, 1e-3) * 3.999);
-					float root = 0.18 + 0.19 * which + 0.08 * hash11(sb.w + which);
-					vec3 rootAt = arcPath(root, sa.xyz, sb.xyz, sb.w, arcT);
-					vec3 way = normalize(genHash3(vec3(which, floor(sb.w * 91.0), 2.0)) - 0.5 + (rootAt - uCen) * 0.5);
-					vec3 till = rootAt + way * distance(sa.xyz, sb.xyz) * (0.25 + 0.25 * hash11(which + sb.w * 7.0));
-					spot = arcPath(v * v, rootAt, till, sb.w + which + 4.0, arcT) - (arcPath(0.0, rootAt, till, sb.w + which + 4.0, arcT) - rootAt);
-					strand = 0.55 * (1.0 - v * 0.7);
+					float which = floor(limb / max(uArcP.y, 1e-3) * 4.999);
+					vec3 bh = genHash3(vec3(which, sb.w * 91.0, 2.0));
+					float root = 0.1 + (which + bh.x * 0.8) * 0.16;
+					float span = distance(sa.xyz, sb.xyz);
+					vec3 rootAt = arcPath(root, sa.xyz, sb.xyz, sn.xyz, sb.w, arcT, 0.0);
+					vec3 ahead = (sb.xyz - sa.xyz) / max(span, 1e-3);
+					vec3 way = normalize(ahead * 0.75 + (genHash3(vec3(which, sb.w * 37.0, 6.0)) - 0.5) * 1.9 + normalize(sn.xyz + vec3(1e-4)) * 0.45);
+					vec3 till = rootAt + way * span * (0.16 + 0.26 * bh.y);
+					float own = sb.w + which * 0.137 + 0.4;
+					float twig = hash11(aIdx * 19.7 + 0.6);
+					spot = arcPath(v, rootAt, till, vec3(0.0), own, arcT, 1.0);
+					strand = 0.62 * (1.0 - v * 0.75);
+					if (twig < 0.34) {
+						vec3 fork = arcPath(0.45, rootAt, till, vec3(0.0), own, arcT, 1.0);
+						vec3 side = normalize(way + (genHash3(vec3(which, sb.w * 53.0, 9.0)) - 0.5) * 2.4);
+						spot = arcPath(v, fork, fork + side * span * 0.13, vec3(0.0), own + 0.61, arcT, 1.0);
+						strand = 0.4 * (1.0 - v * 0.8);
+					}
+					reached = root + v * 0.3;
+				} else {
+					spot = arcPath(v, sa.xyz, sb.xyz, sn.xyz, sb.w, arcT, 0.0);
 				}
-				float halo = pow(hash11(aIdx * 13.7), 9.0);
-				spot += genBall(aIdx * 57.0) * (halo * 0.13 + 0.004) * uArcP.z;
-				float live = smoothstep(0.0, 0.12, sa.w);
-				pos = mix(pos, spot, live);
-				float flick = 0.78 + 0.22 * sin(arcT * 35.0 + sb.w * 90.0);
-				genMark(uArcP.w + 0.25 + v * 0.25, live * uArcQ.z, sa.w * strand * flick * (1.0 - halo * 0.7) * uArcQ.y * 2.4);
-				gGenSize *= mix(1.0, (0.22 + 0.4 * strand) * (0.45 + 0.55 * sa.w), live);
-				gGenHot += live * strand * flick * (1.0 - halo) * (0.35 + 0.65 * sa.w) * uArcQ.y;
+				float lit = step(reached, sn.w * 1.35);
+				float aura = step(0.66, hash11(aIdx * 13.7)) * min(uArcP.z, 1.0);
+				float away = hash11(aIdx * 23.9);
+				spot += genBall(aIdx * 57.0) * (0.0015 + aura * away * away * 0.05 * uArcP.z * strand);
+				pos = spot;
+				float power = sa.w * strand;
+				genMark(uArcP.w + 0.12 * aura + 0.1 * (1.0 - strand), uArcQ.z, power * uArcQ.y * mix(1.5, 0.55 * (1.0 - away), aura));
+				gGenSize *= mix(0.34 + 0.5 * strand, 0.34, aura) * (0.45 + 0.55 * sa.w) * lit;
+				gGenHot += sqrt(power) * uArcQ.y * (1.0 - aura) * 1.15;
+				gGenHide = max(gGenHide, 1.0 - lit);
 			}
-		} else {
-			genMark(uArcP.w + 0.6, min(heat, 1.0) * uArcQ.z * 0.8, heat * uArcQ.y * 0.75);
-			gGenSize *= 1.0 + heat * 0.35;
 		}
 	}
 `;

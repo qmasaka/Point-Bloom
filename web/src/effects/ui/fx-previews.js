@@ -67,21 +67,6 @@ c.strokeRect(x - s / 2 + 0.5, y - s / 2 + 0.5, s - 1, s - 1);
 };
 box(0, 0, 21, 0);
 },
-foam: (c, t) => {
-for (const [x0, y0, a] of grid(17, 13, 1.6, 1.6)) {
-let near = 1e9, next = 1e9, own = 0;
-cellSeeds.forEach(([x, y, s], i) => {
-const d = Math.hypot(x + Math.sin(t + s) * 1.8 - x0, y + Math.cos(t * 0.9 + s) * 1.8 - y0);
-if (d < near) {
-next = near;
-near = d;
-own = i;
-} else if (d < next) next = d;
-});
-const wall = Math.max(0, 1 - (next - near) / 1.7);
-dot(c, x0, y0, 0.9 + wall * 0.7, a >= 0 ? 0.14 + (own % 3) * 0.08 + wall * 0.75 : 0);
-}
-},
 peel: (c, t) => {
 const open = 0.5 - 0.5 * Math.cos(t * 1.1);
 for (let i = 0; i < 190; i++) {

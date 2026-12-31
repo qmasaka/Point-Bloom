@@ -1,5 +1,5 @@
 import { EXPERIMENT_LAYERS } from './experiments.js';
-import { GENERATIVE_IDS, GENERATIVE_LAYERS } from './generative-layers.js';
+import { GENERATIVE_LAYERS } from './generative-layers.js';
 import { MATERIAL_LAYERS } from './material-layers.js';
 import { perf } from '../../core/perf.js';
 export const FX_ACTIONS = [['none', 'Без действия'], ['push', 'Отталкивание: от ладони'], ['pull', 'Притягивание: к ладони'], ['swirl', 'Вихрь: вращение пальцами'], ['rotate', 'Вращение: поворот модели'], ['sculpt', 'Лепка: изменение формы'], ['gravity', 'Гравитация: притяжение к руке'], ['wave', 'Ударная волна: фронт от руки'], ['break', 'Распад: пока держишь жест'], ['dissolve', 'Растворение: пока держишь жест'], ['brush', 'Световой штрих: след в воздухе'], ['slicecut', 'Срез рукой: секущая плоскость'], ['fx:curl', 'Эффект: Вихри'], ['fx:wave', 'Эффект: Волны'], ['fx:pulse', 'Эффект: Пульс'], ['fx:twist', 'Эффект: Деформация'], ['fx:blast', 'Эффект: Взрыв по биту'], ['fx:flow', 'Эффект: Течение'], ['fx:voxel', 'Эффект: Воксели'], ['fx:glitch', 'Эффект: Глитч'], ['fx:links', 'Эффект: Связи'], ['fx:slice', 'Эффект: Срез'], ['fx:echo', 'Эффект: Шлейф'], ['fx:hyper', 'Эффект: Гиперпространство']];
@@ -270,14 +270,13 @@ export const FX_LAYERS = [
 export const FX_GROUPS = {
 'Видео': ['depth', 'pixelsort', 'frames', 'chrono', 'slitscan', 'tsplit', 'mrelief'],
 'Анимация': ['trail', 'temporalFabric'],
-'Генеративные': GENERATIVE_IDS,
-'Движение': ['curl', 'gravity'],
+'Движение': ['curl', 'gravity', 'attractor', 'ferro'],
 'Звук и ритм': ['spectrum', 'wave', 'blast', 'shoots', 'chladni', 'scope'],
-'Разрушение': ['physics', 'explode', 'dissolve'],
-'Цифровые': ['voxel', 'glitch', 'datamosh'],
-'Графика': ['shadow', 'links', 'slice', 'feedback', 'echo', 'tracking'],
+'Разрушение': ['physics', 'explode', 'dissolve', 'peel'],
+'Цифровые': ['voxel', 'octree', 'glitch', 'datamosh', 'raster'],
+'Графика': ['shadow', 'links', 'slice', 'rutt', 'arcs', 'feedback', 'liquid', 'echo', 'tracking'],
 'Управление': ['cursor', 'brush', 'camTrack'],
-'Эксперименты': ['hyper', 'vscreen', 'inners', ...EXPERIMENT_LAYERS.filter((layer) => !layer.hidden).map((layer) => layer.id)],
+'Эксперименты': ['hyper', 'vscreen', 'inners', 'slime', ...EXPERIMENT_LAYERS.filter((layer) => !layer.hidden).map((layer) => layer.id)],
 };
 export const FX_GROUP_NAMES = Object.keys(FX_GROUPS);
 {

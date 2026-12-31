@@ -19,7 +19,7 @@ range('ink', 'Свечение'), range('hue', 'Цвет свечения'),
 action('Очистить обратную связь', 'resetAutophagy'),
 ]),
 experiment('reactionSkin', 'Узор', 'atom', 'Колонии узора растут по поверхности. Щёлкните по модели, чтобы посеять новую.', {
-style: 'spots', growth: 0.6, colony: 1.3, scale: 1, speed: 1, ink: 0.8, trigger: 'manual', cover: 0.5, warp: 1, soft: 0.5, rim: 1, dots: 0.5, hue: 0.55, dye: 'palette',
+style: 'spots', growth: 0.6, colony: 1.8, scale: 1, speed: 1, ink: 0.85, trigger: 'manual', cover: 0.5, warp: 1, soft: 0.25, rim: 0.8, dots: 0.12, hue: 0, dye: 'model',
 }, [
 seg('style', 'Вид', [['spots', 'Пятна'], ['maze', 'Лабиринт'], ['branches', 'Жилки']]),
 { type: 'title', label: 'Рост', open: true },

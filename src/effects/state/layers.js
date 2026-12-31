@@ -1,5 +1,5 @@
 import { EXPERIMENT_LAYERS } from './experiments.js';
-import { GENERATIVE_IDS, GENERATIVE_LAYERS } from './generative-layers.js';
+import { GENERATIVE_LAYERS } from './generative-layers.js';
 import { MATERIAL_LAYERS } from './material-layers.js';
 import { perf } from '../../core/perf.js';
 
@@ -273,14 +273,13 @@ export const FX_LAYERS = [
 export const FX_GROUPS = {
 	'Видео': ['depth', 'pixelsort', 'frames', 'chrono', 'slitscan', 'tsplit', 'mrelief'],
 	'Анимация': ['trail', 'temporalFabric'],
-	'Генеративные': GENERATIVE_IDS,
-	'Движение': ['curl', 'gravity'],
+	'Движение': ['curl', 'gravity', 'attractor', 'ferro'],
 	'Звук и ритм': ['spectrum', 'wave', 'blast', 'shoots', 'chladni', 'scope'],
-	'Разрушение': ['physics', 'explode', 'dissolve'],
-	'Цифровые': ['voxel', 'glitch', 'datamosh'],
-	'Графика': ['shadow', 'links', 'slice', 'feedback', 'echo', 'tracking'],
+	'Разрушение': ['physics', 'explode', 'dissolve', 'peel'],
+	'Цифровые': ['voxel', 'octree', 'glitch', 'datamosh', 'raster'],
+	'Графика': ['shadow', 'links', 'slice', 'rutt', 'arcs', 'feedback', 'liquid', 'echo', 'tracking'],
 	'Управление': ['cursor', 'brush', 'camTrack'],
-	'Эксперименты': ['hyper', 'vscreen', 'inners', ...EXPERIMENT_LAYERS.filter((layer) => !layer.hidden).map((layer) => layer.id)],
+	'Эксперименты': ['hyper', 'vscreen', 'inners', 'slime', ...EXPERIMENT_LAYERS.filter((layer) => !layer.hidden).map((layer) => layer.id)],
 };
 
 export const FX_GROUP_NAMES = Object.keys(FX_GROUPS);

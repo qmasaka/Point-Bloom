@@ -42,8 +42,20 @@ this.app = app;
 this.active = false;
 this.state = mergeDeep(defaultState(), loadJSON(KEY, {}));
 const { anim } = this.state;
-anim.clips = anim.clips.filter((clip) => clip.layerId !== 'impossible');
-for (const key of anim.keys) if (key.layers) delete key.layers.impossible;
+for (const gone of ['impossible', 'foam']) {
+delete this.state.layers[gone];
+anim.clips = anim.clips.filter((clip) => clip.layerId !== gone);
+for (const key of anim.keys) if (key.layers) delete key.layers[gone];
+}
+if (!this.state._m9) {
+const { arcs, reactionSkin: skin } = this.state.layers;
+for (const layer of [arcs, skin]) {
+if (!layer) continue;
+const { def } = FX_LAYERS.find((l) => l.id === (layer === arcs ? 'arcs' : 'reactionSkin'));
+for (const key in def) if (!['on', 'amount', 'band', 'react', 'from', 'trigger', 'style'].includes(key)) layer[key] = def[key];
+}
+this.state._m9 = 1;
+}
 if (!this.state.audio.idleSet) this.state.audio.idle = false;
 this.state.mask = { ...defaultState().mask };
 for (const l of FX_LAYERS) this.state.layers[l.id] = { ...AUDIO_DEF, ...l.def, ...this.state.layers[l.id] };

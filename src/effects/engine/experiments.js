@@ -111,7 +111,7 @@ export class ExperimentsPart {
 		u.uExperimentSim.value.set(enabled ? 1 : 0, skin.ink, scar.ink, auto.ink * Math.min(1, gains.autophagy));
 		u.uExperimentTint.value.set(auto.hue, 0, skin.hue, skin.dye === 'model' ? 1 : 0);
 		const look = CHEMISTRY[skin.style] || CHEMISTRY.spots;
-		u.uChemistry.value.set(look.lift * skin.growth * 0.1, look.shape, look.freq / skin.scale, look.glow * skin.rim);
+		u.uChemistry.value.set((look.lift * skin.growth * skin.scale) / look.freq, look.shape, look.freq / skin.scale, look.glow * skin.rim);
 		u.uChemistryB.value.set(skin.soft, skin.warp, skin.cover, skin.dots);
 		if (!enabled) {
 			const field = this._experimentField;

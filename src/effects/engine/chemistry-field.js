@@ -2,9 +2,9 @@ import { clamp } from '../../core/util.js';
 import { MAX_COLONY_SIZE } from '../state/experiments.js';
 
 export const CHEMISTRY = {
-	spots: { shape: 0, seeding: 5, life: 0, lift: 1, freq: 22, glow: 0.45 },
-	maze: { shape: 1, seeding: 4, life: 0, lift: 0.8, freq: 14, glow: 0.55 },
-	branches: { shape: 2, seeding: 2, life: 9, lift: 1.2, freq: 14, glow: 1 },
+	spots: { shape: 0, seeding: 7, lift: 0.26, freq: 7.2, glow: 0.35 },
+	maze: { shape: 1, seeding: 6, lift: 0.24, freq: 7.4, glow: 0.35 },
+	branches: { shape: 2, seeding: 5, lift: 0.1, freq: 3.4, glow: 0.5 },
 };
 
 const REACH_SPEED = 0.42;
@@ -104,7 +104,6 @@ export class ChemistryColonies {
 		this.settled = new Float32Array(count).fill(Infinity);
 		this.colonies = [];
 		this.time = 0;
-		this.visits = 0;
 		for (let i = 0; i < Math.min(this.look.seeding, count); i++) {
 			this.plant(Math.floor(((0.23 + i * GOLDEN) % 1) * count), i * 0.7);
 		}
@@ -117,7 +116,6 @@ export class ChemistryColonies {
 	}
 
 	bake(colony) {
-		if (this.look.life) return;
 		const reach = (this.time - colony.born) * REACH_SPEED;
 		for (let i = 0; i < this.settled.length; i++) {
 			const d = colony.dist[i];
@@ -129,46 +127,32 @@ export class ChemistryColonies {
 		this.time += dt * settings.speed;
 		if (hit >= 0) this.plant(hit);
 		const size = settings.colony;
-		const life = this.look.life;
 		for (let i = 0; i < this.value.length; i++) {
 			this.value[i] = 1 - smooth(size * 0.72, size, this.settled[i]);
 		}
 		this.front.fill(0);
-		let active = false;
 		for (let c = this.colonies.length - 1; c >= 0; c--) {
 			const colony = this.colonies[c];
 			const age = this.time - colony.born;
 			const reach = age * REACH_SPEED;
-			if (age < 0) {
-				active = true;
-				continue;
-			}
-			if (life && age > life + 3) {
-				this.colonies.splice(c, 1);
-				continue;
-			}
+			if (age < 0) continue;
 			const running = 1 - smooth(size, size + 0.35, reach);
-			if (running > 0.001) active = true;
-			else if (!life && reach > MAX_COLONY_SIZE + 0.3) {
+			if (reach > MAX_COLONY_SIZE + 0.35) {
 				this.bake(colony);
 				this.colonies.splice(c, 1);
 			}
-			const fade = life ? 1 - smooth(life, life + 3, age) : 1;
 			for (let i = 0; i < this.value.length; i++) {
 				const u = reach - colony.dist[i];
 				if (u <= 0) continue;
 				const d = colony.dist[i];
 				const limit = 1 - smooth(size * 0.72, size, d);
 				if (limit <= 0) continue;
-				const body = smooth(0, 0.3, u) * limit * fade;
+				const body = smooth(0, 0.3, u) * limit;
 				if (body > this.value[i]) this.value[i] = body;
 				const edge = (u - 0.1) / 0.12;
-				const glow = Math.exp(-edge * edge) * limit * running * fade;
+				const glow = Math.exp(-edge * edge) * limit * running;
 				if (glow > this.front[i]) this.front[i] = glow;
 			}
-		}
-		if (life && !active && this.field.cells.length) {
-			this.plant(Math.floor((++this.visits * GOLDEN % 1) * this.field.cells.length));
 		}
 	}
 }
