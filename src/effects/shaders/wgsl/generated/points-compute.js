@@ -8,7 +8,14 @@ struct Frame {
 	uTsplit2: vec4f,
 	uMrel: vec4f,
 	uMrel2: vec4f,
-	uMrel3: vec4f,
+	uStream: vec4f,
+	uSculpt: vec4f,
+	uSculptP: vec4f,
+	uSculptQ: vec4f,
+	uSculptG: vec4f,
+	uWall: vec4f,
+	uWallP: vec4f,
+	uWallQ: vec4f,
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
@@ -2418,12 +2425,22 @@ fn experimentYaw(p_in: vec3f, angle_in: f32) -> vec3f {
 	return vec3f(((p.x * c) - (p.z * s)), p.y, ((p.x * s) + (p.z * c)));
 }
 
-fn histColor(cx_in: i32, cy_in: i32, age_in: f32) -> vec3f {
-	var cx: i32 = cx_in;
-	var cy: i32 = cy_in;
+fn histCell(cell_in: vec2f, age_in: f32) -> vec4f {
+	var cell: vec2f = cell_in;
 	var age: f32 = age_in;
-	var slot: i32 = i32(glsl_mod_f(((fr.uHist.z - floor(age)) + (fr.uHist.w * 8.0)), fr.uHist.w));
-	return textureLoad(slitTex, vec3i(cx, cy, slot).xy, vec3i(cx, cy, slot).z, 0).rgb;
+	var slot: f32 = glsl_mod_f(((fr.uHist.z - floor((age + 0.5))) + (fr.uHist.w * 8.0)), fr.uHist.w);
+	var inside: vec2f = clamp(cell, vec2f(0.0), (fr.uHist.xy - 1.0));
+	return textureLoad(slitTex, vec3i(i32(inside.x), i32(inside.y), i32(slot)).xy, vec3i(i32(inside.x), i32(inside.y), i32(slot)).z, 0);
+}
+
+fn histSmooth(cell_in: vec2f, age_in: f32) -> vec3f {
+	var cell: vec2f = cell_in;
+	var age: f32 = age_in;
+	var low: vec2f = floor(cell);
+	var part: vec2f = (cell - low);
+	var top: vec3f = mix(histCell(low, age).rgb, histCell((low + vec2f(1.0, 0.0)), age).rgb, part.x);
+	var bottom: vec3f = mix(histCell((low + vec2f(0.0, 1.0)), age).rgb, histCell((low + vec2f(1.0, 1.0)), age).rgb, part.x);
+	return mix(top, bottom, part.y);
 }
 
 fn experimentPalette(t_in: f32) -> vec3f {
@@ -2447,6 +2464,7 @@ fn main_() {
 	var frLift: f32 = 0.0;
 	var frAp: f32 = -1.0;
 	var frDep: f32 = 0.5;
+	var chronoBack: f32 = 0.0;
 	if ((fr.uFr.x > 0.5)) {
 		var fk: f32;
 		var fcell: vec2f;
@@ -2461,7 +2479,7 @@ fn main_() {
 				cull = true;
 			}
 			frBg = select(1.0, 0.0, (textureLoad(frTex, vec3i(i32(fcell.x), i32(fcell.y), i32(glsl_mod_f((fk + fr.uFr5.x), fr.uFr.y))).xy, vec3i(i32(fcell.x), i32(fcell.y), i32(glsl_mod_f((fk + fr.uFr5.x), fr.uFr.y))).z, 0).a > 0.5));
-			if (((frBg > 0.5) && (fract((sin((dot(fcell, vec2f(7.13, 3.71)) + (fk * 2.31))) * 51731.7)) > fr.uFr8.w))) {
+			if (((frBg > 0.5) && (fract((sin((dot(fcell, vec2f(7.13, 3.71)) + (fk * 2.31))) * 51731.7)) > (fr.uFr8.w - 0.005)))) {
 				cull = true;
 			}
 		}
@@ -2565,6 +2583,7 @@ fn main_() {
 	}
 	var pos: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &base, &maskV);
 	pos += aSculpt;
+	pos.z -= chronoBack;
 	var wound: f32 = 0.0;
 	var experimentScale: f32 = 1.0;
 	var copyShade: f32 = 0.0;
@@ -2776,75 +2795,120 @@ fn main_() {
 		{ let _sw31 = (pos.xy + ((qd * qk) * fr.uSortP.z)); pos = vec3f(_sw31.x, _sw31.y, pos.z); }
 		colM *= vec3f((1.0 + ((min((length(qd) * 6.0), 1.0) * qk) * fr.uSortP.w)));
 	}
-	if (((fr.uTsplit.x > 0.001) || (fr.uMrel.x > 0.001))) {
-		var histTotal: f32 = (fr.uHist.x * fr.uHist.y);
-		var histIndex: f32 = floor(((aIdx * histTotal) + 0.5));
-		var hx: i32 = i32(glsl_mod_f(histIndex, fr.uHist.x));
-		var hy: i32 = i32(floor((histIndex / fr.uHist.x)));
-		var hmax: vec2i = vec2i((i32(fr.uHist.x) - 1), (i32(fr.uHist.y) - 1));
-		if ((fr.uTsplit.x > 0.001)) {
-			var splitMode: i32 = i32((fr.uTsplit.y + 0.5));
-			var spreadAge: f32 = fr.uTsplit.z;
-			var offset: vec2f = (vec2f(cos(fr.uTsplit2.y), sin(fr.uTsplit2.y)) * fr.uTsplit2.x);
-			var here: vec2i = vec2i(hx, hy);
-			var redAt: vec2i = here;
-			var blueAt: vec2i = here;
-			var greenAge: f32 = 0.0;
-			var blueAge: f32 = 0.0;
-			if ((splitMode != 1)) {
-				greenAge = spreadAge;
-				blueAge = (spreadAge * 2.0);
-			}
-			if ((splitMode != 0)) {
-				redAt = clamp((here + vec2i(i32(floor((offset.x + 0.5))), i32(floor((offset.y + 0.5))))), vec2i(0), hmax);
-				blueAt = clamp((here - vec2i(i32(floor((offset.x + 0.5))), i32(floor((offset.y + 0.5))))), vec2i(0), hmax);
-			}
-			var sr: vec3f = histColor(redAt.x, redAt.y, 0.0);
-			var sg: vec3f = histColor(hx, hy, greenAge);
-			var sb: vec3f = histColor(blueAt.x, blueAt.y, blueAge);
-			var split: vec3f = vec3f(sr.r, sg.g, sb.b);
-			var neutral: vec3f = ((((sr + sg) + sb)) / 3.0);
-			split = (neutral + (((split - neutral)) * ((1.0 - (fr.uTsplit.w * 0.75)))));
-			var splitLum: f32 = dot(split, vec3f(0.3, 0.59, 0.11));
-			split = (mix(vec3f(splitLum), split, fr.uTsplit2.z) * fr.uTsplit2.w);
-			colM = mix(colM, split, min(fr.uTsplit.x, 1.0));
+	if ((fr.uWall.x > 0.001)) {
+		var wallIndex: f32 = floor((((aIdx * fr.uHist.x) * fr.uHist.y) + 0.5));
+		var wallCell: vec2f = vec2f(glsl_mod_f(wallIndex, fr.uHist.x), floor((wallIndex / fr.uHist.x)));
+		var wallUv: vec2f = (((wallCell + 0.5)) / fr.uHist.xy);
+		var wallSide: f32 = fr.uWall.y;
+		var tile: vec2f = floor((wallUv * wallSide));
+		var inTile: vec2f = fract((wallUv * wallSide));
+		var tileHash: f32 = fract((sin(dot(tile, vec2f(12.9898, 78.233))) * 43758.5453));
+		var fromMiddle: vec2f = ((((tile + 0.5)) / wallSide) - 0.5);
+		var wallStep: f32 = (tile.x + tile.y);
+		if ((fr.uWallQ.x > 0.5)) {
+			wallStep = ((length(fromMiddle) * wallSide) * 1.4);
 		}
-		if ((fr.uMrel.x > 0.001)) {
-			var hx1: i32 = min((hx + 1), hmax.x);
-			var hy1: i32 = min((hy + 1), hmax.y);
-			var present: vec3f = histColor(hx, hy, 0.0);
-			var presentRight: vec3f = histColor(hx1, hy, 0.0);
-			var presentDown: vec3f = histColor(hx, hy1, 0.0);
-			var energy: f32 = 0.0;
-			var energyMax: f32 = 0.0;
-			for (var i: i32 = 1; (i <= 4); i++) {
-				var age: f32 = ((f32(i) * fr.uMrel.w) * 0.25);
-				var past: vec3f = histColor(hx, hy, age);
-				var pastRight: vec3f = histColor(hx1, hy, age);
-				var pastDown: vec3f = histColor(hx, hy1, age);
-				var d: f32 = (((length((present - past)) * 0.5) + (length((presentRight - pastRight)) * 0.25)) + (length((presentDown - pastDown)) * 0.25));
-				energy += (d * 0.25);
-				energyMax = max(energyMax, d);
-			}
-			energy = mix(energy, energyMax, 0.4);
-			energy = (smoothstep(fr.uMrel2.x, (fr.uMrel2.x + (0.12 / max(fr.uMrel.z, 0.3))), energy) * min(1.0, ((energy * fr.uMrel.z) * 1.4)));
-			energy = (((energy * energy) * ((3.0 - (2.0 * energy)))) * min(fr.uMrel.x, 1.0));
-			var liftNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
-			liftNormal = select(vec3f(0.0, 0.0, 1.0), normalize(liftNormal), (length(liftNormal) > 0.0));
-			var liftMode: i32 = i32((fr.uMrel.y + 0.5));
-			if ((liftMode == 1)) {
-				var lh: f32 = experimentHash(((i32(floor(((aIdx * fr.uExperimentView.w) + 0.5))) * 5) + 11));
-				var scatter: vec3f = (vec3f(experimentHash(((i32(histIndex) * 3) + 1)), experimentHash(((i32(histIndex) * 7) + 2)), experimentHash(((i32(histIndex) * 13) + 3))) - 0.5);
-				pos += ((((((liftNormal * 0.7) + (scatter * 1.2))) * energy) * fr.uMrel3.x) * ((0.5 + (lh * 0.5))));
-			} else if ((liftMode == 2)) {
-				pos += (((vec3f(0.0, 1.0, 0.0) * energy) * fr.uMrel3.x) * 0.5);
+		if ((fr.uWallQ.x > 1.5)) {
+			wallStep = floor((tileHash * 8.0));
+		}
+		var wallAge: f32 = min((wallStep * fr.uWall.w), (fr.uHist.w - 1.0));
+		var wallFrom: vec2f = select(wallCell, ((inTile * fr.uHist.xy) - 0.5), (fr.uWall.z > 0.5));
+		var wallColor: vec3f = histSmooth(wallFrom, wallAge);
+		var wallOn: f32 = min(fr.uWall.x, 1.0);
+		colM = mix(colM, wallColor, wallOn);
+		var swing: f32 = sin(((fr.uWallP.w * 1.6) - (wallStep * 0.7)));
+		var turn: f32 = (((swing * fr.uWallP.y) * 0.9) * fr.uWall.x);
+		var tileMiddle: vec2f = vec2f((fromMiddle.x * fr.uWallQ.z), (-fromMiddle.y * fr.uWallQ.w));
+		var local: vec2f = (((pos.xy - tileMiddle)) * ((1.0 - (fr.uWallP.x * wallOn))));
+		var jump: f32 = ((step(0.55, fract(((tileHash * 7.31) + (floor((fr.uWallP.w * 2.0)) * 0.381)))) * fr.uBeat) * fr.uWallQ.y);
+		pos.x = (tileMiddle.x + (local.x * cos(turn)));
+		pos.y = (tileMiddle.y + local.y);
+		pos.z += ((local.x * sin(turn)) + ((((((((swing * 0.5) + 0.5)) * fr.uWallP.z) + jump)) * 0.5) * fr.uWall.x));
+		colM *= vec3f((1.0 + (((((swing * 0.25) * min(fr.uWallP.y, 1.0)) + (jump * 0.6))) * wallOn)));
+	}
+	if ((fr.uTsplit.x > 0.001)) {
+		var splitIndex: f32 = floor((((aIdx * fr.uHist.x) * fr.uHist.y) + 0.5));
+		var splitCell: vec2f = vec2f(glsl_mod_f(splitIndex, fr.uHist.x), floor((splitIndex / fr.uHist.x)));
+		var splitMode: i32 = i32((fr.uTsplit.y + 0.5));
+		var offset: vec2f = select((vec2f(cos(fr.uTsplit2.y), sin(fr.uTsplit2.y)) * fr.uTsplit2.x), vec2f(0.0), (splitMode == 0));
+		var splitAge: f32 = select(fr.uTsplit.z, 0.0, (splitMode == 1));
+		var sr: vec3f = histSmooth((splitCell + offset), 0.0);
+		var sg: vec3f = histSmooth(splitCell, splitAge);
+		var sb: vec3f = histSmooth((splitCell - offset), (splitAge * 2.0));
+		var split: vec3f = vec3f(sr.r, sg.g, sb.b);
+		var neutral: vec3f = ((((sr + sg) + sb)) / 3.0);
+		split = mix(split, neutral, (fr.uTsplit.w * 0.75));
+		var splitLum: f32 = dot(split, vec3f(0.3, 0.59, 0.11));
+		split = (max(mix(vec3f(splitLum), split, fr.uTsplit2.z), vec3f(0.0)) * fr.uTsplit2.w);
+		colM = mix(colM, split, min((fr.uTsplit.x * 4.0), 1.0));
+	}
+	if ((fr.uMrel.x > 0.001)) {
+		var reliefIndex: f32 = floor((((aIdx * fr.uHist.x) * fr.uHist.y) + 0.5));
+		var packed_: f32 = (histCell(vec2f(glsl_mod_f(reliefIndex, fr.uHist.x), floor((reliefIndex / fr.uHist.x))), 0.0).a * 255.0);
+		var reliefBody: f32 = step(127.5, packed_);
+		var energy: f32 = clamp((((packed_ - (reliefBody * 128.0))) / 127.0), 0.0, 1.0);
+		energy = (((energy * energy) * ((3.0 - (2.0 * energy)))) * min(fr.uMrel.x, 1.0));
+		var tail: f32 = (energy * ((1.0 - reliefBody)));
+		var liftNormal: vec3f = select(aNormalB, mix(aNormal, aNormalB, fr.uMorph), (fr.uMorph < 0.9999));
+		liftNormal = select(vec3f(0.0, 0.0, 1.0), normalize(liftNormal), (length(liftNormal) > 0.0));
+		var reach: f32 = (fr.uMrel.z * max(fr.uMrel.x, 1.0));
+		if ((fr.uMrel.y > 1.5)) {
+			pos.y += ((energy * reach) * 0.4);
+		} else if ((fr.uMrel.y > 0.5)) {
+			var dust: f32 = (1.0 - energy);
+			var spray: vec3f = (vec3f(hash11((aIdx * 17.3)), hash11((aIdx * 31.7)), hash11((aIdx * 47.1))) - 0.5);
+			var loose: f32 = (tail * ((0.15 + (dust * 1.6))));
+			pos += ((((((spray * vec3f(0.9, 0.9, 0.7)) + vec3f(0.0, 0.25, 0.0))) * loose) * reach) + (((liftNormal * energy) * reach) * 0.25));
+		} else {
+			pos += (((liftNormal * energy) * reach) * 0.5);
+		}
+		var reliefLum: f32 = dot(colM, vec3f(0.3, 0.59, 0.11));
+		var glowColor: vec3f = (experimentPalette((1.0 - energy)) * ((0.45 + (1.1 * sqrt(reliefLum)))));
+		colM *= vec3f((1.0 - ((fr.uMrel2.y * ((1.0 - energy))) * min(fr.uMrel.x, 1.0))));
+		colM = (mix(colM, glowColor, clamp(((fr.uMrel2.w * tail) * 1.6), 0.0, 1.0)) * ((1.0 + (energy * 0.35))));
+		experimentScale *= (1.0 + (energy * fr.uMrel2.z));
+	}
+	if ((fr.uStream.x > 0.001)) {
+		var streamIndex: f32 = floor(((aIdx * fr.uSculptG.z) + 0.5));
+		var drag: vec2f = (textureLoad(sortTex, vec2i(i32(glsl_mod_f(streamIndex, 2048.0)), i32(floor((streamIndex / 2048.0)))), 0).zw * fr.uStream.x);
+		var pulled: f32 = smoothstep(0.01, 0.4, length(drag));
+		{ let _sw32 = (pos.xy + drag); pos = vec3f(_sw32.x, _sw32.y, pos.z); }
+		pos.z += ((pulled * fr.uStream.y) * ((0.15 + (0.5 * hash11((aIdx * 23.9))))));
+		var streamLum: f32 = dot(colM, vec3f(0.3, 0.59, 0.11));
+		var streamColor: vec3f = (experimentPalette((pulled * 0.62)) * ((0.3 + (1.2 * sqrt(streamLum)))));
+		colM = (mix(colM, streamColor, (fr.uStream.z * pulled)) * ((1.0 + (fr.uStream.w * pulled))));
+	}
+	if ((fr.uSculpt.x > 0.001)) {
+		var ownIndex: f32 = floor(((aIdx * fr.uSculptG.z) + 0.5));
+		var ownCell: vec2f = vec2f(glsl_mod_f(ownIndex, fr.uSculptG.x), floor((ownIndex / fr.uSculptG.x)));
+		var slab: vec2f = textureLoad(sortTex, vec2i(i32(glsl_mod_f(ownIndex, 2048.0)), i32((floor((ownIndex / 2048.0)) + fr.uSculptG.w))), 0).xy;
+		var castAge: f32 = (fr.uSculpt.y - slab.y);
+		var castPart: f32 = (((castAge + fr.uSculpt.z)) / fr.uSculpt.w);
+		var castKeep: f32 = (step(castAge, (fr.uSculpt.w - 1.0)) * step(hash11((aIdx * 91.7)), (1.0 - ((fr.uSculptP.z * castPart) * castPart))));
+		if ((castKeep > 0.5)) {
+			var castCell: vec2f = vec2f(glsl_mod_f(slab.x, fr.uSculptG.x), floor((slab.x / fr.uSculptG.x)));
+			var move_: vec2f = ((((castCell - ownCell)) / fr.uSculptG.xy) * vec2f(fr.uSculptQ.z, -fr.uSculptQ.w));
+			{ let _sw33 = (pos.xy + move_); pos = vec3f(_sw33.x, _sw33.y, pos.z); }
+			var trailLength: f32 = ((castPart * fr.uSculptP.x) * min(fr.uSculpt.x, 1.5));
+			if ((fr.uSculptP.y > 1.5)) {
+				pos.x += trailLength;
+			} else if ((fr.uSculptP.y > 0.5)) {
+				pos.z += trailLength;
 			} else {
-				pos += (((liftNormal * energy) * fr.uMrel3.x) * 0.5);
+				pos.z -= trailLength;
 			}
-			var hot: vec3f = experimentPalette((0.55 + (0.45 * energy)));
-			colM = mix(colM, (hot * ((0.7 + (0.8 * energy)))), (fr.uMrel2.w * energy));
-			colM *= vec3f((1.0 - ((fr.uMrel2.y * ((1.0 - energy))) * min(fr.uMrel.x, 1.0))));
-			experimentScale *= (1.0 + (energy * fr.uMrel2.z));
+			var castColor: vec3f = histCell(castCell, castAge).rgb;
+			var castLum: f32 = dot(castColor, vec3f(0.3, 0.59, 0.11));
+			var castTint: vec3f = (experimentPalette(castPart) * ((0.3 + (1.3 * sqrt(castLum)))));
+			colM = (mix(castColor, castTint, (fr.uSculptP.w * smoothstep(0.0, 0.25, castPart))) * ((1.0 - (0.35 * castPart))));
+			experimentScale *= (1.0 + fr.uSculptQ.x);
+		} else {
+			var here: f32 = step(0.5, histCell(ownCell, 0.0).a);
+			colM *= vec3f((1.0 - (fr.uSculptQ.y * ((1.0 - here)))));
+			if ((fr.uSculptP.y < 0.5)) {
+				pos.z -= (((1.0 - here)) * (((fr.uSculptP.x * min(fr.uSculpt.x, 1.5)) + 0.04)));
+			}
+			experimentScale *= 1.25;
 		}
 	}
 	var nrmM: vec3f = mix(aNormal, aNormalB, eC);
@@ -3191,7 +3255,7 @@ fn main_() {
 		if ((fr.uScrQ.y > 0.5)) {
 			var smi: f32 = floor(((aIdx * fr.uScrMN) + 0.5));
 			smem = textureLoad(scrMTex, vec2i(i32(glsl_mod_f(smi, 2048.0)), i32(floor((smi / 2048.0)))), 0);
-			{ let _sw32 = ((smem.rgb * smem.rgb) * 4.0); smem = vec4f(_sw32.x, _sw32.y, _sw32.z, smem.w); }
+			{ let _sw34 = ((smem.rgb * smem.rgb) * 4.0); smem = vec4f(_sw34.x, _sw34.y, _sw34.z, smem.w); }
 			scr = max(scr, smem.rgb);
 		}
 		vColor = mix(vColor, scr, ((smask * fr.uScr.x) * fr.uScrP.z));

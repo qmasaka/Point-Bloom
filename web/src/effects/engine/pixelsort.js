@@ -1,6 +1,4 @@
-import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
-const W = 2048;
 const SORT_ANIM = { hold: 0, wave: 1, beat: 2, breath: 3 };
 const GAMMA_LUT = Float32Array.from({ length: 1025 }, (_, i) => Math.pow(i / 1024, 1 / 2.2));
 export class PixelSortPart {
@@ -16,18 +14,14 @@ return;
 const cols = pm.cols, rows = pm.rows, n = cols * rows;
 let S = this._sort;
 if (!S || S.n !== n) {
-S?.tex.dispose();
-const H = Math.ceil(n / W);
-const tex = new THREE.DataTexture(new Float32Array(W * H * 2), W, H, THREE.RGFormat, THREE.FloatType);
-tex.minFilter = tex.magFilter = THREE.NearestFilter;
-tex.generateMipmaps = false;
-S = this._sort = { n, tex, rgb: new Uint8Array(n * 3), hasRgb: false, sig: '', lum: new Float32Array(n), keys: new Uint32Array(Math.max(cols, rows)) };
+S = this._sort = { n, rgb: new Uint8Array(n * 3), hasRgb: false, sig: '', lum: new Float32Array(n), keys: new Uint32Array(Math.max(cols, rows)) };
 }
+const texture = this._pointTex(n, this._sculpting());
 if (rgbNew) {
-S.rgb.set(rgbNew);
+S.rgb.set(pm.shown(rgbNew));
 S.hasRgb = true;
 } else if (!S.hasRgb) {
-const sample = pm.sample();
+const sample = pm.shown();
 if (sample) {
 S.rgb.set(sample);
 S.hasRgb = true;
@@ -36,13 +30,12 @@ S.hasRgb = true;
 const sig = [P.dir, P.rule, P.cut, P.cut2, P.order, P.minLen].join('|');
 if (S.hasRgb && (rgbNew || sig !== S.sig)) {
 S.sig = sig;
-this._sortCompute(S, P, cols, rows);
+this._sortCompute(S, P, cols, rows, texture);
 }
-if (u.uSortTex.value !== S.tex) u.uSortTex.value = S.tex;
 u.uSort.value.set(pe, SORT_ANIM[P.anim] ?? 0, phase, P.dir === 'v' ? 1 : 0);
 u.uSortP.value.set(n, cols, P.stretch ?? 1, P.glow ?? 0.3);
 }
-_sortCompute(S, P, cols, rows) {
+_sortCompute(S, P, cols, rows, { tex, data: d }) {
 const { rgb, lum, keys } = S;
 const n = cols * rows;
 const kScale = 1024 / 255;
@@ -64,9 +57,8 @@ const Wd = asp >= 1 ? 2.2 : 2.2 * asp;
 const unit = vert ? -(Wd / asp) / rows : Wd / cols;
 const desc = P.order === 'down';
 const minLen = Math.max(2, Math.round(P.minLen ?? 4));
-const d = S.tex.image.data;
 const ch = vert ? 1 : 0;
-d.fill(0);
+for (let i = 0; i < n; i++) d[i * 4] = d[i * 4 + 1] = 0;
 for (let line = 0; line < lines; line++) {
 const base = line * lineStride;
 let j = 0;
@@ -93,12 +85,12 @@ sub.sort();
 for (let q = 0; q < m; q++) {
 const from = j + (sub[q] & 0xffff);
 const p = base + from * step;
-d[p * 2 + ch] = (j + q - from) * unit;
+d[p * 4 + ch] = (j + q - from) * unit;
 }
 }
 j = e;
 }
 }
-S.tex.needsUpdate = true;
+tex.needsUpdate = true;
 }
 }

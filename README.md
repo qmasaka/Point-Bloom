@@ -83,7 +83,7 @@ Hold `Shift` while dragging an effect slider for finer adjustments. Double-click
 
 | Group | Effects |
 |---|---|
-| **Video** | Depth volume, Pixel sort, Storyboard, Motion trail, Slit-scan, Color split, Motion relief |
+| **Video** | Depth volume, Pixel sort, Storyboard, Motion trail, Time sculpture, Frame flow, Video wall, Slit-scan, Color split, Motion relief |
 | **Motion** | Swirls and flow, Gravity, Attractor, Ferrofluid |
 | **Sound and rhythm** | Spectrum, Waves, Blast, Beat growth, Sound sand (Chladni figures), Oscilloscope |
 | **Destruction** | Decay (all at once, or crumbling to the music into pieces that fall to the floor), Take apart, Dissolve, Streamer |

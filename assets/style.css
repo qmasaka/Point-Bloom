@@ -6578,7 +6578,7 @@ html.perf-flat .pe-panel, html.perf-flat .fx-clip-panel, html.perf-flat .support
 	.ui-float #modeBar.seg { flex-wrap: nowrap; }
 	.ui-float .dock-sep, .ui-float .fx-bar-sep { height: auto; align-self: stretch; margin: -4px 3px; width: 1px; }
 	.ui-float .fx-bar { width: max-content; height: 48px; padding: 4px 8px; gap: 6px; bottom: calc(var(--sheet-h, 98px) + 10px); }
-	.ui-float .media-bar { bottom: calc(var(--sheet-h, 98px) + 64px); transition: bottom 0.28s var(--ease); }
+	.ui-float .media-bar { width: min(420px, calc(100% - 24px)); bottom: calc(var(--sheet-h, 98px) + 64px); transition: bottom 0.28s var(--ease); }
 
 	.ui-float.fx-focus .fx-bar { bottom: 10px; }
 	.ui-float.fx-focus .media-bar { bottom: 66px; }

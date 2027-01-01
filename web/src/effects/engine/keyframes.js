@@ -2,10 +2,11 @@ import { saveJSON } from '../../core/util.js';
 import { KEY } from '../state/defaults.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
 import { GENERATIVE_IDS } from '../state/generative-layers.js';
+import { VIDEO_IDS } from '../state/video-layers.js';
 import { FX_SHAPES, MORPH_STYLES } from '../state/options.js';
 import { fitCount } from '../shapes/cloud-utils.js';
 import { recDefaults } from './recording.js';
-const LATE_IDS = [...EXPERIMENT_IDS, ...GENERATIVE_IDS];
+const LATE_IDS = [...EXPERIMENT_IDS, ...GENERATIVE_IDS, ...VIDEO_IDS];
 export class KeyframesPart {
 _animLayers() {
 return ['curl', 'spectrum', 'wave', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...LATE_IDS];

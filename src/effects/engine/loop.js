@@ -589,6 +589,9 @@ export class LoopPart {
 		if (st.source === 'media' && this.pm.ready && this.geometry && this.geometry.attributes.position.count === this.pm.count) this._depthTick(dt, rgbNew);
 		this._slitTick(rgbNew, u, advance('slitscan', L.slitscan.sweep), advance('tsplit', L.tsplit.spin));
 		this._sortTick(rgbNew, u, advance('pixelsort'));
+		this._streamTick(rgbNew && this._onVideo() ? this.pm.shown(rgbNew) : null, dt, u);
+		this._sculptTick(rgbNew, dt, u);
+		this._wallTick(u, advance('wall'));
 		{
 			const mc = st.morphCfg;
 			if (mc.mode === 'timer' && (this.playlist?.length || 0) > 1 && !this.morphing && this._time - (this._lastMorph || 0) > mc.interval) this.morphNext();

@@ -31,6 +31,7 @@ import { ShootsPart } from './shoots.js';
 import { ShadowPart } from './shadow.js';
 import { ChronoPart } from './chrono.js';
 import { PixelSortPart } from './pixelsort.js';
+import { VideoEffectsPart } from './video-effects.js';
 import { TrackPickPart } from './track-pick.js';
 import { ExperimentsPart } from './experiments.js';
 import { GenerativePart } from './generative.js';
@@ -56,6 +57,16 @@ export class EffectsEngine {
 				for (const key in def) if (!['on', 'amount', 'band', 'react', 'from', 'trigger', 'style'].includes(key)) layer[key] = def[key];
 			}
 			this.state._m9 = 1;
+		}
+		if (!this.state._m10) {
+			const looks = { tsplit: ['mode', 'shift', 'spin'], mrelief: ['mode'], chrono: ['mask', 'sens', 'dir', 'follow'] };
+			for (const [id, kept] of Object.entries(looks)) {
+				const layer = this.state.layers[id];
+				if (!layer) continue;
+				const { def } = FX_LAYERS.find((l) => l.id === id);
+				for (const key in def) if (!['on', 'amount', 'band', 'react', ...kept].includes(key)) layer[key] = def[key];
+			}
+			this.state._m10 = 1;
 		}
 		if (!this.state.audio.idleSet) this.state.audio.idle = false;
 		this.state.mask = { ...defaultState().mask };
@@ -377,14 +388,7 @@ export class EffectsEngine {
 		this._scrMTex = null;
 		this._scrMF = null;
 		this._scrM = null;
-		if (this._slit) {
-			this._slit.tex.dispose();
-			this._slit = null;
-		}
-		if (this._sort) {
-			this._sort.tex.dispose();
-			this._sort = null;
-		}
+		this._videoClear();
 		if (this._tp) {
 			this._tp.pts.geometry.dispose();
 			this._tp.pts.material.dispose();
@@ -509,4 +513,4 @@ export class EffectsEngine {
 	}
 }
 
-mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, GenerativePart, MaterialPart, CrumblePart, SplatPart);
+mixin(EffectsEngine, VideoEffectsPart, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, GenerativePart, MaterialPart, CrumblePart, SplatPart);

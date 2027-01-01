@@ -13,6 +13,7 @@ import { SHAPES as POINT_SHAPE_LIST } from '../../ui/panels/points.js';
 import { FX_GROUP_NAMES, FX_LAYERS } from '../state/layers.js';
 import { EXPERIMENT_IDS } from '../state/experiments.js';
 import { GENERATIVE_IDS } from '../state/generative-layers.js';
+import { VIDEO_IDS } from '../state/video-layers.js';
 import { FX_PALETTES, BANDS, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
 import { createSplatControls } from '../../ui/splat-controls.js';
@@ -631,7 +632,7 @@ export function createEffectsPanel(app, root, engine) {
 		bloom: { id: 'bloom', name: 'Блум', icon: 'sparkle', hint: 'Вспышка и усиление свечения точек' },
 	};
 	const getLayerDef = (id) => EXTRA_ANIM_LAYERS[id] || FX_LAYERS.find((x) => x.id === id) || { id, name: id, icon: 'sparkle', hint: '' };
-	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS, ...GENERATIVE_IDS];
+	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS, ...GENERATIVE_IDS, ...VIDEO_IDS];
 	let toggleAnim = () => {};
 	let chronoStat = null;
 	const animQuickBtn = button({
@@ -3319,7 +3320,7 @@ export function createEffectsPanel(app, root, engine) {
 		for (const c of cards) {
 			if (c.def.group !== 'Видео') continue;
 			c.folder.hidden = !engine.pm.ready;
-			if (['frames', 'slitscan', 'chrono', 'tsplit', 'mrelief'].includes(c.def.id)) c.card.hidden = !engine.videoLoaded;
+			if (['frames', 'slitscan', 'chrono', 'mrelief', 'stream', 'sculpt'].includes(c.def.id)) c.card.hidden = !engine.videoLoaded;
 			else c.card.hidden = !engine.pm.ready;
 		}
 		{

@@ -63,6 +63,13 @@ const waitForSeek = (el, signal) =>
 		signal.addEventListener('abort', done);
 	});
 
+async function measureLength(el, signal) {
+	el.currentTime = 1e7;
+	await waitForSeek(el, signal);
+	el.currentTime = 0;
+	if (!signal.aborted) await waitForSeek(el, signal);
+}
+
 function releaseMedia(el, url) {
 	if (el?.tagName === 'VIDEO') {
 		el.onloadeddata = el.onerror = el.onseeked = null;
@@ -110,7 +117,7 @@ export class PointMedia {
 
 	get duration() {
 		if (this.isRec) return this.rec.frames.length / this.rec.fps;
-		return this.kind === 'video' ? this.el.duration || 0 : 0;
+		return this.kind === 'video' && Number.isFinite(this.el.duration) ? this.el.duration : 0;
 	}
 
 	get time() {
@@ -175,6 +182,7 @@ export class PointMedia {
 						el.src = url;
 					});
 					el.onloadeddata = el.onerror = null;
+					if (!loading.signal.aborted && !Number.isFinite(el.duration)) await measureLength(el, loading.signal);
 				} else {
 					const dec = await decodeImageFile(file, url, (name.split('.').pop() || '').toLowerCase());
 					el = dec.el;
@@ -383,6 +391,12 @@ export class PointMedia {
 		return cloud;
 	}
 
+	shown(rgb = null) {
+		const own = this._shown;
+		if (own && own.length === this.count * 3 && (!rgb || own === rgb || own === this._adjBuf)) return own;
+		return rgb || this.sample();
+	}
+
 	get hidesPoints() {
 		const A = this.adjust;
 		return !!A && (A.cutDark > 0 || A.cutLight < 1 || A.keyTol > 0 || A.edges > 0);
@@ -397,6 +411,7 @@ export class PointMedia {
 		const hide = cloud.hide;
 		const act = !!A && (this.hidesPoints || A.contrast !== 1 || A.sat !== 1 || A.post > 0 || A.invert);
 		if (!act) {
+			this._shown = rgb;
 			if (hide) hide.fill(0);
 			for (let i = 0; i < n; i++) {
 				const r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
@@ -412,6 +427,7 @@ export class PointMedia {
 		const cl = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
 		const lv = A.post >= 2 ? A.post - 1 : 0;
 		const out = this._adjBuf && this._adjBuf.length === n * 3 ? this._adjBuf : (this._adjBuf = new Uint8Array(n * 3));
+		this._shown = out;
 		for (let i = 0; i < n; i++) {
 			let r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
 			if (A.invert) {
@@ -599,7 +615,7 @@ export class PointMedia {
 		this.cols = this.rows = 0;
 		this.canvas.width = this.canvas.height = 0;
 		this._xy = null;
-		this._lum = this._adjBuf = this._rgbBuf = null;
+		this._lum = this._adjBuf = this._rgbBuf = this._shown = null;
 		this.name = '';
 		this.onMute = null;
 	}

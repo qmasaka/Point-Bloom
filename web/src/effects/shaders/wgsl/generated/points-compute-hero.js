@@ -8,7 +8,14 @@ struct Frame {
 	uTsplit2: vec4f,
 	uMrel: vec4f,
 	uMrel2: vec4f,
-	uMrel3: vec4f,
+	uStream: vec4f,
+	uSculpt: vec4f,
+	uSculptP: vec4f,
+	uSculptQ: vec4f,
+	uSculptG: vec4f,
+	uWall: vec4f,
+	uWallP: vec4f,
+	uWallQ: vec4f,
 	uLive: vec4f,
 	uChemistryB: vec4f,
 	uExperimentTint: vec4f,
@@ -2441,12 +2448,22 @@ fn experimentYaw(p_in: vec3f, angle_in: f32) -> vec3f {
 	return vec3f(((p.x * c) - (p.z * s)), p.y, ((p.x * s) + (p.z * c)));
 }
 
-fn histColor(cx_in: i32, cy_in: i32, age_in: f32) -> vec3f {
-	var cx: i32 = cx_in;
-	var cy: i32 = cy_in;
+fn histCell(cell_in: vec2f, age_in: f32) -> vec4f {
+	var cell: vec2f = cell_in;
 	var age: f32 = age_in;
-	var slot: i32 = i32(glsl_mod_f(((fr.uHist.z - floor(age)) + (fr.uHist.w * 8.0)), fr.uHist.w));
-	return textureLoad(slitTex, vec3i(cx, cy, slot).xy, vec3i(cx, cy, slot).z, 0).rgb;
+	var slot: f32 = glsl_mod_f(((fr.uHist.z - floor((age + 0.5))) + (fr.uHist.w * 8.0)), fr.uHist.w);
+	var inside: vec2f = clamp(cell, vec2f(0.0), (fr.uHist.xy - 1.0));
+	return textureLoad(slitTex, vec3i(i32(inside.x), i32(inside.y), i32(slot)).xy, vec3i(i32(inside.x), i32(inside.y), i32(slot)).z, 0);
+}
+
+fn histSmooth(cell_in: vec2f, age_in: f32) -> vec3f {
+	var cell: vec2f = cell_in;
+	var age: f32 = age_in;
+	var low: vec2f = floor(cell);
+	var part: vec2f = (cell - low);
+	var top: vec3f = mix(histCell(low, age).rgb, histCell((low + vec2f(1.0, 0.0)), age).rgb, part.x);
+	var bottom: vec3f = mix(histCell((low + vec2f(0.0, 1.0)), age).rgb, histCell((low + vec2f(1.0, 1.0)), age).rgb, part.x);
+	return mix(top, bottom, part.y);
 }
 
 fn experimentPalette(t_in: f32) -> vec3f {
@@ -2470,6 +2487,7 @@ fn main_() {
 	var frLift: f32 = 0.0;
 	var frAp: f32 = -1.0;
 	var frDep: f32 = 0.5;
+	var chronoBack: f32 = 0.0;
 	if ((fr.uFr.x > 0.5)) {
 		var fk: f32;
 		var fcell: vec2f;
@@ -2487,6 +2505,7 @@ fn main_() {
 			if (((frBg > 0.5) && (fr.uLive.x < 0.02))) {
 				cull = true;
 			}
+			chronoBack = (frBg * (((fr.uFr9.z * fr.uFr9.w) + 0.02)));
 		}
 		if (((fr.uAdd < 0.5) && (sh.x < 1.0))) {
 			if ((fract((sin((dot(fcell, vec2f(39.346, 11.135)) + (fk * 1.713))) * 24634.6345)) > sh.x)) {
@@ -2558,6 +2577,7 @@ fn main_() {
 	}
 	var pos: vec3f = fxDisplace(aOrigin, aTarget, aIdx, &base, &maskV);
 	pos += aSculpt;
+	pos.z -= chronoBack;
 	var wound: f32 = 0.0;
 	var experimentScale: f32 = 1.0;
 	var copyShade: f32 = 0.0;
@@ -2966,7 +2986,7 @@ fn main_() {
 		coc = clamp((abs((viewDist - fr.uDof.y)) / max(0.05, fr.uDof.z)), 0.0, 1.0);
 	}
 	vCoc = coc;
-	var s: f32 = (((((fr.uSize * fr.uPR) * (((((1.0 + (disp * 0.5)) + (fr.uBeat * 0.2)) + (sl * 1.2)) + (mkm * 0.7)))) * fr.uGlyph.y) * clamp(sqrt((fr.uFr.z / max(fr.uHero.z, 1.0))), 0.4, 1.0)) * mfs);
+	var s: f32 = (((((fr.uSize * fr.uPR) * (((((1.0 + (disp * 0.5)) + (fr.uBeat * 0.2)) + (sl * 1.2)) + (mkm * 0.7)))) * fr.uGlyph.y) * clamp(sqrt((90000.0 / max(fr.uHero.z, 1.0))), 0.4, 1.3)) * mfs);
 	s *= shSzMul;
 	s *= ((((((max(0.15, (szNoise * szAudio)) * ((1.0 - (fr.uDisQ.w * dkv)))) * mix(0.3, 1.0, gGrow)) * ((1.0 + (select(0.0, (mkv * 0.9), ((fr.uMark.x > 3.5) && (fr.uMark.x < 4.5))))))) * ((1.0 - (0.6 * (select(0.0, smoothstep(0.35, 0.9, mkv), ((fr.uMark.x > 2.5) && (fr.uMark.x < 3.5)))))))) * ((1.0 - (0.7 * smoothstep(0.3, 0.8, cvan))))) * ((0.25 + (0.75 * vis))));
 	s *= ((1.0 + (coc * 2.4)));

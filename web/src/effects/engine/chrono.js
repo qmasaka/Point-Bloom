@@ -136,6 +136,7 @@ u.uFr8.value.x = 0;
 u.uLive.value.x = 1;
 return;
 }
+if (C.mask === 'person' && this.videoLoaded && (!this.segmenter || this.segmenter.phase === 'idle')) this._segInit();
 const sp = (C.drift || 0) * F.step;
 const dir = C.dir === 'right' ? [-1, 0] : C.dir === 'up' ? [0, -1] : [1, 0];
 u.uLive.value.x = C.liveGain ?? 0.5;
