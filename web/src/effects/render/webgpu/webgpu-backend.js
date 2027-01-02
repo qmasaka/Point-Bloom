@@ -232,7 +232,7 @@ mem.userData.dirty = null;
 }
 } else pts.setScreenSource(null);
 const slit = sh.uSlitTex.value;
-const useHistory = sh.uSlit.value.x > 0.001 || sh.uTsplit.value.x > 0.001 || sh.uMrel.value.x > 0.001;
+const useHistory = sh.uSlit.value.x > 0.001 || sh.uTsplit.value.x > 0.001 || sh.uMrel.value.x > 0.001 || sh.uSculpt.value.x > 0.001 || sh.uWall.value.x > 0.001;
 if (useHistory && slit?.isDataArrayTexture && slit.image.data && (S.slit !== slit || S.slitVer !== slit.version)) {
 const im = slit.image;
 const layers = S.slit === slit && slit.version === S.slitVer + 1 && slit.layerUpdates?.size ? slit.layerUpdates : null;
@@ -242,7 +242,8 @@ pts.setSlit(im.data, im.width, im.height, im.depth, layers);
 slit.clearLayerUpdates?.();
 }
 const sort = sh.uSortTex.value;
-if (sh.uSort.value.x > 0.001 && sort?.image?.data instanceof Float32Array && (S.sort !== sort || S.sortVer !== sort.version)) {
+const usePoints = sh.uSort.value.x > 0.001 || sh.uStream.value.x > 0.001 || sh.uSculpt.value.x > 0.001;
+if (usePoints && sort?.image?.data instanceof Float32Array && (S.sort !== sort || S.sortVer !== sort.version)) {
 S.sort = sort;
 S.sortVer = sort.version;
 pts.setSort(sort.image.data, sort.image.width, sort.image.height);

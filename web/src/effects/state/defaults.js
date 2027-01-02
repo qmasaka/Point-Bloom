@@ -47,7 +47,7 @@ dofDist: 5.2,
 dofRange: 1.4,
 },
 audio: { style: 'deep', gain: 1.3, idle: false, idleSet: false, volume: 0.8 },
-anim: { dur: 8, loop: true, keys: [], clips: [], markers: [], work: null, speed: 1, lanes: {} },
+anim: { dur: 8, loop: true, keys: [], clips: [], tracks: [], markers: [], work: null, speed: 1, lanes: {}, saved: {}, snap: true, camShake: 0, video: true, videoFrom: 0 },
 };
 }
 export const KEY = 'objglb.fx.v9';

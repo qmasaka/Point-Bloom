@@ -6,17 +6,17 @@ const TAU = Math.PI * 2;
 const ARC_LIMIT = 12;
 const SPOTS = 360;
 const FLOWS = { lorenz: 0, aizawa: 1, thomas: 2, halvorsen: 3, rossler: 4 };
-const FOAMS = { walls: 0, bubbles: 1, struts: 2 };
 const PEELS = { unwind: 0, spring: 1, tornado: 2 };
 const SCANS = { rows: 0, columns: 1, rings: 2, mesh: 3 };
 const SIGNALS = { light: 0, sound: 1, hills: 2 };
 const RASTERS = { text: 0, print: 1, dither: 2, engrave: 3, led: 4 };
 const GLYPH_SETS = { ramp: 0, binary: 1, matrix: 2, contour: 3 };
 const LIQUIDS = { smoke: 0, ink: 1, crystal: 2, funnel: 3 };
-const POINT_LAYERS = ['attractor', 'ferro', 'slime', 'octree', 'foam', 'peel', 'rutt', 'arcs'];
+const POINT_LAYERS = ['attractor', 'ferro', 'slime', 'octree', 'peel', 'rutt', 'arcs'];
 
 const _aim = new THREE.Vector3();
 const _spot = new THREE.Vector3();
+const _drift = new THREE.Vector3();
 
 export class GenerativePart {
 	resetSlime() {
@@ -40,16 +40,35 @@ export class GenerativePart {
 
 	_surfaceSamples() {
 		const geometry = this.geometry;
-		if (this._surfaceSpots?.geometry === geometry) return this._surfaceSpots.points;
-		const { aTarget, aVis, aHide } = geometry.attributes;
+		const shape = this._shape.id;
+		if (this._surfaceSpots?.geometry === geometry && this._surfaceSpots.shape === shape) return this._followSurface(this._surfaceSpots);
+		const { aVis, aHide } = geometry.attributes;
+		const { position, normal } = this._shownSide();
 		const points = [];
 		for (let tries = 0; tries < SPOTS * 6 && points.length < SPOTS; tries++) {
-			const i = Math.floor(Math.random() * aTarget.count);
-			if (aVis.getY(i) > 0.01 && aHide.getX(i) <= 0.5) points.push(new THREE.Vector3().fromBufferAttribute(aTarget, i));
+			const i = Math.floor(Math.random() * position.count);
+			if (aVis.getY(i) > 0.01 && aHide.getX(i) <= 0.5) {
+				const spot = new THREE.Vector3().fromBufferAttribute(position, i);
+				spot.normal = new THREE.Vector3().fromBufferAttribute(normal, i).normalize();
+				spot.point = i;
+				points.push(spot);
+			}
 		}
-		if (!points.length) points.push(new THREE.Vector3());
-		this._surfaceSpots = { geometry, points };
+		if (!points.length) points.push(Object.assign(new THREE.Vector3(), { normal: new THREE.Vector3() }));
+		this._surfaceSpots = { geometry, shape, points, pose: this._animVer };
 		return points;
+	}
+
+	_followSurface(spots) {
+		if (!this._poseShown || this.morphing || spots.pose === this._animVer) return spots.points;
+		spots.pose = this._animVer;
+		const { position, normal } = this._shownSide();
+		for (const spot of spots.points) {
+			if (spot.point === undefined) continue;
+			spot.fromBufferAttribute(position, spot.point);
+			spot.normal.fromBufferAttribute(normal, spot.point).normalize();
+		}
+		return spots.points;
 	}
 
 	_surfaceToward(direction, center, out) {
@@ -79,7 +98,7 @@ export class GenerativePart {
 		u.uGen.value.set(any > 0.001 ? 1 : 0, 0, 0, 0);
 		const run = (id, speed) => (S.phase[id] = (S.phase[id] || 0) + dt * speed);
 		u.uGenT.value.set(run('attractor', L.attractor.speed), run('ferro', L.ferro.speed), run('slime', L.slime.pulse), run('octree', L.octree.speed));
-		u.uGenU.value.set(run('foam', L.foam.speed), run('peel', L.peel.speed), run('rutt', L.rutt.beam), run('arcs', L.arcs.speed));
+		u.uGenU.value.set(0, run('peel', L.peel.speed), run('rutt', L.rutt.beam), run('arcs', L.arcs.speed));
 		run('liquid', L.liquid.speed);
 
 		const A = L.attractor;
@@ -93,11 +112,6 @@ export class GenerativePart {
 		u.uOct.value.set(power.octree, O.depth - 1, O.speed, O.split);
 		u.uOctP.value.set(O.gap, O.wire, O.apart, O.ink);
 		u.uOctQ.value.set(O.hue, O.glow, 1 - O.dark, O.kick);
-
-		const F = L.foam;
-		u.uFoam.value.set(power.foam, F.cell, F.chaos, FOAMS[F.kind] ?? 0);
-		u.uFoamP.value.set(F.speed, F.fill, F.ink, F.hue);
-		u.uFoamQ.value.set(F.thick, F.glow, 0, 0);
 
 		this._peelTick(S, L.peel, power.peel, dt, beat, u);
 
@@ -148,22 +162,25 @@ export class GenerativePart {
 			}
 			return;
 		}
-		if (this._slime?.geometry !== this.geometry) {
-			this._slimeBlank ||= u.uSlimeTex.value;
+		if (this._slime?.geometry !== this.geometry || this._slime.shape !== this._shape.id) {
+			if (!this._slime) this._slimeBlank ||= u.uSlimeTex.value;
 			this._slime?.dispose();
-			this._slime = new SlimeMold(this.geometry, u.uFlat.value > 0.5);
+			this._slime = new SlimeMold(this.geometry, this._shownSide(), u.uFlat.value > 0.5);
+			this._slime.shape = this._shape.id;
+			this._slime.home = u.uCen.value.clone();
 			u.uSlimeTex.value = this._slime.texture;
 		}
 		const mold = this._slime;
+		const drift = this._poseShown ? _drift.subVectors(u.uCen.value, mold.home) : _drift.set(0, 0, 0);
 		if (L.food !== 'none' && dt > 0) {
-			if (L.food === 'cursor' && this.mouseOn) mold.feed(this.mouse, 0.16, 1.6);
+			if (L.food === 'cursor' && this.mouseOn) mold.feed(_spot.subVectors(this.mouse, drift), 0.16, 1.6);
 			if (L.food === 'beat' && beat) mold.burst();
 		}
 		mold.step(dt, SLIME_STYLES[L.style] || SLIME_STYLES.net, 0.35 + L.growth * 0.75, L.wander);
 		u.uSlime.value.set(power, L.lift, L.glow, L.swell);
 		u.uSlimeP.value.set(1.35 - L.width * 1.45, L.pulse, L.hue, L.dark);
 		u.uSlimeQ.value.set(L.ink, 0, 0, 0);
-		u.uSlimeG.value.set(mold.origin[0], mold.origin[1], mold.origin[2], mold.scale);
+		u.uSlimeG.value.set(mold.origin[0] + drift.x, mold.origin[1] + drift.y, mold.origin[2] + drift.z, mold.scale);
 		u.uSlimeD.value.set(mold.dims[0], mold.dims[1], mold.dims[2], mold.texture.image.width);
 	}
 
@@ -197,28 +214,45 @@ export class GenerativePart {
 		const spots = this._surfaceSamples();
 		const tall = Math.max(0.3, u.uYR.value.y - u.uYR.value.x);
 		const pick = () => spots[Math.floor(Math.random() * spots.length)];
+		const flat = u.uFlat.value > 0.5;
 		const strike = (slot) => {
-			const from = A.from === 'cursor' && this.mouseOn ? this.mouse.clone() : A.from === 'core' ? u.uCen.value.clone() : pick().clone();
-			let till = pick();
-			const goal = tall * A.reach * (0.5 + Math.random() * 0.8);
+			const onCursor = A.from === 'cursor' && this.mouseOn;
+			const last = live[slot];
+			const start = onCursor || A.from === 'core' ? null : last?.end.normal && Math.random() < 0.45 ? last.end : pick();
+			const from = start || (onCursor ? this.mouse : u.uCen.value);
+			const goal = tall * A.reach * (0.35 + Math.random() * 0.65);
+			let end = from;
+			let sag = 0;
 			let miss = Infinity;
-			for (let i = 0; i < 14; i++) {
+			for (let i = 0; i < 28; i++) {
 				const p = pick();
-				const gap = Math.abs(p.distanceTo(from) - goal);
-				if (gap < miss) {
-					miss = gap;
-					till = p;
+				_aim.subVectors(p, from);
+				const span = _aim.length();
+				if (span < 0.02) continue;
+				_aim.divideScalar(span);
+				const dip = flat ? 0 : Math.max(0, start ? -start.normal.dot(_aim) : 0, start ? p.normal.dot(_aim) : 0);
+				const score = Math.abs(span - goal) + Math.max(0, dip - 0.25) * tall * 1.6;
+				if (score < miss) {
+					miss = score;
+					end = p;
+					sag = dip * span * 0.5;
 				}
 			}
-			live[slot] = { from, till: till.clone(), age: 0, span: A.life * (0.6 + Math.random() * 0.8), seed: Math.random() };
+			const lift = new THREE.Vector3();
+			if (end.normal) lift.copy(end.normal);
+			if (start) lift.add(start.normal);
+			if (flat) lift.set(0, 0, 1);
+			const open = Math.min(1, lift.length() * 0.75);
+			lift.normalize().multiplyScalar((sag + from.distanceTo(end) * A.lift * 0.6 + 0.02) * open);
+			live[slot] = { from: from.clone(), till: end.clone(), start, end, lift, age: 0, span: A.life * (0.6 + Math.random() * 0.8), seed: Math.random(), strokes: 1 + Math.floor(Math.random() * 3) };
 		};
 		for (let i = 0; i < count; i++) {
 			const arc = live[i];
 			if (arc) {
 				arc.age += dt;
-				if (arc.age > arc.span) live[i] = null;
+				if (arc.age > arc.span) arc.over = true;
 			}
-			if (!live[i]) {
+			if (!arc || arc.over) {
 				const calm = A.trigger === 'beat' && this.soundActive;
 				if (calm ? beat : Math.random() < dt * (A.trigger === 'beat' ? 1.5 : 5) || !S.arcsLit) strike(i);
 			}
@@ -228,14 +262,18 @@ export class GenerativePart {
 		for (let i = 0; i < ARC_LIMIT; i++) {
 			const arc = live[i];
 			const head = u.uArcA.value[i];
-			if (!arc) {
+			if (!arc || arc.over) {
 				head.set(0, 0, 0, 0);
 				continue;
 			}
-			const q = arc.age / arc.span;
+			const q = Math.min(1, arc.age / arc.span);
+			const flash = 0.4 + 0.6 * Math.exp(-((q * arc.strokes) % 1) * 4.5);
 			if (A.from === 'cursor' && this.mouseOn) arc.from.lerp(this.mouse, 1 - Math.exp(-dt * 12));
-			head.set(arc.from.x, arc.from.y, arc.from.z, Math.min(1, arc.age * 24 + 0.15) * (1 - q) ** 0.7);
+			else if (this._poseShown && arc.start) arc.from.copy(arc.start);
+			if (this._poseShown && arc.end.normal) arc.till.copy(arc.end);
+			head.set(arc.from.x, arc.from.y, arc.from.z, flash * (1 - q) ** 0.6);
 			u.uArcB.value[i].set(arc.till.x, arc.till.y, arc.till.z, arc.seed);
+			u.uArcN.value[i].set(arc.lift.x, arc.lift.y, arc.lift.z, Math.min(1, arc.age / 0.08 + 0.08));
 		}
 	}
 

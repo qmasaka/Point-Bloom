@@ -1,7 +1,7 @@
 export function reorderAnim(a, src) {
 if (!a) return null;
 const n = src.length;
-const out = { parts: a.parts, part: new Uint8Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: a.bn ? new Float32Array(n * 3) : null };
+const out = { parts: a.parts, part: new Uint16Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: a.bn ? new Float32Array(n * 3) : null };
 for (let i = 0; i < n; i++) {
 const j = src[i];
 out.part[i] = a.part[j];

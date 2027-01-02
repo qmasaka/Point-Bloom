@@ -9,6 +9,7 @@ import { AUDIO_DEF } from '../state/options.js';
 import { TrackerHud } from '../ui/fx-hud.js';
 import { FramesPart } from './frames.js';
 import { KeyframesPart } from './keyframes.js';
+import { ParamTracksPart, migrateAnim } from './param-tracks.js';
 import { SourcePart } from './source.js';
 import { BuildPart } from '../render/webgl/scene-build.js';
 import { LinksPart } from './links.js';
@@ -31,6 +32,7 @@ import { ShootsPart } from './shoots.js';
 import { ShadowPart } from './shadow.js';
 import { ChronoPart } from './chrono.js';
 import { PixelSortPart } from './pixelsort.js';
+import { VideoEffectsPart } from './video-effects.js';
 import { TrackPickPart } from './track-pick.js';
 import { ExperimentsPart } from './experiments.js';
 import { GenerativePart } from './generative.js';
@@ -41,10 +43,36 @@ export class EffectsEngine {
 	constructor(app) {
 		this.app = app;
 		this.active = false;
-		this.state = mergeDeep(defaultState(), loadJSON(KEY, {}));
+		const stored = loadJSON(KEY, {});
+		this.state = mergeDeep(defaultState(), stored);
+		for (const key of Object.keys(stored)) if (/^_m\d+$/.test(key)) this.state[key] = stored[key];
+		for (const key of ['lanes', 'saved']) this.state.anim[key] = { ...stored.anim?.[key] };
 		const { anim } = this.state;
-		anim.clips = anim.clips.filter((clip) => clip.layerId !== 'impossible');
-		for (const key of anim.keys) if (key.layers) delete key.layers.impossible;
+		for (const gone of ['impossible', 'foam']) {
+			delete this.state.layers[gone];
+			anim.clips = anim.clips.filter((clip) => clip.layerId !== gone);
+			for (const key of anim.keys) if (key.layers) delete key.layers[gone];
+		}
+		migrateAnim(this.state, app.settings.point);
+		if (!this.state._m9) {
+			const { arcs, reactionSkin: skin } = this.state.layers;
+			for (const layer of [arcs, skin]) {
+				if (!layer) continue;
+				const { def } = FX_LAYERS.find((l) => l.id === (layer === arcs ? 'arcs' : 'reactionSkin'));
+				for (const key in def) if (!['on', 'amount', 'band', 'react', 'from', 'trigger', 'style'].includes(key)) layer[key] = def[key];
+			}
+			this.state._m9 = 1;
+		}
+		if (!this.state._m10) {
+			const looks = { tsplit: ['mode', 'shift', 'spin'], mrelief: ['mode'], chrono: ['mask', 'sens', 'dir', 'follow'] };
+			for (const [id, kept] of Object.entries(looks)) {
+				const layer = this.state.layers[id];
+				if (!layer) continue;
+				const { def } = FX_LAYERS.find((l) => l.id === id);
+				for (const key in def) if (!['on', 'amount', 'band', 'react', ...kept].includes(key)) layer[key] = def[key];
+			}
+			this.state._m10 = 1;
+		}
 		if (!this.state.audio.idleSet) this.state.audio.idle = false;
 		this.state.mask = { ...defaultState().mask };
 		for (const l of FX_LAYERS) this.state.layers[l.id] = { ...AUDIO_DEF, ...l.def, ...this.state.layers[l.id] };
@@ -340,6 +368,10 @@ export class EffectsEngine {
 		this._buildVersion = (this._buildVersion || 0) + 1;
 		this._pfT = (this._pfT || 0) + 1;
 		this.animPlaying = false;
+		this.timelineOpen = false;
+		this._animGate(0);
+		this._tracksRelease();
+		this._videoRelease();
 		this._releaseCharSync();
 		this.stopRecording();
 		this.animRec = false;
@@ -365,14 +397,7 @@ export class EffectsEngine {
 		this._scrMTex = null;
 		this._scrMF = null;
 		this._scrM = null;
-		if (this._slit) {
-			this._slit.tex.dispose();
-			this._slit = null;
-		}
-		if (this._sort) {
-			this._sort.tex.dispose();
-			this._sort = null;
-		}
+		this._videoClear();
 		if (this._tp) {
 			this._tp.pts.geometry.dispose();
 			this._tp.pts.material.dispose();
@@ -497,4 +522,4 @@ export class EffectsEngine {
 	}
 }
 
-mixin(EffectsEngine, FramesPart, KeyframesPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, GenerativePart, MaterialPart, CrumblePart, SplatPart);
+mixin(EffectsEngine, VideoEffectsPart, FramesPart, KeyframesPart, ParamTracksPart, SourcePart, BuildPart, LinksPart, ToolsPart, TrackingPart, HistoryPart, ScopeTrailPart, ShaderCachePart, DepthPart, AudioPart, InteractionPart, LoopPart, RecordingPart, ScreenPart, SlitPart, ChladniPart, ShootsPart, ShadowPart, ChronoPart, PixelSortPart, TrackPickPart, ExperimentsPart, GenerativePart, MaterialPart, CrumblePart, SplatPart);

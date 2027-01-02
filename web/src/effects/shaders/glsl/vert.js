@@ -26,7 +26,14 @@ uniform vec4 uTsplit;
 uniform vec4 uTsplit2;
 uniform vec4 uMrel;
 uniform vec4 uMrel2;
-uniform vec4 uMrel3;
+uniform vec4 uStream;
+uniform vec4 uSculpt;
+uniform vec4 uSculptP;
+uniform vec4 uSculptQ;
+uniform vec4 uSculptG;
+uniform vec4 uWall;
+uniform vec4 uWallP;
+uniform vec4 uWallQ;
 uniform vec4 uLive;
 uniform vec4 uChemistryB;
 uniform vec4 uExperimentTint;
@@ -97,7 +104,7 @@ uniform vec4 uShdP;
 uniform vec3 uShdC;
 #endif
 #ifdef HERO
-#define HEROSIZE clamp(sqrt(uFr.z / max(uHero.z, 1.0)), 0.4, 1.0)
+#define HEROSIZE clamp(sqrt(90000.0 / max(uHero.z, 1.0)), 0.4, 1.3)
 
 float frLayerDepth(float k, vec2 g) {
 	int layer = int(mod(k + uFr5.x, uFr.y));
@@ -122,16 +129,32 @@ float frLayerSubj(float k, vec2 g) {
 #define HEROSIZE uFr6.x
 #endif
 
-float chemistryWave(vec3 p, float frequency, float t, float warp) {
-	vec3 flow = vec3(snoise(p * 1.1 + t * 0.03), snoise(p * 1.1 + 7.3 - t * 0.025), snoise(p * 1.1 + 13.1));
-	vec3 w = p * frequency + flow * 1.7 * warp;
-	float s = cos(dot(w, vec3(0.93, 0.21, -0.3)) + t * 0.22)
-		+ cos(dot(w, vec3(-0.35, 0.88, 0.32)) - t * 0.18 + 1.7)
-		+ cos(dot(w, vec3(0.28, -0.41, 0.87)) + t * 0.14 + 3.1)
-		+ cos(dot(w, vec3(-0.71, -0.52, -0.47)) - t * 0.16 + 4.6)
-		+ cos(dot(w, vec3(0.52, 0.61, -0.6)) + t * 0.2 + 2.3)
-		+ cos(dot(w, vec3(0.12, -0.83, -0.54)) - t * 0.12 + 5.4);
-	return s * 0.4082;
+float skinWall(vec3 q, vec3 n, vec3 c1, vec3 c2) {
+	vec3 across = normalize(c2 - c1 + vec3(1e-5));
+	float facing = dot(across, n);
+	return abs(dot(q - (c1 + c2) * 0.5, across)) / sqrt(max(1.0 - facing * facing, 0.12));
+}
+
+float skinMaze(vec3 q, vec3 n, float t, float twist) {
+	vec3 cell = floor(q);
+	vec2 total = vec2(0.0);
+	for (int k = -1; k <= 1; k++) {
+		for (int j = -1; j <= 1; j++) {
+			for (int i = -1; i <= 1; i++) {
+				vec3 id = cell + vec3(float(i), float(j), float(k));
+				vec3 h = genHash3(id);
+				vec3 r = q - id - 0.5 - (h - 0.5) * 0.8;
+				float w = max(0.0, 1.0 - dot(r, r) / 1.25);
+				if (w <= 0.0) continue;
+				vec3 lean = vec3(sin(id.y * 0.33 + 1.0), sin(id.z * 0.29 + 4.0), sin(id.x * 0.31 + 2.0)) + (h - 0.5) * 1.3 * twist;
+				vec3 dir = cross(n, lean);
+				dir /= max(length(dir), 1e-3);
+				float phase = dot(dir, r) * 7.4 + h.x * 6.2831853 + t * 0.3;
+				total += w * w * vec2(cos(phase), sin(phase));
+			}
+		}
+	}
+	return total.y / max(length(total), 1e-3);
 }
 
 float experimentHash(int seed) {
@@ -181,9 +204,18 @@ vec3 experimentYaw(vec3 p, float angle) {
 	return vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
 }
 
-vec3 histColor(int cx, int cy, float age) {
-	int slot = int(mod(uHist.z - floor(age) + uHist.w * 8.0, uHist.w));
-	return texelFetch(uSlitTex, ivec3(cx, cy, slot), 0).rgb;
+vec4 histCell(vec2 cell, float age) {
+	float slot = mod(uHist.z - floor(age + 0.5) + uHist.w * 8.0, uHist.w);
+	vec2 inside = clamp(cell, vec2(0.0), uHist.xy - 1.0);
+	return texelFetch(uSlitTex, ivec3(int(inside.x), int(inside.y), int(slot)), 0);
+}
+
+vec3 histSmooth(vec2 cell, float age) {
+	vec2 low = floor(cell);
+	vec2 part = cell - low;
+	vec3 top = mix(histCell(low, age).rgb, histCell(low + vec2(1.0, 0.0), age).rgb, part.x);
+	vec3 bottom = mix(histCell(low + vec2(0.0, 1.0), age).rgb, histCell(low + vec2(1.0, 1.0), age).rgb, part.x);
+	return mix(top, bottom, part.y);
 }
 
 vec3 experimentPalette(float t) {
@@ -208,6 +240,7 @@ void main() {
 	float frLift = 0.0;
 	float frAp = -1.0;
 	float frDep = 0.5;
+	float chronoBack = 0.0;
 	if (uFr.x > 0.5) {
 		float fk;
 		vec2 fcell;
@@ -230,11 +263,12 @@ void main() {
 #ifdef HERO
 			frBg = 1.0 - frLayerSubj(uFr.y - 1.0, (fcell + 0.5) / uHero.xy * uFr2.xy - 0.5);
 			if (frBg > 0.5 && uLive.x < 0.02) cull = true;
+			chronoBack = frBg * (uFr9.z * uFr9.w + 0.02);
 #else
 
 			if (fk < uFr.y - uFr9.w - 0.5) cull = true;
 			frBg = texelFetch(uFrTex, ivec3(int(fcell.x), int(fcell.y), int(mod(fk + uFr5.x, uFr.y))), 0).a > 0.5 ? 0.0 : 1.0;
-			if (frBg > 0.5 && fract(sin(dot(fcell, vec2(7.13, 3.71)) + fk * 2.31) * 51731.7) > uFr8.w) cull = true;
+			if (frBg > 0.5 && fract(sin(dot(fcell, vec2(7.13, 3.71)) + fk * 2.31) * 51731.7) > uFr8.w - 0.005) cull = true;
 #endif
 		}
 
@@ -357,12 +391,16 @@ void main() {
 	}
 	vec3 pos = fxDisplace(aOrigin, aTarget, aIdx, base, maskV);
 	pos += aSculpt;
+	pos.z -= chronoBack;
 	float wound = 0.0;
 	float experimentScale = 1.0;
 	float copyShade = 0.0;
 	float autoLight = 0.0;
 	float bite = 0.0;
 	float chemBody = 0.0;
+	float chemDome = 0.0;
+	float chemGrown = 0.0;
+	float chemDrift = 0.0;
 	float chemCore = 0.0;
 	float chemRim = 0.0;
 #ifndef HERO
@@ -381,30 +419,57 @@ void main() {
 			float skinGain = uExperimentView.x * maskV;
 			float growth = clamp(field.w, 0.0, 1.0);
 			float pulse = clamp(detail.z, 0.0, 1.0);
-			float wave = chemistryWave(base, uChemistry.z, uTime, uChemistryB.y);
 			float cover = uChemistryB.z;
-			float softness = mix(0.3, 2.2, uChemistryB.x);
-			float reach = mix(1.9, mix(0.95, 0.2, cover), growth);
-			float dome;
-			if (uChemistry.y < 0.5) {
-				chemBody = smoothstep(reach, reach + 0.14 * softness, wave);
-				dome = smoothstep(reach - 0.1 * softness, reach + 0.9, wave);
-				chemCore = smoothstep(reach + 0.3, reach + 0.85, wave);
-			} else {
-				float width = (uChemistry.y < 1.5 ? 0.2 : 0.05) * mix(0.5, 1.7, cover) * growth;
-				chemBody = 1.0 - smoothstep(width, width + (uChemistry.y < 1.5 ? 0.16 : 0.1) * softness, abs(wave));
-				dome = chemBody;
-				chemCore = smoothstep(0.55, 1.0, chemBody);
-			}
-			float arrival = smoothstep(0.02, 0.2, growth);
-			chemCore *= arrival;
-			chemBody = max(chemBody * arrival, pulse * 0.6);
-			dome = max(dome * arrival, pulse * 0.5);
-			chemRim = chemBody * (1.0 - chemCore) + pulse * 0.8;
+			float softness = 0.03 + 0.3 * uChemistryB.x;
 			vec3 chemNormal = uMorph < 0.9999 ? mix(aNormal, aNormalB, uMorph) : aNormalB;
-			chemNormal = length(chemNormal) > 0.0 ? normalize(chemNormal) : vec3(0.0, 1.0, 0.0);
-			float lift = (dome * 0.7 + chemCore * 0.3) * (0.85 + 0.25 * wave) * (1.0 + uBeat * 0.3);
-			pos += chemNormal * lift * uChemistry.x * skinGain;
+			chemNormal = uFlat > 0.5 ? vec3(0.0, 0.0, 1.0) : length(chemNormal) > 0.0 ? normalize(chemNormal) : normalize(base - uCen + vec3(0.0, 1e-4, 0.0));
+			vec3 q = base * uChemistry.z + 20.0;
+			if (uChemistry.y < 0.5 || uChemistry.y > 1.5) q += vec3(snoise(base * 2.4), snoise(base * 2.4 + 7.3), snoise(base * 2.4 + 13.1)) * 0.22 * uChemistryB.y;
+			vec3 c1;
+			vec3 c2;
+			vec3 c3;
+			vec3 id1;
+			if (uChemistry.y < 0.5) {
+				cellTrio(q, uTime * 0.25, 0.85, c1, c2, c3, id1);
+				vec3 h = genHash3(id1 + 3.0);
+				vec3 dv = q - c1;
+				float second = max(length(q - c2), 1e-3);
+				float level = max(1.0 - abs(dot(dv, chemNormal)) / second, 0.3);
+				float tip = clamp((1.0 - length(dv) / second) / level, 0.0, 1.0);
+				float born = smoothstep(h.x * 0.6, h.x * 0.6 + 0.4, growth);
+				float edge = mix(1.05, mix(0.7, 0.1, cover) + (h.y - 0.5) * 0.24, born);
+				chemBody = smoothstep(edge, edge + softness, tip);
+				chemCore = smoothstep(edge + 0.26, edge + 0.3 + softness, tip);
+				chemDome = smoothstep(edge, edge + 0.3, tip) * (1.0 - 0.6 * chemCore) * (0.7 + 0.6 * h.z);
+			} else if (uChemistry.y < 1.5) {
+				float stripe = skinMaze(q, chemNormal, uTime, uChemistryB.y);
+				float edge = mix(1.05, mix(0.8, -0.75, cover), growth);
+				chemBody = smoothstep(edge, edge + softness * 1.6, stripe);
+				chemDome = smoothstep(edge, 1.0, stripe);
+				chemCore = smoothstep(0.45, 1.0, chemDome);
+			} else {
+				float width = mix(0.012, 0.085, cover);
+				cellTrio(q, uTime * 0.1, 0.9, c1, c2, c3, id1);
+				float trunk = skinWall(q, chemNormal, c1, c2);
+				vec3 fineQ = q * 2.9 + 11.0;
+				cellTrio(fineQ, uTime * 0.16, 0.9, c1, c2, c3, id1);
+				float twig = skinWall(fineQ, chemNormal, c1, c2) / 2.9;
+				float trunkW = width * smoothstep(0.0, 0.5, growth);
+				float twigW = width * 0.3 * smoothstep(0.35, 0.95, growth);
+				float trunkBody = 1.0 - smoothstep(trunkW, trunkW + 0.015 + softness * 0.16, trunk);
+				float twigBody = 1.0 - smoothstep(twigW, twigW + 0.008 + softness * 0.08, twig);
+				chemBody = max(trunkBody, twigBody * 0.7 * step(0.001, twigW));
+				chemCore = trunkBody * trunkBody;
+				chemDome = max(trunkBody, twigBody * 0.25);
+			}
+			chemGrown = smoothstep(0.02, 0.3, growth);
+			chemDrift = snoise(base * 0.8 + 21.0) * 0.12;
+			chemBody *= chemGrown;
+			chemCore *= chemGrown;
+			chemDome *= chemGrown;
+			chemRim = 4.0 * chemBody * (1.0 - chemBody) * 0.6 + pulse * chemBody;
+			pos += chemNormal * chemDome * (1.0 + uBeat * 0.35) * uChemistry.x * skinGain;
+			chemGrown *= skinGain;
 			chemBody *= skinGain;
 			chemRim *= skinGain;
 		}
@@ -516,75 +581,111 @@ void main() {
 		colM *= 1.0 + min(length(qd) * 6.0, 1.0) * qk * uSortP.w;
 	}
 
-	if (uTsplit.x > 0.001 || uMrel.x > 0.001) {
-		float histTotal = uHist.x * uHist.y;
-		float histIndex = floor(aIdx * histTotal + 0.5);
-		int hx = int(mod(histIndex, uHist.x));
-		int hy = int(floor(histIndex / uHist.x));
-		ivec2 hmax = ivec2(int(uHist.x) - 1, int(uHist.y) - 1);
-		if (uTsplit.x > 0.001) {
-			int splitMode = int(uTsplit.y + 0.5);
-			float spreadAge = uTsplit.z;
-			vec2 offset = vec2(cos(uTsplit2.y), sin(uTsplit2.y)) * uTsplit2.x;
-			ivec2 here = ivec2(hx, hy);
-			ivec2 redAt = here;
-			ivec2 blueAt = here;
-			float greenAge = 0.0;
-			float blueAge = 0.0;
-			if (splitMode != 1) {
-				greenAge = spreadAge;
-				blueAge = spreadAge * 2.0;
-			}
-			if (splitMode != 0) {
-				redAt = clamp(here + ivec2(int(floor(offset.x + 0.5)), int(floor(offset.y + 0.5))), ivec2(0), hmax);
-				blueAt = clamp(here - ivec2(int(floor(offset.x + 0.5)), int(floor(offset.y + 0.5))), ivec2(0), hmax);
-			}
-			vec3 sr = histColor(redAt.x, redAt.y, 0.0);
-			vec3 sg = histColor(hx, hy, greenAge);
-			vec3 sb = histColor(blueAt.x, blueAt.y, blueAge);
-			vec3 split = vec3(sr.r, sg.g, sb.b);
-			vec3 neutral = (sr + sg + sb) / 3.0;
-			split = neutral + (split - neutral) * (1.0 - uTsplit.w * 0.75);
-			float splitLum = dot(split, vec3(0.3, 0.59, 0.11));
-			split = mix(vec3(splitLum), split, uTsplit2.z) * uTsplit2.w;
-			colM = mix(colM, split, min(uTsplit.x, 1.0));
-		}
-		if (uMrel.x > 0.001) {
-			int hx1 = min(hx + 1, hmax.x);
-			int hy1 = min(hy + 1, hmax.y);
-			vec3 present = histColor(hx, hy, 0.0);
-			vec3 presentRight = histColor(hx1, hy, 0.0);
-			vec3 presentDown = histColor(hx, hy1, 0.0);
-			float energy = 0.0;
-			float energyMax = 0.0;
-			for (int i = 1; i <= 4; i++) {
-				float age = float(i) * uMrel.w * 0.25;
-				vec3 past = histColor(hx, hy, age);
-				vec3 pastRight = histColor(hx1, hy, age);
-				vec3 pastDown = histColor(hx, hy1, age);
-				float d = length(present - past) * 0.5 + length(presentRight - pastRight) * 0.25 + length(presentDown - pastDown) * 0.25;
-				energy += d * 0.25;
-				energyMax = max(energyMax, d);
-			}
-			energy = mix(energy, energyMax, 0.4);
-			energy = smoothstep(uMrel2.x, uMrel2.x + 0.12 / max(uMrel.z, 0.3), energy) * min(1.0, energy * uMrel.z * 1.4);
-			energy = energy * energy * (3.0 - 2.0 * energy) * min(uMrel.x, 1.0);
-			vec3 liftNormal = uMorph < 0.9999 ? mix(aNormal, aNormalB, uMorph) : aNormalB;
-			liftNormal = length(liftNormal) > 0.0 ? normalize(liftNormal) : vec3(0.0, 0.0, 1.0);
-			int liftMode = int(uMrel.y + 0.5);
-			if (liftMode == 1) {
-				float lh = experimentHash(int(floor(aIdx * uExperimentView.w + 0.5)) * 5 + 11);
-				vec3 scatter = vec3(experimentHash(int(histIndex) * 3 + 1), experimentHash(int(histIndex) * 7 + 2), experimentHash(int(histIndex) * 13 + 3)) - 0.5;
-				pos += (liftNormal * 0.7 + scatter * 1.2) * energy * uMrel3.x * (0.5 + lh * 0.5);
-			} else if (liftMode == 2) {
-				pos += vec3(0.0, 1.0, 0.0) * energy * uMrel3.x * 0.5;
-			} else {
-				pos += liftNormal * energy * uMrel3.x * 0.5;
-			}
-			vec3 hot = experimentPalette(0.55 + 0.45 * energy);
-			colM = mix(colM, hot * (0.7 + 0.8 * energy), uMrel2.w * energy);
-			colM *= 1.0 - uMrel2.y * (1.0 - energy) * min(uMrel.x, 1.0);
-			experimentScale *= 1.0 + energy * uMrel2.z;
+	if (uWall.x > 0.001) {
+		float wallIndex = floor(aIdx * uHist.x * uHist.y + 0.5);
+		vec2 wallCell = vec2(mod(wallIndex, uHist.x), floor(wallIndex / uHist.x));
+		vec2 wallUv = (wallCell + 0.5) / uHist.xy;
+		float wallSide = uWall.y;
+		vec2 tile = floor(wallUv * wallSide);
+		vec2 inTile = fract(wallUv * wallSide);
+		float tileHash = fract(sin(dot(tile, vec2(12.9898, 78.233))) * 43758.5453);
+		vec2 fromMiddle = (tile + 0.5) / wallSide - 0.5;
+		float wallStep = tile.x + tile.y;
+		if (uWallQ.x > 0.5) wallStep = length(fromMiddle) * wallSide * 1.4;
+		if (uWallQ.x > 1.5) wallStep = floor(tileHash * 8.0);
+		float wallAge = min(wallStep * uWall.w, uHist.w - 1.0);
+		vec2 wallFrom = uWall.z > 0.5 ? inTile * uHist.xy - 0.5 : wallCell;
+		vec3 wallColor = histSmooth(wallFrom, wallAge);
+		float wallOn = min(uWall.x, 1.0);
+		colM = mix(colM, wallColor, wallOn);
+		float swing = sin(uWallP.w * 1.6 - wallStep * 0.7);
+		float turn = swing * uWallP.y * 0.9 * uWall.x;
+		vec2 tileMiddle = vec2(fromMiddle.x * uWallQ.z, -fromMiddle.y * uWallQ.w);
+		vec2 local = (pos.xy - tileMiddle) * (1.0 - uWallP.x * wallOn);
+		float jump = step(0.55, fract(tileHash * 7.31 + floor(uWallP.w * 2.0) * 0.381)) * uBeat * uWallQ.y;
+		pos.x = tileMiddle.x + local.x * cos(turn);
+		pos.y = tileMiddle.y + local.y;
+		pos.z += local.x * sin(turn) + ((swing * 0.5 + 0.5) * uWallP.z + jump) * 0.5 * uWall.x;
+		colM *= 1.0 + (swing * 0.25 * min(uWallP.y, 1.0) + jump * 0.6) * wallOn;
+	}
+
+	if (uTsplit.x > 0.001) {
+		float splitIndex = floor(aIdx * uHist.x * uHist.y + 0.5);
+		vec2 splitCell = vec2(mod(splitIndex, uHist.x), floor(splitIndex / uHist.x));
+		int splitMode = int(uTsplit.y + 0.5);
+		vec2 offset = splitMode == 0 ? vec2(0.0) : vec2(cos(uTsplit2.y), sin(uTsplit2.y)) * uTsplit2.x;
+		float splitAge = splitMode == 1 ? 0.0 : uTsplit.z;
+		vec3 sr = histSmooth(splitCell + offset, 0.0);
+		vec3 sg = histSmooth(splitCell, splitAge);
+		vec3 sb = histSmooth(splitCell - offset, splitAge * 2.0);
+		vec3 split = vec3(sr.r, sg.g, sb.b);
+		vec3 neutral = (sr + sg + sb) / 3.0;
+		split = mix(split, neutral, uTsplit.w * 0.75);
+		float splitLum = dot(split, vec3(0.3, 0.59, 0.11));
+		split = max(mix(vec3(splitLum), split, uTsplit2.z), 0.0) * uTsplit2.w;
+		colM = mix(colM, split, min(uTsplit.x * 4.0, 1.0));
+	}
+
+	if (uMrel.x > 0.001) {
+		float reliefIndex = floor(aIdx * uHist.x * uHist.y + 0.5);
+		float packed = histCell(vec2(mod(reliefIndex, uHist.x), floor(reliefIndex / uHist.x)), 0.0).a * 255.0;
+		float reliefBody = step(127.5, packed);
+		float energy = clamp((packed - reliefBody * 128.0) / 127.0, 0.0, 1.0);
+		energy = energy * energy * (3.0 - 2.0 * energy) * min(uMrel.x, 1.0);
+		float tail = energy * (1.0 - reliefBody);
+		vec3 liftNormal = uMorph < 0.9999 ? mix(aNormal, aNormalB, uMorph) : aNormalB;
+		liftNormal = length(liftNormal) > 0.0 ? normalize(liftNormal) : vec3(0.0, 0.0, 1.0);
+		float reach = uMrel.z * max(uMrel.x, 1.0);
+		if (uMrel.y > 1.5) pos.y += energy * reach * 0.4;
+		else if (uMrel.y > 0.5) {
+			float dust = 1.0 - energy;
+			vec3 spray = vec3(hash11(aIdx * 17.3), hash11(aIdx * 31.7), hash11(aIdx * 47.1)) - 0.5;
+			float loose = tail * (0.15 + dust * 1.6);
+			pos += (spray * vec3(0.9, 0.9, 0.7) + vec3(0.0, 0.25, 0.0)) * loose * reach + liftNormal * energy * reach * 0.25;
+		} else pos += liftNormal * energy * reach * 0.5;
+		float reliefLum = dot(colM, vec3(0.3, 0.59, 0.11));
+		vec3 glowColor = experimentPalette(1.0 - energy) * (0.45 + 1.1 * sqrt(reliefLum));
+		colM *= 1.0 - uMrel2.y * (1.0 - energy) * min(uMrel.x, 1.0);
+		colM = mix(colM, glowColor, clamp(uMrel2.w * tail * 1.6, 0.0, 1.0)) * (1.0 + energy * 0.35);
+		experimentScale *= 1.0 + energy * uMrel2.z;
+	}
+
+	if (uStream.x > 0.001) {
+		float streamIndex = floor(aIdx * uSculptG.z + 0.5);
+		vec2 drag = texelFetch(uSortTex, ivec2(int(mod(streamIndex, 2048.0)), int(floor(streamIndex / 2048.0))), 0).zw * uStream.x;
+		float pulled = smoothstep(0.01, 0.4, length(drag));
+		pos.xy += drag;
+		pos.z += pulled * uStream.y * (0.15 + 0.5 * hash11(aIdx * 23.9));
+		float streamLum = dot(colM, vec3(0.3, 0.59, 0.11));
+		vec3 streamColor = experimentPalette(pulled * 0.62) * (0.3 + 1.2 * sqrt(streamLum));
+		colM = mix(colM, streamColor, uStream.z * pulled) * (1.0 + uStream.w * pulled);
+	}
+
+	if (uSculpt.x > 0.001) {
+		float ownIndex = floor(aIdx * uSculptG.z + 0.5);
+		vec2 ownCell = vec2(mod(ownIndex, uSculptG.x), floor(ownIndex / uSculptG.x));
+		vec2 slab = texelFetch(uSortTex, ivec2(int(mod(ownIndex, 2048.0)), int(floor(ownIndex / 2048.0) + uSculptG.w)), 0).xy;
+		float castAge = uSculpt.y - slab.y;
+		float castPart = (castAge + uSculpt.z) / uSculpt.w;
+		float castKeep = step(castAge, uSculpt.w - 1.0) * step(hash11(aIdx * 91.7), 1.0 - uSculptP.z * castPart * castPart);
+		if (castKeep > 0.5) {
+			vec2 castCell = vec2(mod(slab.x, uSculptG.x), floor(slab.x / uSculptG.x));
+			vec2 move = (castCell - ownCell) / uSculptG.xy * vec2(uSculptQ.z, -uSculptQ.w);
+			pos.xy += move;
+			float trailLength = castPart * uSculptP.x * min(uSculpt.x, 1.5);
+			if (uSculptP.y > 1.5) pos.x += trailLength;
+			else if (uSculptP.y > 0.5) pos.z += trailLength;
+			else pos.z -= trailLength;
+			vec3 castColor = histCell(castCell, castAge).rgb;
+			float castLum = dot(castColor, vec3(0.3, 0.59, 0.11));
+			vec3 castTint = experimentPalette(castPart) * (0.3 + 1.3 * sqrt(castLum));
+			colM = mix(castColor, castTint, uSculptP.w * smoothstep(0.0, 0.25, castPart)) * (1.0 - 0.35 * castPart);
+			experimentScale *= 1.0 + uSculptQ.x;
+		} else {
+			float here = step(0.5, histCell(ownCell, 0.0).a);
+			colM *= 1.0 - uSculptQ.y * (1.0 - here);
+			if (uSculptP.y < 0.5) pos.z -= (1.0 - here) * (uSculptP.x * min(uSculpt.x, 1.5) + 0.04);
+			experimentScale *= 1.25;
 		}
 	}
 #endif
@@ -607,11 +708,11 @@ void main() {
 	if (uExperimentView.x > 0.001) {
 		float pigment = chemBody * uExperimentSim.y;
 		float hue = uExperimentTint.z;
-		vec3 dye = mix(experimentPalette(hue + chemCore * 0.4), col * 1.35, uExperimentTint.w) * uBright * vis;
-		vec3 edgeColor = mix(experimentPalette(hue + 0.4), col, uExperimentTint.w);
-		vColor = mix(vColor * (1.0 - 0.32 * uExperimentSim.y * uExperimentView.x * maskV), vColor * 0.4 + dye, pigment);
-		vColor += edgeColor * chemRim * uChemistry.w * (1.2 + uBeat * 0.4) * uBright * vis;
-		experimentScale *= 1.0 + chemBody * 0.44 * uChemistryB.w + chemRim * 0.76 * uChemistryB.w;
+		vec3 dye = mix(experimentPalette(hue + chemDrift + chemDome * 0.12 + chemCore * 0.14), col * 1.45, uExperimentTint.w) * mix(0.3, 1.12, smoothstep(0.0, 0.75, max(chemDome, chemCore))) * uBright * vis;
+		vec3 edgeColor = mix(experimentPalette(hue + chemDrift + 0.3), col, uExperimentTint.w);
+		vColor = mix(vColor * (1.0 - 0.7 * uExperimentSim.y * chemGrown), dye, pigment);
+		vColor += edgeColor * chemRim * uChemistry.w * (1.0 + uBeat * 0.4) * uBright * vis;
+		experimentScale *= 1.0 + (chemBody * 0.3 + chemDome * 0.4) * uChemistryB.w;
 	}
 	experimentScale *= (1.0 + rim * 0.23) * (1.0 - bite * 0.78);
 

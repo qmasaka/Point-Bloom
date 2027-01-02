@@ -83,15 +83,14 @@ Hold `Shift` while dragging an effect slider for finer adjustments. Double-click
 
 | Group | Effects |
 |---|---|
-| **Video** | Depth volume, Pixel sort, Storyboard, Motion trail, Slit-scan, Color split, Motion relief |
-| **Generative** | Attractor, Ferrofluid, Slime mold, Octree, Foam, Streamer, Rutt-Etra, Discharges, Raster, Liquid trail |
-| **Motion** | Swirls and flow, Gravity |
+| **Video** | Depth volume, Pixel sort, Storyboard, Motion trail, Time sculpture, Frame flow, Video wall, Slit-scan, Color split, Motion relief |
+| **Motion** | Swirls and flow, Gravity, Attractor, Ferrofluid |
 | **Sound and rhythm** | Spectrum, Waves, Blast, Beat growth, Sound sand (Chladni figures), Oscilloscope |
-| **Destruction** | Decay (all at once, or crumbling to the music into pieces that fall to the floor), Take apart, Dissolve |
-| **Digital** | Voxels, Glitch, Datamosh |
-| **Graphics** | Shadow on the wall, Slice, Time trails, Echo, Tracking frames |
+| **Destruction** | Decay (all at once, or crumbling to the music into pieces that fall to the floor), Take apart, Dissolve, Streamer |
+| **Digital** | Voxels, Octree, Glitch, Datamosh, Raster |
+| **Graphics** | Shadow on the wall, Slice, Rutt-Etra, Discharges, Time trails, Liquid trail, Echo, Tracking frames |
 | **Control** | Cursor, Brush (watercolor on the shape), Hands (camera) |
-| **Experiments** | Hyperspace, Screen, Inners (growing branches, a neural network, a skeleton), Absorption, Pattern (colonies growing over the surface). Scars is a brush, Phase is a morph transition, and Fractal is in the Lab. |
+| **Experiments** | Hyperspace, Screen, Inners (growing branches, a neural network, a skeleton), Slime mold, Absorption, Pattern (colonies growing over the surface). Scars is a brush, Phase is a morph transition, and Fractal is in the Lab. |
 
 See the [experiments guide](docs/EXPERIMENTS.md) and the [generative effects guide](docs/GENERATIVE.md) for controls and implementation details (in Russian).
 
@@ -116,7 +115,9 @@ Hand tracking through MediaPipe. Each gesture (palm, fist, pinch, index finger) 
 
 #### Timeline and recording
 
-- **Keyframe animation:** camera, size, brightness and effect strength change smoothly along a time track; effect blocks can be dragged, cut and repeated, and morph blocks run in a chain.
+- **Animation mode:** effect blocks that show their strength curve (drag, split, copy, repeat, mute), camera views with a smooth pass, a stop or a hard cut, morph chains, markers and a loop range.
+- **Animated settings:** the diamond next to any numeric effect or look slider sets a key, and the value then changes over time; 9 easings.
+- **Ready-made scenarios:** born from dust, digital glitch, scan, transformation, pulse, burst and rebuild, endless orbit, black hole. Video and model animation follow the playhead.
 - **Video recording** with sound: MP4 (H.264/AAC via WebCodecs), selectable quality, exact frame size with the scene background. The timeline is recorded frame by frame with no dropped frames.
 
 ## How it works

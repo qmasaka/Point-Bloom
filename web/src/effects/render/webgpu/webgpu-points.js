@@ -99,7 +99,7 @@ this.scrTex = this._tex2d(1, 1, 'rgba8unorm-srgb', true);
 this.scrDep = this._tex2d(1, 1, 'r8unorm');
 this.scrMTex = this._tex2d(1, 1, 'rgba8unorm');
 this.slitTex = D.createTexture({ size: [1, 1, 1], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-this.sortTex = this._tex2d(1, 1, 'rg32float');
+this.sortTex = this._tex2d(1, 1, 'rgba32float');
 this.experimentField = this._tex2d(1, 1, 'rgba32float');
 this.experimentShapes = this._tex2d(1, 1, 'rgba32float');
 this.splatTex = this._tex2d(1, 1, 'rgba32float');
@@ -377,8 +377,8 @@ if (!layers) write(0, M);
 else for (const l of layers) write(l, 1);
 }
 setSort(data, w, h) {
-const tex = this._resize('sortTex', w, h, 'rg32float');
-this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 8 }, [w, h]);
+const tex = this._resize('sortTex', w, h, 'rgba32float');
+this.device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 16 }, [w, h]);
 }
 setExperimentTexture(key, image) {
 const { data, width, height } = image;

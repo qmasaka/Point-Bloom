@@ -70,21 +70,6 @@ const DRAW = {
 		};
 		box(0, 0, 21, 0);
 	},
-	foam: (c, t) => {
-		for (const [x0, y0, a] of grid(17, 13, 1.6, 1.6)) {
-			let near = 1e9, next = 1e9, own = 0;
-			cellSeeds.forEach(([x, y, s], i) => {
-				const d = Math.hypot(x + Math.sin(t + s) * 1.8 - x0, y + Math.cos(t * 0.9 + s) * 1.8 - y0);
-				if (d < near) {
-					next = near;
-					near = d;
-					own = i;
-				} else if (d < next) next = d;
-			});
-			const wall = Math.max(0, 1 - (next - near) / 1.7);
-			dot(c, x0, y0, 0.9 + wall * 0.7, a >= 0 ? 0.14 + (own % 3) * 0.08 + wall * 0.75 : 0);
-		}
-	},
 	peel: (c, t) => {
 		const open = 0.5 - 0.5 * Math.cos(t * 1.1);
 		for (let i = 0; i < 190; i++) {
@@ -162,6 +147,35 @@ const DRAW = {
 			const d = Math.hypot(x - Math.sin(p) * 6, y);
 			const lift = Math.max(0, 1 - d / 5.5);
 			dot(c, x, y - lift * 3.2, 0.8 + lift * 1.2, 0.2 + lift * 0.75);
+		}
+	},
+	stream: (c, t) => {
+		const at = Math.sin((t * TAU) / 3) * 8;
+		for (const [x, y, i, j] of grid(14, 9, 1.9, 2.1)) {
+			const near = Math.exp(-((x - at) ** 2 + y * y * 0.6) / 22);
+			const loose = ((i * 7 + j * 5) % 6) / 5;
+			const pull = near * loose * 6 * Math.cos((t * TAU) / 3);
+			dot(c, x - pull, y + near * loose * Math.sin(i + j) * 2, 1 + near * 0.6, 0.25 + near * 0.75);
+		}
+	},
+	sculpt: (c, t) => {
+		for (let k = 9; k >= 0; k--) {
+			const phase = (t - k * 0.13) * TAU / 3;
+			const x = Math.sin(phase) * 5 + k * 0.9 - 3;
+			const y = -k * 0.7 + 2;
+			const light = (1 - k / 10) ** 1.4;
+			for (const [dx, dy] of ring(7, 1.6)) dot(c, x + dx, y - 3.6 + dy, 1, 0.12 + light * 0.85);
+			for (let i = 0; i < 6; i++) dot(c, x, y - 1 + i * 1.3, 1.5, 0.12 + light * 0.85);
+		}
+	},
+	wall: (c, t) => {
+		for (let j = 0; j < 3; j++) for (let i = 0; i < 4; i++) {
+			const swing = Math.sin((t * TAU) / 3 * 1.5 - (i + j) * 0.8);
+			const wide = Math.cos(swing * 0.9);
+			for (const [x, y, a, b] of grid(4, 4, 1.35, 1.35)) {
+				const lit = (a + b + i + j) % 4 === Math.floor((t * 4 - i - j + 40) % 4);
+				dot(c, (i - 1.5) * 6.6 + x * wide, (j - 1) * 6.9 + y + x * swing * 0.18, 1.15, lit ? 0.95 : 0.3 + 0.15 * swing);
+			}
 		}
 	},
 	temporalFabric: (c, t) => {

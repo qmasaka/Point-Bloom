@@ -1,24 +1,16 @@
 import { saveJSON } from '../../core/util.js';
 import { KEY } from '../state/defaults.js';
-import { EXPERIMENT_IDS } from '../state/experiments.js';
-import { GENERATIVE_IDS } from '../state/generative-layers.js';
+import { CLIP_SHAPES, clipEnvelope, ease, isEase } from '../state/easing.js';
 import { FX_SHAPES, MORPH_STYLES } from '../state/options.js';
 import { fitCount } from '../shapes/cloud-utils.js';
 import { recDefaults } from './recording.js';
 
-const LATE_IDS = [...EXPERIMENT_IDS, ...GENERATIVE_IDS];
+const CAM_PASSES = ['smooth', 'stop', 'linear', 'hold'];
 
 export class KeyframesPart {
-	_animLayers() {
-		return ['curl', 'spectrum', 'wave', 'blast', 'flow', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'gravity', 'scope', 'depth', 'explode', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...LATE_IDS];
-	}
-
 	animCapture() {
 		const nav = this.app.nav;
-		const L = this.state.layers;
-		const layers = {};
-		for (const id of this._animLayers()) layers[id] = L[id]?.on ? L[id].amount : 0;
-		return { cam: { yaw: nav.yaw, pitch: nav.pitch, dist: nav.distance, tx: nav.target.x, ty: nav.target.y, tz: nav.target.z }, fov: nav.fovOverride || this.app.settings.render.fov, roll: nav.roll || 0, size: this.app.settings.point.size, bright: this.state.look.bright, glow: this.state.look.glow, layers };
+		return { cam: { yaw: nav.yaw, pitch: nav.pitch, dist: nav.distance, tx: nav.target.x, ty: nav.target.y, tz: nav.target.z }, fov: nav.fovOverride || this.app.settings.render.fov, roll: nav.roll || 0 };
 	}
 
 	animSetKey(key, patch) {
@@ -26,14 +18,14 @@ export class KeyframesPart {
 		for (const k of ['yaw', 'pitch', 'dist', 'tx', 'ty', 'tz']) if (patch[k] !== undefined) key.cam[k] = patch[k];
 		if (patch.fov !== undefined) key.fov = Math.max(10, Math.min(120, patch.fov));
 		if (patch.roll !== undefined) key.roll = patch.roll;
-		if (patch.ease !== undefined && ['smooth', 'stop', 'linear', 'hold'].includes(patch.ease)) key.ease = patch.ease;
+		if (patch.ease !== undefined && CAM_PASSES.includes(patch.ease)) key.ease = patch.ease;
 		this.touch();
 		this.animSeek(key.t);
 		this.emit();
 	}
 
 	animCamPreset(id) {
-		this._histFlush();
+		if (!this._batch) this._histFlush();
 		const A = this.state.anim;
 		const nav = this.app.nav;
 		const [a, b] = this._animRange();
@@ -63,6 +55,17 @@ export class KeyframesPart {
 		nav.applyCamera();
 	}
 
+	_camRing(poses) {
+		if (!this.state.anim.loop || poses.length < 3) return false;
+		const first = poses[0];
+		const last = poses[poses.length - 1];
+		const turn = Math.PI * 2;
+		return first.every((x, c) => {
+			const d = Math.abs(last[c] - x);
+			return (c ? d : Math.abs(d - Math.round(d / turn) * turn)) < 0.01;
+		});
+	}
+
 	_camApply(keys, t) {
 		const n = keys.length;
 		const fov0 = this.app.settings.render.fov;
@@ -85,8 +88,14 @@ export class KeyframesPart {
 			if (ease === 'hold') out = V[a].slice();
 			else if (ease === 'linear') out = V[a].map((x, i) => x + (V[b][i] - x) * u);
 			else {
+				const ring = this._camRing(V);
 				const tan = (i) => {
-					if (i <= 0 || i >= n - 1 || keys[i].ease === 'stop') return new Array(D).fill(0);
+					if (keys[i].ease === 'stop') return new Array(D).fill(0);
+					if (i <= 0 || i >= n - 1) {
+						if (!ring || keys[0].ease === 'stop' || keys[n - 1].ease === 'stop') return new Array(D).fill(0);
+						const span = Math.max(1e-6, keys[1].t - keys[0].t + keys[n - 1].t - keys[n - 2].t);
+						return V[i].map((_, c) => (V[1][c] - V[0][c] + V[n - 1][c] - V[n - 2][c]) / span);
+					}
 					const dt = Math.max(1e-6, keys[i + 1].t - keys[i - 1].t);
 					return V[i].map((_, c) => (V[i + 1][c] - V[i - 1][c]) / dt);
 				};
@@ -114,14 +123,6 @@ export class KeyframesPart {
 		nav.fovOverride = Math.abs(fov - fov0) > 0.01 ? fov : 0;
 		nav.roll = out[7];
 		nav.applyCamera();
-		const ka = keys[a];
-		const kb = keys[Math.min(n - 1, a + 1)];
-		const m = kb === ka || (kb.ease || 'smooth') === 'hold' ? 0 : u * u * (3 - 2 * u);
-		const mix = (x, y) => x + (y - x) * m;
-		if (ka.size !== undefined && kb.size !== undefined) this._drive(this.app.settings.point, 'size', mix(ka.size, kb.size));
-		if (ka.bright !== undefined && kb.bright !== undefined) this._drive(this.state.look, 'bright', mix(ka.bright, kb.bright));
-		if (ka.glow !== undefined && kb.glow !== undefined) this._drive(this.state.look, 'glow', mix(ka.glow, kb.glow));
-		return { a: ka, b: kb, m };
 	}
 
 	get animKeys() {
@@ -244,8 +245,8 @@ export class KeyframesPart {
 		if (patch.amount !== undefined) {
 			clip.amount = Math.max(0.05, Math.min(2.0, patch.amount));
 		}
-		if (patch.shape !== undefined && ['plateau', 'ramp', 'fall', 'peak'].includes(patch.shape)) clip.shape = patch.shape;
-		if (patch.ease !== undefined && ['smooth', 'linear', 'sharp'].includes(patch.ease)) clip.ease = patch.ease;
+		if (patch.shape !== undefined && CLIP_SHAPES.includes(patch.shape)) clip.shape = patch.shape;
+		if (patch.ease !== undefined && patch.ease !== 'hold' && isEase(patch.ease)) clip.ease = patch.ease;
 		if (patch.off !== undefined) clip.off = !!patch.off;
 		if (patch.repeat !== undefined) clip.repeat = Math.max(1, Math.min(12, Math.round(patch.repeat)));
 		if (patch.rev !== undefined) clip.rev = !!patch.rev;
@@ -408,8 +409,10 @@ export class KeyframesPart {
 	animClear() {
 		this._histFlush();
 		const A = this.state.anim;
+		this._tracksRelease();
 		A.keys = [];
 		A.clips = [];
+		A.tracks = [];
 		A.markers = [];
 		A.work = null;
 		A.lanes = {};
@@ -420,7 +423,7 @@ export class KeyframesPart {
 	}
 
 	animMorphForms() {
-		const out = this.uiForms().map((f) => ({ key: f.key, name: f.name, icon: f.icon }));
+		const out = [{ key: 'self', name: 'Исходная форма', icon: 'arrow-counter-clockwise' }, ...this.uiForms().map((f) => ({ key: f.key, name: f.name, icon: f.icon }))];
 		for (const s of FX_SHAPES) if (s.id !== 'model' && s.id !== 'media') out.push({ key: s.id, name: s.name, icon: s.icon });
 		return out;
 	}
@@ -480,7 +483,7 @@ export class KeyframesPart {
 		const base = this._mtBase();
 		let i = -1;
 		for (let k = 0; k < chain.length; k++) if (chain[k].start <= t + 1e-4) i = k;
-		const formOf = (k) => (k < 0 ? base : chain[k].form ? this._mtCloud(chain[k].form) : null);
+		const formOf = (k) => (k < 0 || chain[k].form === 'self' ? base : chain[k].form ? this._mtCloud(chain[k].form) : null);
 		let from = i - 1;
 		while (from >= 0 && chain[from].rev) from--;
 		from = Math.max(-1, from);
@@ -490,7 +493,7 @@ export class KeyframesPart {
 		if (c && t < c.start + c.dur) {
 			let u = Math.min(1, Math.max(0, (t - c.start) / Math.max(0.05, c.dur)));
 			if (c.rev) u = 1 - u;
-			p = c.ease === 'linear' ? u : c.ease === 'sharp' ? Math.pow(u, 0.35) : u * u * (3 - 2 * u);
+			p = Math.min(1, Math.max(0, ease(c.ease, u)));
 		} else from = to = c?.rev ? from : to;
 		let A = formOf(from);
 		let B = formOf(to);
@@ -500,7 +503,7 @@ export class KeyframesPart {
 			to = from;
 		}
 		if (!A) A = B;
-		const pair = from + '>' + to + ':' + (chain[from]?.form || 'base') + '>' + (chain[to]?.form || 'base');
+		const pair = from + '>' + to + ':' + (chain[from]?.form || 'base') + '>' + (chain[to]?.form || 'base') + '|' + (A === base ? 1 : 0) + (B === base ? 1 : 0);
 		if (pair !== this._mtPair) {
 			this._mtPair = pair;
 			const at = g.attributes;
@@ -527,6 +530,20 @@ export class KeyframesPart {
 		if (this.shared?.uMorph) this.shared.uMorph.value = this.morph;
 	}
 
+	_blockFall() {
+		const P = this.state.layers.physics;
+		if (!this.timelineOpen || P.mode === 'crumble' || this._laneOff('physics')) return null;
+		const clips = this.animClips.filter((c) => c.layerId === 'physics' && !c.off);
+		if (!clips.length) return null;
+		const clip = clips.find((c) => this.animT >= c.start && this.animT < c.start + c.dur);
+		if (!clip) return { time: 0, back: 0, amount: 0 };
+		const span = clip.dur / (clip.repeat || 1);
+		const passed = (this.animT - clip.start) % span;
+		const t = clip.rev ? span - passed : passed;
+		const gather = Math.min(P.asm, span * 0.4);
+		return { time: Math.min(t, span - gather), back: Math.max(0, (t - span + gather) / gather), amount: clip.amount };
+	}
+
 	_releaseMorphTrack() {
 		const g = this.geometry;
 		const B = this._mtB;
@@ -551,79 +568,10 @@ export class KeyframesPart {
 		}
 	}
 
-	animLoadPreset(id) {
-		const nav = this.app?.nav;
-		const baseDist = nav?.distance || 5.2;
-		const tx = nav?.target?.x || 0;
-		const ty = nav?.target?.y || 0;
-		const tz = nav?.target?.z || 0;
-
-		if (id === 'dust_rebirth') {
-			this.animSetDuration(9);
-			const A = this.state.anim;
-			A.keys = [
-				{ t: 0.0, cam: { yaw: 0.2, pitch: 0.25, dist: baseDist * 0.75, tx, ty, tz }, size: 2.2, bright: 0.9, glow: 0.6, layers: {} },
-				{ t: 4.5, cam: { yaw: 2.1, pitch: 0.15, dist: baseDist * 1.15, tx, ty, tz }, size: 3.8, bright: 1.2, glow: 1.0, layers: {} },
-				{ t: 9.0, cam: { yaw: 4.0, pitch: 0.28, dist: baseDist * 0.85, tx, ty, tz }, size: 3.0, bright: 1.0, glow: 0.8, layers: {} },
-			];
-			A.clips = [
-				{ id: 'c_pr_1', layerId: 'dissolve', start: 0.0, dur: 3.8, fadeIn: 0.2, fadeOut: 1.0, amount: 1.0 },
-				{ id: 'c_pr_2', layerId: 'curl', start: 2.2, dur: 4.5, fadeIn: 0.8, fadeOut: 1.2, amount: 0.9 },
-				{ id: 'c_pr_3', layerId: 'blast', start: 5.2, dur: 3.2, fadeIn: 0.6, fadeOut: 0.8, amount: 0.75 },
-				{ id: 'c_pr_4', layerId: 'wave', start: 6.2, dur: 2.8, fadeIn: 0.5, fadeOut: 0.8, amount: 0.65 },
-			];
-		} else if (id === 'scan_collapse') {
-			this.animSetDuration(10);
-			const A = this.state.anim;
-			A.keys = [
-				{ t: 0.0, cam: { yaw: -0.6, pitch: 0.45, dist: baseDist * 0.8, tx, ty: ty - 0.2, tz }, size: 2.8, bright: 1.0, glow: 0.7, layers: {} },
-				{ t: 5.0, cam: { yaw: 1.2, pitch: 0.1, dist: baseDist * 1.2, tx, ty: ty + 0.1, tz }, size: 3.4, bright: 1.3, glow: 1.1, layers: {} },
-				{ t: 10.0, cam: { yaw: 3.2, pitch: 0.35, dist: baseDist * 0.9, tx, ty, tz }, size: 3.0, bright: 1.0, glow: 0.8, layers: {} },
-			];
-			A.clips = [
-				{ id: 'c_pr_5', layerId: 'slice', start: 0.0, dur: 4.0, fadeIn: 0.2, fadeOut: 0.8, amount: 1.0 },
-				{ id: 'c_pr_6', layerId: 'wave', start: 3.0, dur: 4.5, fadeIn: 0.8, fadeOut: 1.0, amount: 0.95 },
-				{ id: 'c_pr_7', layerId: 'glitch', start: 5.5, dur: 3.5, fadeIn: 0.4, fadeOut: 0.8, amount: 0.85 },
-				{ id: 'c_pr_8', layerId: 'bloom', start: 6.5, dur: 3.0, fadeIn: 0.5, fadeOut: 0.8, amount: 0.9 },
-			];
-		} else if (id === 'glitch_morph') {
-			this.animSetDuration(8);
-			const A = this.state.anim;
-			A.keys = [
-				{ t: 0.0, cam: { yaw: 0.0, pitch: 0.2, dist: baseDist, tx, ty, tz }, size: 3.2, bright: 1.0, glow: 0.8, layers: {} },
-				{ t: 3.5, cam: { yaw: 1.8, pitch: -0.1, dist: baseDist * 0.75, tx, ty, tz }, size: 4.2, bright: 1.4, glow: 1.2, layers: {} },
-				{ t: 8.0, cam: { yaw: 3.6, pitch: 0.2, dist: baseDist, tx, ty, tz }, size: 3.2, bright: 1.0, glow: 0.8, layers: {} },
-			];
-			A.clips = [
-				{ id: 'c_pr_9', layerId: 'glitch', start: 0.3, dur: 3.0, fadeIn: 0.2, fadeOut: 0.6, amount: 0.95 },
-				{ id: 'c_pr_10', layerId: 'morph', start: 1.5, dur: 4.5, fadeIn: 0.4, fadeOut: 0.6, amount: 1.0 },
-				{ id: 'c_pr_11', layerId: 'blast', start: 2.2, dur: 3.8, fadeIn: 0.3, fadeOut: 0.9, amount: 1.0 },
-				{ id: 'c_pr_12', layerId: 'bloom', start: 3.5, dur: 3.0, fadeIn: 0.4, fadeOut: 0.8, amount: 0.9 },
-			];
-		}
-		this.animSeek(0);
-		this.touch();
-		this.emit();
-		this.app.bus.emit('fxanim');
-	}
-
 	animSetDuration(d) {
 		const A = this.state.anim;
 		A.dur = Math.max(1, Math.min(120, d));
 		A.work = this._animWorkRange();
-		if (A.keys) {
-			for (const k of A.keys) k.t = Math.min(k.t, A.dur);
-		}
-		if (A.clips) {
-			for (const c of A.clips) {
-				c.start = Math.min(c.start, Math.max(0, A.dur - 0.2));
-				c.dur = Math.min(c.dur, A.dur - c.start);
-				if (c.fadeIn + c.fadeOut > c.dur) {
-					c.fadeIn = Math.min(c.fadeIn, c.dur * 0.5);
-					c.fadeOut = Math.min(c.fadeOut, c.dur * 0.5);
-				}
-			}
-		}
 		this.animT = Math.min(this.animT, A.dur);
 		this.touch();
 		this.emit();
@@ -631,30 +579,7 @@ export class KeyframesPart {
 	}
 
 	_clipEnv(c, t) {
-		const n = Math.max(1, c.repeat || 1);
-		if (c.rev) t = c.start + c.dur - (t - c.start);
-		if (n > 1) {
-			const seg = c.dur / n;
-			const k = Math.max(0, Math.min(n - 1, Math.floor((t - c.start) / seg)));
-			return this._clipEnv1({ ...c, rev: false, repeat: 1, start: c.start + k * seg, dur: seg, fadeIn: Math.min(c.fadeIn, seg * 0.45), fadeOut: Math.min(c.fadeOut, seg * 0.45) }, t);
-		}
-		return this._clipEnv1(c, t);
-	}
-
-	_clipEnv1(c, t) {
-		const curve = (f) => {
-			f = Math.min(1, Math.max(0, f));
-			return c.ease === 'linear' ? f : c.ease === 'sharp' ? Math.pow(f, 0.35) : f * f * (3 - 2 * f);
-		};
-		const elapsed = t - c.start;
-		const remaining = c.start + c.dur - t;
-		let env = 1;
-		if (c.fadeIn > 0.001 && elapsed < c.fadeIn) env = Math.min(env, curve(elapsed / c.fadeIn));
-		if (c.fadeOut > 0.001 && remaining < c.fadeOut) env = Math.min(env, curve(remaining / c.fadeOut));
-		const u = c.dur > 0 ? Math.min(1, Math.max(0, elapsed / c.dur)) : 0;
-		const shape = c.shape || 'plateau';
-		const k = shape === 'ramp' ? curve(u) : shape === 'fall' ? curve(1 - u) : shape === 'peak' ? curve(1 - Math.abs(2 * u - 1)) : 1;
-		return env * k;
+		return clipEnvelope(c, t);
 	}
 
 	_animGate(t) {
@@ -737,56 +662,24 @@ export class KeyframesPart {
 	}
 
 	animApply(t, save = false) {
-		const A = this.state.anim;
-		const keys = A.keys || [];
-		const clips = A.clips || [];
-		if (!keys.length && !clips.length) {
-			this._animBloom = 0;
-			return;
-		}
-
-		if (keys.length > 0) {
-			const { a, b, m: u } = this._camApply(keys, t);
-			const mix = (x, y) => x + (y - x) * u;
-
-			if (clips.length === 0 && a.layers && b.layers) {
-				const L = this.state.layers;
-				for (const id of this._animLayers()) {
-					if (!L[id]) continue;
-					if (LATE_IDS.includes(id) && !(id in a.layers) && !(id in b.layers)) continue;
-					const v = mix(a.layers[id] ?? 0, b.layers[id] ?? 0);
-					this._drive(L[id], 'on', v > 0.003);
-					if (L[id].on) this._drive(L[id], 'amount', v);
-				}
-			}
-		}
-
-		if (clips.length > 0) {
-			let hasMorph = false, hasRotate = false, hasBloom = false;
-			for (let i = 0; i < clips.length; i++) {
-				const lid = clips[i].layerId;
-				if (lid === 'morph') hasMorph = true;
-				else if (lid === 'rotate') hasRotate = true;
-				else if (lid === 'bloom') hasBloom = true;
-			}
-
+		const clips = this.animClips;
+		if (this.timelineOpen && this.animKeys.length > 1 && !this.state.anim.lanes?.camera?.mute) this._camApply(this.animKeys, t);
+		if (this.timelineOpen) {
+			this._tracksYield();
 			this._animGate(t);
-
-			if (hasMorph && this.timelineOpen && !this.morphing && this._morphChain(clips).length) this._morphTrackApply(clips, t);
-
-			if (hasRotate && this.points) {
-				const area = this._trackArea(clips, 'rotate', t);
-				const d = area - (this._rotArea ?? area);
-				this._rotArea = area;
-				if (Math.abs(d) > 1e-6) {
-					this.points.rotation.y += 1.6 * d;
-					this.points.updateMatrixWorld();
-				}
-			} else this._rotArea = undefined;
-
-			this._animBloom = hasBloom ? this._trackVal(clips, 'bloom', t) : 0;
-		} else this._animBloom = 0;
-
+			this._tracksApply(t);
+		}
+		this._animBloom = this._trackVal(clips, 'bloom', t);
+		if (this.timelineOpen && !this.morphing && this._morphChain(clips).length) this._morphTrackApply(clips, t);
+		if (this.points && clips.some((c) => c.layerId === 'rotate')) {
+			const area = this._trackArea(clips, 'rotate', t);
+			const d = area - (this._rotArea ?? area);
+			this._rotArea = area;
+			if (Math.abs(d) > 1e-6) {
+				this.points.rotation.y += 1.6 * d;
+				this.points.updateMatrixWorld();
+			}
+		} else this._rotArea = undefined;
 		if (save) {
 			clearTimeout(this._saveT);
 			this._saveT = setTimeout(() => saveJSON(KEY, this.state), 500);
@@ -796,6 +689,7 @@ export class KeyframesPart {
 	animSeek(t) {
 		this.animT = Math.max(0, Math.min(this.state.anim.dur, t));
 		this.animApply(this.animT, true);
+		this._videoSync(this.animT, true);
 		this.app.bus.emit('fxanim');
 	}
 
@@ -804,12 +698,11 @@ export class KeyframesPart {
 			this.animPause();
 			return true;
 		}
-		const hasKeys = this.state.anim.keys && this.state.anim.keys.length >= 2;
-		const hasClips = this.state.anim.clips && this.state.anim.clips.length >= 1;
-		if (!hasKeys && !hasClips) return false;
+		if (!this.animCanPlay()) return false;
 		const [ra, rb] = this._animRange();
 		if (this.animT >= rb - 0.01 || this.animT < ra - 0.001) this.animT = ra;
 		this.animPlaying = true;
+		this._videoSync(this.animT, true);
 		this.app.bus.emit('fxanim');
 		return true;
 	}
@@ -817,19 +710,16 @@ export class KeyframesPart {
 	animPause() {
 		if (!this.animPlaying && !this.animRec) return;
 		this.animPlaying = false;
-		this._releaseCharSync();
+		this._videoSync(this.animT);
 		if (this.animRec) this.stopRecording();
 		else this.emit();
 		this.app.bus.emit('fxanim');
 	}
 
 	animRecord() {
-		const hasKeys = this.state.anim.keys && this.state.anim.keys.length >= 2;
-		const hasClips = this.state.anim.clips && this.state.anim.clips.length >= 1;
-		if ((!hasKeys && !hasClips) || this.recording) return false;
+		if (!this.animCanPlay() || this.recording) return false;
 		this.animPause();
-		this.animT = this._animRange()[0];
-		this.animApply(this.animT);
+		this.animSeek(this._animRange()[0]);
 		this.animRec = true;
 		const d = recDefaults();
 		this.startRecording({
@@ -870,7 +760,10 @@ export class KeyframesPart {
 				this.animPlaying = false;
 				this.stopRecording();
 				this.emit();
-			} else if (A.loop) this.animT = ra + ((this.animT - ra) % Math.max(0.05, rb - ra));
+			} else if (A.loop) {
+				this.animT = ra + ((this.animT - ra) % Math.max(0.05, rb - ra));
+				this._videoSync(this.animT, true);
+			}
 			else {
 				this.animT = rb;
 				this.animPlaying = false;
@@ -878,6 +771,7 @@ export class KeyframesPart {
 			}
 		} else if (this.animT < ra && A.work) this.animT = ra;
 		this.animApply(this.animT);
+		this._videoSync(this.animT);
 		this._animEmitT = (this._animEmitT || 0) + dt;
 		if (this._animEmitT > 0.05) {
 			this._animEmitT = 0;

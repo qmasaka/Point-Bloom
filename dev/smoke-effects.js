@@ -103,6 +103,7 @@
 			await step(
 				'вход в «Эффекты»',
 				async () => {
+					for (let i = 0; i < 400 && app.ui._locked; i++) await sleep(50);
 					press('#modeSwitch [data-ws=fx]');
 					for (let i = 0; i < 400; i++) {
 						await sleep(50);

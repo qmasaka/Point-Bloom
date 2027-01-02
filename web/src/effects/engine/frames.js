@@ -265,7 +265,7 @@ this._layoutCur = this._layoutId(F.layout);
 this.shared.uFr3.value.set(F.depth, this._layoutCur, this._layoutCur, 0);
 this.cache.clear();
 this.state.look.colorBy = 'model';
-this._keepVideo = F.source === 'live';
+this._keepVideo = true;
 await this.setSource('frames');
 if (fr.dead) return;
 this._frameUniforms();
@@ -364,14 +364,14 @@ const W = fr.aspect >= 1 ? 2.2 : 2.2 * fr.aspect;
 const H = W / fr.aspect;
 if (F.chrono) {
 const C = this.state.layers.chrono;
-const len = Math.min(3, (C.drift || 0) * F.step * fr.n);
+const len = Math.min(3, (C.drift || 0) * F.step * fr.n) * 0.7;
 const sx = C.dir === 'right' ? -1 : C.dir === 'up' ? 0 : 1;
 const sy = C.dir === 'up' ? -1 : 0;
-nav.animateTo({ yaw: 0, pitch: -0.06, distance: nav.fitDistance(Math.hypot(W / 2, H / 2) + len * 0.3), target: new THREE.Vector3(sx * len * 0.25, sy * len * 0.25, 0) }, 450);
+nav.animateTo({ yaw: 0, pitch: -0.06, distance: nav.fitDistance(Math.hypot((W + len * Math.abs(sx)) / 2, (H + len * Math.abs(sy)) / 2) * 1.2), target: new THREE.Vector3(sx * len * 0.5, sy * len * 0.5, 0) }, 450);
 return;
 }
 const R = { stack: Math.hypot(W / 2, H / 2, F.depth / 2), tunnel: Math.hypot(W / 2, H / 2, F.depth / 2), wall: 1.45, film: W * 1.35, fan: 2.7 }[F.layout] ?? 2;
-const view = F.layout === 'fan' ? { pitch: -0.22 } : {};
+const view = F.layout === 'fan' ? { pitch: -0.22 } : F.layout === 'stack' ? { yaw: 0.5, pitch: -0.16 } : {};
 const target = F.layout === 'fan' ? new THREE.Vector3(0, 0, -0.7) : new THREE.Vector3(0, 0, 0);
 nav.animateTo({ ...view, distance: nav.fitDistance(R * 0.85), target }, 450);
 }

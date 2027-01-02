@@ -59,33 +59,6 @@ export class LoopPart {
 		this._slicePhase = motion === 'on' ? Math.acos(clamp(1 - 2 * p, -1, 1)) / Math.PI : p;
 	}
 
-	_pieceUpdate(P) {
-		const g = this.geometry;
-		if (!g || !this.pieceTex) return;
-		P = Math.max(2, Math.min(256, Math.round(P)));
-		const key = P + ':' + g.attributes.position.count + ':' + this._animVer + ':' + this.cloudKey + ':' + (this.morphing ? this._time.toFixed(1) : 0);
-		if (key === this._pieceKey) return;
-		this._pieceKey = key;
-		const a = g.attributes.aTarget.array;
-		const n = g.attributes.position.count;
-		const d = this.pieceTex.image.data;
-		for (let p = 0; p < P; p++) {
-			const s0 = Math.floor((p * n) / P), e0 = Math.max(s0 + 1, Math.floor(((p + 1) * n) / P));
-			let x = 0, y = 0, z = 0;
-			for (let i = s0; i < e0; i++) {
-				x += a[i * 3];
-				y += a[i * 3 + 1];
-				z += a[i * 3 + 2];
-			}
-			const c = e0 - s0;
-			d[p * 4] = x / c;
-			d[p * 4 + 1] = y / c;
-			d[p * 4 + 2] = z / c;
-			d[p * 4 + 3] = 1;
-		}
-		this.pieceTex.needsUpdate = true;
-	}
-
 	_releaseCharSync() {
 		if (!this._charSync) return;
 		this._charSync = false;
@@ -306,7 +279,6 @@ export class LoopPart {
 					const x = c < 0.35 ? c / 0.35 : c < 0.6 ? 1 : 1 - (c - 0.6) / 0.4;
 					p = x * x * (3 - 2 * x);
 				} else p = 1;
-				this._pieceUpdate(X.pieces);
 			}
 			u.uExp.value.set(p, Math.max(2, Math.min(256, X.pieces)), X.stagger, X.spin);
 			u.uExpP.value.set(xe * X.dist * 0.9, 0, 0, 0);
@@ -330,13 +302,16 @@ export class LoopPart {
 						_tmpV2.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
 						addKick(_tmpV1, _tmpV2);
 					}
-				} else if (this._animCloud) {
+				} else if (this._animCloud && this._jVer !== this._animVer) {
 					const cn = u.uCen.value;
-					if (!this._jc) {
+					const since = this._time - (this._jAt ?? -9);
+					if (!this._jc || since > 0.25) {
 						this._jc = cn.clone();
 						this._jv = new THREE.Vector3();
 					}
-					_tmpV1.copy(cn).sub(this._jc).divideScalar(Math.max(dt, 1e-3));
+					this._jVer = this._animVer;
+					this._jAt = this._time;
+					_tmpV1.copy(cn).sub(this._jc).divideScalar(Math.max(since, 1e-3));
 					_tmpV2.copy(_tmpV1).sub(this._jv);
 					this._jc.copy(cn);
 					this._jv.copy(_tmpV1);
@@ -357,6 +332,7 @@ export class LoopPart {
 			}
 			u.uJelP.value.set(J.jfreq, J.jdamp, jOn ? Math.min(1.5, je) : 0, J.jsquash);
 		}
+		this._shapeTick();
 		this._scopeTick(dt, L.scope, u);
 		u.uFlat.value = st.source === 'media' || u.uFr.value.x > 0.5 ? 1 : 0;
 		if (this._yrBase) {
@@ -400,7 +376,11 @@ export class LoopPart {
 			if (this._crumble) this.crumbleReset();
 			u.uCrumble.value.x = 0;
 			const P = L.physics;
-			if (this.isCollapsed && P.on) {
+			const block = this._blockFall();
+			if (block) {
+				this.collapseTime = block.time;
+				this.asm = block.back;
+			} else if (this.isCollapsed && P.on) {
 				this.asm = 0;
 				this.collapseTime += dt;
 			} else if (this.collapseTime > 0) {
@@ -410,7 +390,7 @@ export class LoopPart {
 					this.collapseTime = 0;
 				}
 			}
-			u.uPhysics.value.set(this.collapseTime > 0 ? Math.max(0.01, P.amount) : 0, P.gravity, P.bounce, 0);
+			u.uPhysics.value.set(this.collapseTime > 0 ? Math.max(0.01, block ? block.amount : P.amount) : 0, P.gravity, P.bounce, 0);
 			u.uPhysP.value.set(P.burst, P.peel, P.swirl, 0);
 			u.uAsm.value = this.asm;
 			u.uCollapseTime.value = this.collapseTime;
@@ -494,7 +474,7 @@ export class LoopPart {
 		if (!this.animPlaying && !this.animRec && (this.state.anim.clips?.length || hasKeys(this.state.anim.saved))) this._animGate(this.animT);
 		{
 			const A = this.app.anim;
-			if (this.animPlaying && A.has) {
+			if ((this.animPlaying || this.timelineOpen) && A.has) {
 				if (!this._charSync) {
 					this._charSync = true;
 					this._charWas = A.playing;
@@ -517,42 +497,12 @@ export class LoopPart {
 			}
 		}
 		if (!this._animCloud && this.shared.uAnimN.value) this.shared.uAnimN.value = 0;
-		if (this._animCloud && st.source === 'model' && this.geometry && !this.morphing && this.app.anim.has && this._animVer !== this.app.anim.version && now - (this._animT || 0) >= (perf.tier === 'high' ? 0 : 33)) {
+		if (this._animCloud && st.source === 'model' && this.geometry && !this.morphing && this.app.anim.has && this._animVer !== this.app.anim.version && (off || now - (this._animT || 0) >= (perf.tier === 'high' ? 0 : 33))) {
 			this._animVer = this.app.anim.version;
 			this._animT = now;
-			const g = this.geometry;
 			const ac = this._animCloud;
-			if (g.attributes.position.count === ac.count) {
-				if (!this._animBuf || this._animBuf.length !== ac.count * 3) {
-					this._animBuf = new Float32Array(ac.count * 3);
-					this._animBufN = new Float32Array(ac.count * 3);
-				}
-				evalAnimPoints(ac.anim, ac.norm, this._animBuf, ac.anim.bn ? this._animBufN : null);
-				{
-					const b = this._animBuf;
-					let mn = Infinity, mx = -Infinity, x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
-					for (let i = 1; i < b.length; i += 3) {
-						if (b[i] < mn) mn = b[i];
-						if (b[i] > mx) mx = b[i];
-						if (b[i - 1] < x0) x0 = b[i - 1];
-						if (b[i - 1] > x1) x1 = b[i - 1];
-						if (b[i + 1] < z0) z0 = b[i + 1];
-						if (b[i + 1] > z1) z1 = b[i + 1];
-					}
-					this.shared.uCen.value.set((x0 + x1) / 2, (mn + mx) / 2, (z0 + z1) / 2);
-					this._yrBase = [mn, mx];
-					this.shared.uYR.value.set(mn, mx);
-				}
-				g.attributes.aTarget.array.set(this._animBuf);
-				g.attributes.aOrigin.array.set(this._animBuf);
-				g.attributes.position.array.set(this._animBuf);
-				g.attributes.aTarget.needsUpdate = g.attributes.aOrigin.needsUpdate = g.attributes.position.needsUpdate = true;
-				if (ac.anim.bn) {
-					this.shared.uAnimN.value = 1;
-					g.attributes.aNormal.array.set(this._animBufN);
-					g.attributes.aNormalB.array.set(this._animBufN);
-					g.attributes.aNormal.needsUpdate = g.attributes.aNormalB.needsUpdate = true;
-				}
+			if (this.geometry.attributes.position.count === ac.count) {
+				this._poseTick(ac);
 				if (L.links.on && (this._alk = ((this._alk || 0) + 1) % 4) === 0) this._syncLinks();
 			}
 		}
@@ -589,6 +539,9 @@ export class LoopPart {
 		if (st.source === 'media' && this.pm.ready && this.geometry && this.geometry.attributes.position.count === this.pm.count) this._depthTick(dt, rgbNew);
 		this._slitTick(rgbNew, u, advance('slitscan', L.slitscan.sweep), advance('tsplit', L.tsplit.spin));
 		this._sortTick(rgbNew, u, advance('pixelsort'));
+		this._streamTick(rgbNew && this._onVideo() ? this.pm.shown(rgbNew) : null, dt, u);
+		this._sculptTick(rgbNew, dt, u);
+		this._wallTick(u, advance('wall'));
 		{
 			const mc = st.morphCfg;
 			if (mc.mode === 'timer' && (this.playlist?.length || 0) > 1 && !this.morphing && this._time - (this._lastMorph || 0) > mc.interval) this.morphNext();
@@ -733,7 +686,7 @@ export class LoopPart {
 		{
 			const cfg = L.camTrack;
 			const running = cfg.on && !!this.camTracker?.running;
-			const fade = clamp(1 - (this._time - (this._handsT ?? -9)) / 0.35, 0, 1);
+			const fade = clamp((0.35 - this._time + (this._handsT ?? -9)) / 0.25, 0, 1);
 			const ptrs = running ? this._handPtrs || [] : [];
 			const n = Math.min(12, ptrs.length);
 			const arr = u.uHand.value;

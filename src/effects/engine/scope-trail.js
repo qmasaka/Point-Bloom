@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
 import { scopeFrag } from '../shaders/glsl/scope-frag.js';
+import { walkPath } from './scope-path.js';
 
 export class ScopeTrailPart {
 	_scopeBuild(S, order, chaosV = 0.5) {
 		const g = this.geometry;
-		const T = g.attributes.aTarget.array;
+		const T = this._shownSide().position.array;
 		const N = g.attributes.position.count;
 		const path = g.attributes.aPath;
 		this._scopeDropLine();
@@ -21,148 +22,12 @@ export class ScopeTrailPart {
 			path.needsUpdate = true;
 			return;
 		}
-		const sc = Math.max(8, Math.min(S, N));
-		const ids = new Int32Array(sc);
-		for (let i = 0; i < sc; i++) ids[i] = Math.floor((i * N) / sc);
-		const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
-		for (let i = 0; i < sc; i++) for (let c = 0; c < 3; c++) {
-			const v = T[ids[i] * 3 + c];
-			if (v < mn[c]) mn[c] = v;
-			if (v > mx[c]) mx[c] = v;
-		}
-		const ext = [0, 1, 2].map((c) => Math.max(mx[c] - mn[c], 0.03));
-		const cell = Math.cbrt((ext[0] * ext[1] * ext[2]) / sc) * 1.7;
-		const key = (x, y, z) => ((x + 512) * 1024 + (y + 512)) * 1024 + (z + 512);
-		const cx = (v, c) => Math.floor((v - mn[c]) / cell);
-		const grid = new Map();
-		for (let i = 0; i < sc; i++) {
-			const p = ids[i] * 3;
-			const k = key(cx(T[p], 0), cx(T[p + 1], 1), cx(T[p + 2], 2));
-			const a = grid.get(k);
-			if (a) a.push(i);
-			else grid.set(k, [i]);
-		}
-		const full = new Map();
-		for (const [k, v] of grid) full.set(k, v.slice());
-		const used = new Uint8Array(sc);
-		const ord = new Int32Array(sc);
-		const d2 = (i, p) => (T[ids[i] * 3] - p[0]) ** 2 + (T[ids[i] * 3 + 1] - p[1]) ** 2 + (T[ids[i] * 3 + 2] - p[2]) ** 2;
-		let seed = 1234567;
-		const rnd = () => {
-			seed = (seed + 0x6d2b79f5) | 0;
-			let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-			t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-			return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-		};
-		const chaos = Math.max(0, Math.min(1, chaosV));
-		const strokes = 1 + Math.round(chaos * chaos * 120);
-		const strokeLen = Math.max(6, Math.ceil(sc / strokes));
-		const rem = new Int32Array(sc);
-		const posIn = new Int32Array(sc);
-		for (let i = 0; i < sc; i++) rem[i] = posIn[i] = i;
-		let remN = sc;
-		const take = (j) => {
-			const pj = posIn[j];
-			const last = rem[--remN];
-			rem[pj] = last;
-			posIn[last] = pj;
-			used[j] = 1;
-		};
-		const brk = new Uint8Array(sc + 1);
-		let n = 0;
-		while (n < sc) {
-			if (n > 0) brk[n] = 1;
-			let cur = 0;
-			if (n === 0 && strokes === 1) {
-				for (let i = 1; i < sc; i++) if (T[ids[i] * 3 + 1] < T[ids[cur] * 3 + 1]) cur = i;
-			} else cur = rem[Math.floor(rnd() * remN)];
-			take(cur);
-			ord[n++] = cur;
-			let prev = null;
-			let left = strokeLen - 1;
-			while (left > 0 && n < sc) {
-				const p = [T[ids[cur] * 3], T[ids[cur] * 3 + 1], T[ids[cur] * 3 + 2]];
-				const bx = cx(p[0], 0), by = cx(p[1], 1), bz = cx(p[2], 2);
-				const cand = [];
-				for (let r = 0; r <= 5 && cand.length < 3; r++) {
-					for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) for (let dz = -r; dz <= r; dz++) {
-						if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== r) continue;
-						const a = grid.get(key(bx + dx, by + dy, bz + dz));
-						if (!a) continue;
-						for (let q = a.length - 1; q >= 0; q--) {
-							const j = a[q];
-							if (used[j]) {
-								a[q] = a[a.length - 1];
-								a.pop();
-								continue;
-							}
-							const d0 = d2(j, p);
-							let d = d0;
-							if (prev) d *= 1.25 - 0.25 * Math.max(-1, Math.min(1, ((T[ids[j] * 3] - p[0]) * prev[0] + (T[ids[j] * 3 + 1] - p[1]) * prev[1] + (T[ids[j] * 3 + 2] - p[2]) * prev[2]) / (Math.sqrt(d0) * prev[3] + 1e-9)));
-							cand.push([d, j]);
-						}
-					}
-				}
-				if (!cand.length) break;
-				cand.sort((x, y) => x[0] - y[0]);
-				let pick = 0;
-				if (cand.length > 1 && rnd() < chaos * 0.75) pick = 1 + (cand.length > 2 && rnd() < 0.4 ? 1 : 0);
-				const best = cand[pick][1];
-				prev = [T[ids[best] * 3] - p[0], T[ids[best] * 3 + 1] - p[1], T[ids[best] * 3 + 2] - p[2], 0];
-				prev[3] = Math.hypot(prev[0], prev[1], prev[2]);
-				take(best);
-				ord[n++] = best;
-				cur = best;
-				left--;
-			}
-		}
-		const rank = new Int32Array(sc);
-		for (let n = 0; n < sc; n++) rank[ord[n]] = n;
-		const cut2 = (cell * 1.4) ** 2;
-		for (let i = 0; i < N; i++) {
-			const x = T[i * 3], y = T[i * 3 + 1], z = T[i * 3 + 2];
-			const bx = cx(x, 0), by = cx(y, 1), bz = cx(z, 2);
-			let best = -1, bd = Infinity;
-			for (let r = 0; r <= 3 && best < 0; r++) {
-				for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) for (let dz = -r; dz <= r; dz++) {
-					if (Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz)) !== r) continue;
-					const a = full.get(key(bx + dx, by + dy, bz + dz));
-					if (!a) continue;
-					for (const j of a) {
-						const d = (T[ids[j] * 3] - x) ** 2 + (T[ids[j] * 3 + 1] - y) ** 2 + (T[ids[j] * 3 + 2] - z) ** 2;
-						if (d < bd) {
-							bd = d;
-							best = j;
-						}
-					}
-				}
-			}
-			if (best < 0) {
-				path.array[i] = 0;
-				continue;
-			}
-			const rk = rank[best];
-			const p0 = ids[best] * 3;
-			let bt = 0, bj = -1;
-			for (let dir = -1; dir <= 1; dir += 2) {
-				const nj = rk + dir;
-				if (nj < 0 || nj >= sc || brk[nj > rk ? nj : rk]) continue;
-				const p1 = ids[ord[nj]] * 3;
-				const ex = T[p1] - T[p0], ey = T[p1 + 1] - T[p0 + 1], ez = T[p1 + 2] - T[p0 + 2];
-				const l2 = ex * ex + ey * ey + ez * ez;
-				if (l2 < 1e-12 || l2 > cut2) continue;
-				const t = ((x - T[p0]) * ex + (y - T[p0 + 1]) * ey + (z - T[p0 + 2]) * ez) / l2;
-				if (t > bt) {
-					bt = t > 1 ? 1 : t;
-					bj = nj;
-				}
-			}
-			path.array[i] = (rk + (bj < 0 ? 0 : (bj - rk) * bt)) / (sc - 1);
-		}
+		const { ids, order: ord, breaks: brk, cell } = walkPath(T, N, S, chaosV, path.array);
 		path.needsUpdate = true;
-		const L = sc - 1;
+		const L = ids.length - 1;
 		const V = L * 4;
 		const O = g.attributes.aOrigin.array;
+		const E = g.attributes.aTarget.array;
 		const D = g.attributes.aDepth.array;
 		const A = new Float32Array(V * 3), TA = new Float32Array(V * 3), B = new Float32Array(V * 3), TB = new Float32Array(V * 3);
 		const ia = new Float32Array(V), ib = new Float32Array(V), da = new Float32Array(V), db = new Float32Array(V), end = new Float32Array(V), side = new Float32Array(V), seg = new Float32Array(V);
@@ -176,9 +41,9 @@ export class ScopeTrailPart {
 				const q = l * 4 + v;
 				for (let c = 0; c < 3; c++) {
 					A[q * 3 + c] = O[a * 3 + c];
-					TA[q * 3 + c] = T[a * 3 + c];
+					TA[q * 3 + c] = E[a * 3 + c];
 					B[q * 3 + c] = O[b * 3 + c];
-					TB[q * 3 + c] = T[b * 3 + c];
+					TB[q * 3 + c] = E[b * 3 + c];
 				}
 				ia[q] = a / N;
 				ib[q] = b / N;
@@ -217,24 +82,21 @@ export class ScopeTrailPart {
 		const sp = this._scopePath;
 		const lg = this._scopeLine?.geometry;
 		if (!sp || !lg || !this.geometry || !lg.attributes.aOrigin) return;
-		const T = this.geometry.attributes.aTarget.array;
+		const { aOrigin, aTarget, aOriginB, aTargetB } = lg.attributes;
 		const { ids, ord, L } = sp;
-		const a0 = lg.attributes.aOrigin.array;
-		const a1 = lg.attributes.aTarget.array;
-		const a2 = lg.attributes.aOriginB.array;
-		const a3 = lg.attributes.aTargetB.array;
-		for (let l = 0; l < L; l++) {
-			const a = ids[ord[l]] * 3, b = ids[ord[l + 1]] * 3;
-			const ta0 = T[a], ta1 = T[a + 1], ta2 = T[a + 2];
-			const tb0 = T[b], tb1 = T[b + 1], tb2 = T[b + 2];
-			for (let v = 0; v < 4; v++) {
-				const q = (l * 4 + v) * 3;
-				a0[q] = a1[q] = ta0;
-				a0[q + 1] = a1[q + 1] = ta1;
-				a0[q + 2] = a1[q + 2] = ta2;
-				a2[q] = a3[q] = tb0;
-				a2[q + 1] = a3[q + 1] = tb1;
-				a2[q + 2] = a3[q + 2] = tb2;
+		for (const [cloud, head, tail] of [[this.geometry.attributes.aOrigin.array, aOrigin.array, aOriginB.array], [this.geometry.attributes.aTarget.array, aTarget.array, aTargetB.array]]) {
+			for (let l = 0; l < L; l++) {
+				const a = ids[ord[l]] * 3, b = ids[ord[l + 1]] * 3;
+				const ax = cloud[a], ay = cloud[a + 1], az = cloud[a + 2];
+				const bx = cloud[b], by = cloud[b + 1], bz = cloud[b + 2];
+				for (let q = l * 12; q < l * 12 + 12; q += 3) {
+					head[q] = ax;
+					head[q + 1] = ay;
+					head[q + 2] = az;
+					tail[q] = bx;
+					tail[q + 1] = by;
+					tail[q + 2] = bz;
+				}
 			}
 		}
 		lg.attributes.aOrigin.needsUpdate = true;
@@ -262,7 +124,7 @@ export class ScopeTrailPart {
 			return;
 		}
 		const order = S.order || 'walk';
-		const gk = this.geometry.uuid + ':' + order + ':' + (order === 'walk' ? Math.round(S.detail) + '/' + Math.round(S.chaos * 20) : 0);
+		const gk = this.geometry.uuid + ':' + this._shape.id + ':' + order + ':' + (order === 'walk' ? Math.round(S.detail) + '/' + Math.round(S.chaos * 20) : 0);
 		const lost = this._scopeLine && this._scopeLine.parent !== this.points;
 		if (this._scopeKey !== gk || lost) {
 			const sameGeo = this._scopeKey && this._scopeKey.split(':')[0] === this.geometry.uuid;
@@ -304,82 +166,105 @@ export class ScopeTrailPart {
 		return !!this._animCloud;
 	}
 
-	_trailTick(T) {
-		const ac = this._animCloud;
-		const tr0 = this._trail;
-		const hide = () => {
-			if (tr0) tr0.group.visible = false;
-		};
-		if (!T.on || !ac || !this.geometry || !this.points || !this._animBuf || this.state.source !== 'model') return hide();
-		const amount = clamp(this._eff(T), 0, 1);
-		if (amount < 0.005) return hide();
-		const m0 = Math.max(1000, Math.min(Math.round(T.pts), ac.count));
-		const stride = Math.max(1, Math.floor(ac.count / m0));
-		const mm = Math.floor(ac.count / stride);
-		const n = Math.max(2, Math.round(T.count));
-		let tr = this._trail;
-		if (!tr || tr.group.parent !== this.points || tr.mm !== mm || tr.n !== n || tr.geo !== this.geometry) {
-			if (tr) {
-				tr.group.removeFromParent();
-				tr.group.traverse((o) => {
-					if (o.material) o.material.dispose();
-					if (o.geometry) o.geometry.dispose();
-				});
-			}
-			const col = new Float32Array(mm * 3);
-			const ca = this.geometry.attributes.aColor.array;
-			for (let i = 0; i < mm; i++) for (let c = 0; c < 3; c++) col[i * 3 + c] = ca[i * stride * 3 + c];
-			const colAttr = new THREE.BufferAttribute(col, 3);
-			const group = new THREE.Group();
-			group.userData.helper = true;
-			const snaps = [];
-			const ghosts = [];
-			const cur = new Float32Array(mm * 3);
-			for (let i = 0; i < mm; i++) for (let c = 0; c < 3; c++) cur[i * 3 + c] = this._animBuf[i * stride * 3 + c];
-			for (let k = 0; k <= n; k++) snaps.push(cur.slice());
-			for (let k = 0; k < n; k++) {
-				const g = new THREE.BufferGeometry();
-				g.setAttribute('position', new THREE.BufferAttribute(snaps[k + 1], 3));
-				g.setAttribute('color', colAttr);
-				const mat = new THREE.ShaderMaterial({
-					uniforms: { uSize: { value: 1 }, uAlpha: { value: 0 }, uTint: { value: 0 }, uTintC: { value: new THREE.Color() } },
-					vertexShader: 'attribute vec3 color; uniform float uSize; uniform float uTint; uniform vec3 uTintC; varying vec3 vC; void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = clamp(uSize * 3.8 / max(-mv.z, 0.4), 1.0, 60.0); vC = mix(color, uTintC, uTint); }',
-					fragmentShader: 'precision highp float; uniform float uAlpha; varying vec3 vC; void main() {\n if (length(gl_PointCoord - 0.5) > 0.5) discard;\n  gl_FragColor = vec4(vC, uAlpha);\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}',
-					transparent: true,
-					depthWrite: false,
-					blending: THREE.NormalBlending,
-				});
-				const p = new THREE.Points(g, mat);
-				p.renderOrder = -1;
-				p.frustumCulled = false;
-				p.userData.helper = true;
-				group.add(p);
-				ghosts.push(p);
-			}
-			this.points.add(group);
-			tr = this._trail = { group, snaps, ghosts, mm, n, stride, last: this._time, geo: this.geometry };
+	_trailDrop() {
+		const tr = this._trail;
+		if (!tr) return;
+		tr.group.removeFromParent();
+		for (const ghost of tr.ghosts) {
+			ghost.geometry.dispose();
+			ghost.material.dispose();
 		}
+		this._trail = null;
+	}
+
+	_trailMake(cloud, size, count, stride) {
+		const colors = new THREE.BufferAttribute(new Float32Array(size * 3), 3);
+		const group = new THREE.Group();
+		group.userData.helper = true;
+		const ghosts = Array.from({ length: count }, () => {
+			const geometry = new THREE.BufferGeometry();
+			geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(size * 3), 3).setUsage(THREE.DynamicDrawUsage));
+			geometry.setAttribute('color', colors);
+			const material = new THREE.ShaderMaterial({
+				uniforms: { uSize: { value: 1 }, uAlpha: { value: 0 }, uTint: { value: 0 }, uTintC: { value: new THREE.Color() } },
+				vertexShader: 'attribute vec3 color; uniform float uSize; uniform float uTint; uniform vec3 uTintC; varying vec3 vC; void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = clamp(uSize * 3.8 / max(-mv.z, 0.4), 1.0, 60.0); vC = mix(color, uTintC, uTint); }',
+				fragmentShader: 'precision highp float; uniform float uAlpha; varying vec3 vC; void main() {\n if (length(gl_PointCoord - 0.5) > 0.5) discard;\n  gl_FragColor = vec4(vC, uAlpha);\n#include <tonemapping_fragment>\n#include <colorspace_fragment>\n}',
+				transparent: true,
+				depthWrite: false,
+				blending: THREE.NormalBlending,
+			});
+			const ghost = new THREE.Points(geometry, material);
+			ghost.frustumCulled = false;
+			ghost.userData.helper = true;
+			group.add(ghost);
+			return ghost;
+		});
+		this.points.add(group);
+		this._trail = { group, ghosts, colors, pending: new Float32Array(size * 3), cloud, mm: size, n: count, stride, geo: this.geometry, last: this._time, stale: true };
+		return this._trail;
+	}
+
+	_trailSample(tr, source, out) {
+		for (let i = 0, p = 0; i < out.length; i += 3, p += tr.stride * 3) {
+			out[i] = source[p];
+			out[i + 1] = source[p + 1];
+			out[i + 2] = source[p + 2];
+		}
+	}
+
+	_trailRefill(tr) {
+		tr.stale = false;
+		tr.last = this._time;
+		this._trailSample(tr, this.geometry.attributes.aColorB.array, tr.colors.array);
+		tr.colors.needsUpdate = true;
+		this._trailSample(tr, this._animBuf, tr.pending);
+		for (const ghost of tr.ghosts) {
+			ghost.geometry.attributes.position.array.set(tr.pending);
+			ghost.geometry.attributes.position.needsUpdate = true;
+		}
+	}
+
+	_trailStep(tr, pause) {
+		tr.last = Math.max(tr.last + pause, this._time - pause);
+		const ghost = tr.ghosts.pop();
+		ghost.geometry.attributes.position.array.set(tr.pending);
+		ghost.geometry.attributes.position.needsUpdate = true;
+		tr.ghosts.unshift(ghost);
+		this._trailSample(tr, this._animBuf, tr.pending);
+	}
+
+	_trailTick(T) {
+		const cloud = this._animCloud;
+		const amount = T.on && cloud && this._animVer >= 0 && this.geometry && this.points && this._animBuf?.length === cloud.count * 3 && this.state.source === 'model' && this._poseShown ? clamp(this._eff(T), 0, 1) : 0;
+		if (amount < 0.005) {
+			if (this._trail) {
+				this._trail.group.visible = false;
+				this._trail.stale = true;
+			}
+			return;
+		}
+		const wanted = Math.max(1000, Math.min(Math.round(T.pts), cloud.count));
+		const stride = Math.max(1, Math.floor(cloud.count / wanted));
+		const size = Math.floor(cloud.count / stride);
+		const count = Math.max(2, Math.round(T.count));
+		let tr = this._trail;
+		if (!tr || tr.group.parent !== this.points || tr.mm !== size || tr.n !== count || tr.geo !== this.geometry || tr.cloud !== cloud) {
+			this._trailDrop();
+			tr = this._trailMake(cloud, size, count, stride);
+		}
+		if (tr.stale) this._trailRefill(tr);
 		tr.group.visible = true;
 		const moving = this.app.anim.playing || (this._charSync && this.animPlaying);
-		if (moving && this._time - tr.last >= T.step) {
-			tr.last = this._time;
-			const old = tr.snaps.pop();
-			for (let i = 0; i < mm; i++) for (let c = 0; c < 3; c++) old[i * 3 + c] = this._animBuf[i * tr.stride * 3 + c];
-			tr.snaps.unshift(old);
-			tr.ghosts.forEach((p, k) => {
-				const a = p.geometry.attributes.position;
-				a.array = tr.snaps[k + 1];
-				a.needsUpdate = true;
-			});
-		}
+		if (moving && this._time - tr.last >= T.step - 1e-4) this._trailStep(tr, T.step);
 		const u = this.shared;
 		const base = u.uSize.value * u.uPR.value * T.size;
-		tr.ghosts.forEach((p, k) => {
-			const mt = p.material.uniforms;
-			mt.uAlpha.value = amount * Math.pow(T.fade, k + 1) * 0.75;
-			mt.uSize.value = base * (1 - T.shrink * (k / Math.max(1, n - 1)));
-			mt.uTint.value = T.tint;
-			mt.uTintC.value.copy(u.uP2.value);
+		tr.ghosts.forEach((ghost, k) => {
+			const values = ghost.material.uniforms;
+			ghost.renderOrder = -1 - k * 0.001;
+			values.uAlpha.value = amount * Math.pow(T.fade, k + 1) * 0.75;
+			values.uSize.value = base * (1 - T.shrink * (k / Math.max(1, count - 1)));
+			values.uTint.value = T.tint;
+			values.uTintC.value.copy(u.uP2.value);
 		});
 	}
 }

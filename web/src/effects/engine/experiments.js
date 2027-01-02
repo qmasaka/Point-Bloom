@@ -4,17 +4,17 @@ import { ExperimentField, FIELD_STEP } from './experiment-field.js';
 import { CHEMISTRY } from './chemistry-field.js';
 const ANCHORS = 12;
 const TAU = Math.PI * 2;
-function copyAnchors({ aTarget, aVis, aHide }) {
+function copyAnchors({ aVis, aHide }, position) {
 const candidates = [];
-const count = Math.min(192, aTarget.count);
-const stride = aTarget.count / Math.max(1, count);
+const count = Math.min(192, position.count);
+const stride = position.count / Math.max(1, count);
 for (let i = 0; i < count; i++) {
 const start = Math.floor((i + 0.5) * stride);
 let point = start;
-for (let j = 0; j < 48 && (aVis.getY(point) < 0.01 || aHide.getX(point) > 0.5); j++) point = (point + 1) % aTarget.count;
+for (let j = 0; j < 48 && (aVis.getY(point) < 0.01 || aHide.getX(point) > 0.5); j++) point = (point + 1) % position.count;
 if (aVis.getY(point) >= 0.01 && aHide.getX(point) <= 0.5) candidates.push({ point, distance: Infinity });
 }
-const pos = aTarget.array;
+const pos = position.array;
 const result = [];
 let next = candidates[0];
 for (let i = 0; i < ANCHORS; i++) {
@@ -48,19 +48,21 @@ if (!(this._experimentGains?.autophagy > 0.001)) return;
 this._experimentField.capture(this.app.viewport, this.points, this.backend?.kind === 'webgpu' ? this.backend.canvas : null);
 }
 _experimentShapesTick(geometry, key) {
+const { position } = this._shownSide();
 let shapes = this._experimentShapes;
 if (shapes?.geo !== geometry || shapes.key !== key) {
 this._clearExperimentShapes();
 const tex = new THREE.DataTexture(new Float32Array(ANCHORS * 4), ANCHORS, 1, THREE.RGBAFormat, THREE.FloatType);
-shapes = this._experimentShapes = { geo: geometry, key, tex, anchors: copyAnchors(geometry.attributes), anchorVersion: -1 };
+shapes = this._experimentShapes = { geo: geometry, key, tex, anchors: copyAnchors(geometry.attributes, position), anchorVersion: -1 };
 this.shared.uExperimentShapes.value = tex;
 }
-const attr = geometry.attributes.aTarget;
-if (shapes.anchorVersion === attr.version) return;
-shapes.anchorVersion = attr.version;
+if (shapes.anchorVersion >= 0 && this.morphing && this.morph < 0.5) return;
+if (shapes.anchorVersion === position.version && shapes.source === position) return;
+shapes.anchorVersion = position.version;
+shapes.source = position;
 for (let i = 0; i < ANCHORS; i++) {
 const j = shapes.anchors[i] * 3;
-shapes.tex.image.data.set(attr.array.subarray(j, j + 3), i * 4);
+shapes.tex.image.data.set(position.array.subarray(j, j + 3), i * 4);
 }
 shapes.tex.needsUpdate = true;
 }
@@ -96,13 +98,13 @@ u.uExperimentView.value.set(Math.min(1, gains.reactionSkin), auto.erosion * Math
 u.uRecursion.value.set(gain(recursive), recursive.levels, recursive.scale, recursive.density);
 u.uRecursionStyle.value.set(recursive.copies, recursive.spread, recursive.rotation * TAU / 360, { surface: 0, ring: 1, spiral: 2 }[recursive.layout] ?? 0);
 u.uRecursionLook.value.set(recursive.detail, recursive.ink, 0, 0);
-if (recursive.on) this._experimentShapesTick(g, this.cloudKey);
+if (recursive.on) this._experimentShapesTick(g, this._shape.id);
 else this._clearExperimentShapes();
 const enabled = scars || (auto.on && auto.amount > 0) || (skin.on && skin.amount > 0);
 u.uExperimentSim.value.set(enabled ? 1 : 0, skin.ink, scar.ink, auto.ink * Math.min(1, gains.autophagy));
 u.uExperimentTint.value.set(auto.hue, 0, skin.hue, skin.dye === 'model' ? 1 : 0);
 const look = CHEMISTRY[skin.style] || CHEMISTRY.spots;
-u.uChemistry.value.set(look.lift * skin.growth * 0.1, look.shape, look.freq / skin.scale, look.glow * skin.rim);
+u.uChemistry.value.set((look.lift * skin.growth * skin.scale) / look.freq, look.shape, look.freq / skin.scale, look.glow * skin.rim);
 u.uChemistryB.value.set(skin.soft, skin.warp, skin.cover, skin.dots);
 if (!enabled) {
 const field = this._experimentField;
@@ -121,9 +123,13 @@ this._experimentPicks = {};
 return;
 }
 let field = this._experimentField;
-if (field?.geometry !== g) {
+const faces = this.state.source === 'media' && !this.morphing;
+const shape = this._shape.id + (faces ? ':faces' : '');
+const leaving = this.morphing && this.morph < 0.5;
+if (field?.geometry !== g || (field.shape !== shape && !leaving)) {
 field?.dispose();
-this._experimentField = field = new ExperimentField(g, this.state.source === 'media' && !this.morphing);
+this._experimentField = field = new ExperimentField(g, this._shownSide().position.array, faces);
+field.shape = shape;
 u.uExperimentField.value = field.texture;
 }
 field.next += dt;
