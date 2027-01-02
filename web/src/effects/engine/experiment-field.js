@@ -41,7 +41,7 @@ return neighbours;
 });
 }
 export class ExperimentField {
-constructor(geometry, faces) {
+constructor(geometry, pos, faces) {
 this.geometry = geometry;
 this.output = new Float32Array(CELLS * 12);
 this.texture = new THREE.DataTexture(this.output, WIDTH, CELLS * 3 / WIDTH, THREE.RGBAFormat, THREE.FloatType);
@@ -64,7 +64,6 @@ this.right = new THREE.Vector3();
 this.up = new THREE.Vector3();
 this.forward = new THREE.Vector3();
 const counts = new Uint32Array(CELLS);
-const pos = geometry.attributes.position.array;
 const vis = geometry.attributes.aVis;
 for (let i = 0; i < pos.length; i += 3) {
 const index = i / 3;

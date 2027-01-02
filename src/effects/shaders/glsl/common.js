@@ -1088,7 +1088,7 @@ vec3 fxDisplace(vec3 aOrigin, vec3 aTarget, float aIdx, out vec3 base, out float
 
 	if (uExp.x > 0.001) {
 
-		float eg = max(1.0, floor(pow(uExp.y, 1.0 / 3.0) + 0.5));
+		float eg = max(1.0, pow(uExp.y, 1.0 / 3.0));
 		float ecs = max(uYR.y - uYR.x, 0.5) * 1.15 / eg;
 		vec3 eq = (base - uCen) / ecs;
 		eq += vec3(sin(eq.y * 2.1 + 1.3), sin(eq.z * 1.7 + 0.4), sin(eq.x * 2.3 + 2.1)) * 0.22;

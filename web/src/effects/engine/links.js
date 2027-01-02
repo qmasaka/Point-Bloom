@@ -8,6 +8,7 @@ this._linksStale = true;
 return;
 }
 this._linksStale = false;
+this._linksId = this._shape?.id;
 const g = this.geometry;
 const N = g.attributes.position.count;
 const maxNodes = perf.isApple ? 8000 : perf.windows ? (perf.tier === 'high' ? 4500 : 2500) : 5000;
@@ -16,6 +17,7 @@ if (S <= 1) return;
 const step = N / S;
 const O = g.attributes.aOrigin.array;
 const T = g.attributes.aTarget.array;
+const P = this._shownSide().position.array;
 const ids = new Int32Array(S);
 for (let i = 0; i < S; i++) ids[i] = Math.floor(i * step);
 const R = Math.min(0.75, Math.max(0.2, this.state.layers.links.range * 1.9));
@@ -23,9 +25,9 @@ const R2 = R * R;
 let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
 for (let i = 0; i < S; i++) {
 const p = ids[i] * 3;
-x0 = Math.min(x0, T[p]); x1 = Math.max(x1, T[p]);
-y0 = Math.min(y0, T[p + 1]); y1 = Math.max(y1, T[p + 1]);
-z0 = Math.min(z0, T[p + 2]); z1 = Math.max(z1, T[p + 2]);
+x0 = Math.min(x0, P[p]); x1 = Math.max(x1, P[p]);
+y0 = Math.min(y0, P[p + 1]); y1 = Math.max(y1, P[p + 1]);
+z0 = Math.min(z0, P[p + 2]); z1 = Math.max(z1, P[p + 2]);
 }
 const ex = Math.max(x1 - x0, 0.01), ey = Math.max(y1 - y0, 0.01), ez = Math.max(z1 - z0, 0.01);
 const spacing = Math.sqrt((2 * (ex * ey + ey * ez + ex * ez)) / S);
@@ -35,7 +37,7 @@ const key = (x, y, z) => (x * 73856093) ^ (y * 19349663) ^ (z * 83492791);
 const grid = new Map();
 for (let i = 0; i < S; i++) {
 const p = ids[i] * 3;
-const k = key(Math.floor(T[p] / cell), Math.floor(T[p + 1] / cell), Math.floor(T[p + 2] / cell));
+const k = key(Math.floor(P[p] / cell), Math.floor(P[p + 1] / cell), Math.floor(P[p + 2] / cell));
 let a = grid.get(k);
 if (!a) grid.set(k, (a = []));
 a.push(i);
@@ -44,7 +46,7 @@ const pairs = [];
 const seen = new Set();
 for (let i = 0; i < S; i++) {
 const p = ids[i] * 3;
-const px = T[p], py = T[p + 1], pz = T[p + 2];
+const px = P[p], py = P[p + 1], pz = P[p + 2];
 const cx = Math.floor(px / cell), cy = Math.floor(py / cell), cz = Math.floor(pz / cell);
 let b0_d = R2, b0_j = -1;
 let b1_d = R2, b1_j = -1;
@@ -61,7 +63,7 @@ for (let ai = 0; ai < a.length; ai++) {
 const j = a[ai];
 if (j === i) continue;
 const q = ids[j] * 3;
-const ddx = px - T[q], ddy = py - T[q + 1], ddz = pz - T[q + 2];
+const ddx = px - P[q], ddy = py - P[q + 1], ddz = pz - P[q + 2];
 const d = ddx * ddx + ddy * ddy + ddz * ddz;
 if (d < b2_d) {
 if (d < b0_d) {
@@ -126,8 +128,10 @@ db = new Float32Array(capV);
 end = new Float32Array(capV);
 side = new Float32Array(capV);
 index = new Uint32Array(capL * 6);
-lg.setAttribute('position', new THREE.BufferAttribute(A, 3));
-lg.setAttribute('aOrigin', new THREE.BufferAttribute(A, 3));
+const origin = new THREE.BufferAttribute(A, 3);
+lg.dispose();
+lg.setAttribute('position', origin);
+lg.setAttribute('aOrigin', origin);
 lg.setAttribute('aTarget', new THREE.BufferAttribute(TA, 3));
 lg.setAttribute('aOriginB', new THREE.BufferAttribute(B, 3));
 lg.setAttribute('aTargetB', new THREE.BufferAttribute(TB, 3));
@@ -174,7 +178,6 @@ side[qv] = v & 1 ? 1 : -1;
 }
 }
 lg.setDrawRange(0, L * 6);
-lg.attributes.position.needsUpdate = true;
 lg.attributes.aOrigin.needsUpdate = true;
 lg.attributes.aTarget.needsUpdate = true;
 lg.attributes.aOriginB.needsUpdate = true;

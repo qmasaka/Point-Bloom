@@ -1,4 +1,4 @@
-import { h, formatInt, placeAbove, uiZoom, screenRect, toCss } from '../../core/util.js';
+import { h, formatInt, placeAbove, screenRect } from '../../core/util.js';
 import { icon } from '../../ui/icons.js';
 import { section, field, fxSlider as slider, segmented, switchRow, toggle, button, iconButton, select, colorField, knob, knobRow, parsePct, parseSec } from '../../ui/ui-kit.js';
 import * as THREE from 'three';
@@ -6,18 +6,16 @@ import { sampleSurface, overrideMats } from '../../points/pointcloud.js';
 import { getDevice } from '../../ui/device-card.js';
 import { formatCount } from '../../core/capabilities.js';
 import { createMediaPanel } from '../../ui/panels/media.js';
-import { createAnimSettings } from '../../ui/panels/anim.js';
-import { clipActivity } from '../../animation/anim-activity.js';
 import { attachPreview } from './fx-previews.js';
 import { SHAPES as POINT_SHAPE_LIST } from '../../ui/panels/points.js';
 import { FX_GROUP_NAMES, FX_LAYERS } from '../state/layers.js';
-import { EXPERIMENT_IDS } from '../state/experiments.js';
-import { GENERATIVE_IDS } from '../state/generative-layers.js';
-import { VIDEO_IDS } from '../state/video-layers.js';
 import { FX_PALETTES, BANDS, SYNTH_STYLES, MORPH_STYLES, MORPH_SORTS, MORPH_EASES } from '../state/options.js';
 import { recDefaults, saveRecDefaults } from '../engine/recording.js';
 import { createSplatControls } from '../../ui/splat-controls.js';
 import { buildSplatGeometry } from '../../points/splat-tools.js';
+import { createTimeline } from './timeline/index.js';
+import { createInspector } from './timeline/inspector.js';
+import { createParams, TIMELINE_LAYERS } from './timeline/params.js';
 
 function worldCov(e, sp, i, out, o, fill) {
 	const si = sp.idx[i];
@@ -85,7 +83,7 @@ export function makeModelProvider(app) {
 		};
 		const splat = list.some(splatOf) ? new Float32Array(n * 8) : null;
 		const fill = Math.min(2, Math.sqrt(Math.max(1, total / n)));
-		const A = animated ? { parts: [], part: new Uint8Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: new Float32Array(n * 3) } : null;
+		const A = animated ? { parts: [], part: new Uint16Array(n), bp: new Float32Array(n * 3), bi: new Uint16Array(n * 4), bw: new Float32Array(n * 4), bn: new Float32Array(n * 3) } : null;
 		for (const o of list) {
 			o.updateWorldMatrix(true, false);
 			const g = o.geometry.attributes;
@@ -222,6 +220,7 @@ function colorChoice(L, key, done, natural = false) {
 
 export function createEffectsPanel(app, root, engine) {
 	const st = engine.state;
+	const params = createParams(engine);
 	const save = () => engine.touch();
 
 	const pset = app.settings.point;
@@ -446,7 +445,7 @@ export function createEffectsPanel(app, root, engine) {
 		}
 	};
 	const splatFx = createSplatControls(app, { selectedOnly: false, count: false, view: false, depth: false, size: false });
-	const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), field('Размер точек', size.el), countHint);
+	const secSource = section('Форма', { key: 'fx-source' }, addModel, modelNote, field('Частиц', count.el), params.keyed('point.size', 'Размер точек', size, { min: 1, max: 24, step: 0.5, unit: ' px' }), countHint);
 	const secSplatFx = section('Сплаты', { key: 'fx-splat' }, splatFx.el);
 	secSplatFx.el.hidden = true;
 	const secMorph = section('Морфинг', { key: 'fx-morph' }, morphBox);
@@ -626,23 +625,8 @@ export function createEffectsPanel(app, root, engine) {
 			c.insp.classList.toggle('is-selected', c.def.id === id);
 		}
 	};
-	const EXTRA_ANIM_LAYERS = {
-		morph: { id: 'morph', name: 'Морфинг', icon: 'cube', hint: 'Плавный морфинг между формами и моделями' },
-		rotate: { id: 'rotate', name: 'Вращение', icon: 'arrows-clockwise', hint: 'Плавное вращение формы вокруг оси' },
-		bloom: { id: 'bloom', name: 'Блум', icon: 'sparkle', hint: 'Вспышка и усиление свечения точек' },
-	};
-	const getLayerDef = (id) => EXTRA_ANIM_LAYERS[id] || FX_LAYERS.find((x) => x.id === id) || { id, name: id, icon: 'sparkle', hint: '' };
-	const ANIM_LAYERS = ['morph', 'curl', 'wave', 'pulse', 'blast', 'voxel', 'glitch', 'slice', 'feedback', 'datamosh', 'echo', 'dissolve', 'spectrum', 'physics', 'rotate', 'bloom', 'gravity', 'scope', 'depth', 'trail', 'vscreen', 'shoots', 'hyper', 'slitscan', 'chladni', 'shadow', 'pixelsort', ...EXPERIMENT_IDS, ...GENERATIVE_IDS, ...VIDEO_IDS];
-	let toggleAnim = () => {};
+	let timeline = null;
 	let chronoStat = null;
-	const animQuickBtn = button({
-		label: 'Секвенсор анимации',
-		icon: 'film-strip',
-		variant: 'secondary',
-		cls: 'btn-block fx-anim-quick-btn',
-		title: 'Открыть таймлайн для анимации эффектов и камеры',
-		onClick: () => toggleAnim()
-	});
 	const SPECIAL = { 'Видео': 1, 'Анимация': 1 };
 	const special = h('div', { class: 'fx-special', hidden: true });
 	left.append(special);
@@ -750,7 +734,9 @@ export function createEffectsPanel(app, root, engine) {
 				body.append(button({ label: 'Вернуть форму после лепки', icon: 'broom', variant: 'secondary', cls: 'btn-block', onClick: () => engine.clearSculpt() }));
 				body.append(h('div', { class: 'field-hint' }, 'При первом включении загружается модель распознавания рук (около 10 МБ), нужен интернет. Видео с камеры никуда не отправляется.'));
 			}
-			if (!def.noAmount && def.id !== 'frames' && def.id !== 'chrono') body.append(field('Сила', amount.el));
+			const amountRow = params.keyed(`layer.${def.id}.amount`, 'Сила', amount, { min: 0, max: def.max, step: 0.01 });
+			const amountNote = h('div', { class: 'field-hint', hidden: true }, 'Силу задают блоки на таймлайне: выберите блок, чтобы изменить её.');
+			if (!def.noAmount && def.id !== 'frames' && def.id !== 'chrono') body.append(amountRow, amountNote);
 			const extraCtl = {};
 			const whenList = [];
 			let cur = body;
@@ -861,7 +847,8 @@ export function createEffectsPanel(app, root, engine) {
 						onChange: after,
 					});
 					extraCtl[ex.key] = ex.radians ? { set: (v) => sl.set(v * factor) } : sl;
-					put(field(ex.label, sl.el), ex);
+					const fixed = ex.relayout || ex.reframe || ex.relink || ex.log || !TIMELINE_LAYERS.includes(def.id);
+					put(fixed ? field(ex.label, sl.el) : params.keyed(`layer.${def.id}.${ex.key}`, ex.label, sl, { min: ex.min, max: ex.max, step: ex.step, unit: ex.unit, factor }), ex);
 				}
 			}
 			applyWhen();
@@ -928,7 +915,9 @@ export function createEffectsPanel(app, root, engine) {
 			const audioState = h('span', { class: 'fx-sub-state' });
 			audioHead.append(audioState);
 			const syncAudioHead = () => {
-				audioWrap.hidden = !audioOpen;
+				const deaf = def.id === 'physics' && L.mode !== 'crumble';
+				audioHead.hidden = deaf;
+				audioWrap.hidden = deaf || !audioOpen;
 				audioHead.setAttribute('aria-expanded', String(audioOpen));
 				audioState.textContent = L.band === 'none' ? 'выкл.' : L.band === 'custom' ? 'свои частоты' : (BANDS.find((x) => x.id === L.band) || { label: '' }).label;
 			};
@@ -938,22 +927,24 @@ export function createEffectsPanel(app, root, engine) {
 				picker.draw();
 			});
 			band.el.addEventListener('click', () => requestAnimationFrame(syncAudioHead));
+			if (def.id === 'physics') body.addEventListener('click', () => requestAnimationFrame(syncAudioHead));
 			if (def.sound !== false) body.append(audioHead, audioWrap);
 			syncAudioHead();
 			audioUiFull();
 			const prevCanvas = h('canvas', { class: 'fx-prev', 'aria-hidden': 'true' });
-			const row = h('div', { class: 'fx-layer-head', role: 'button', tabindex: '0' }, prevCanvas, h('span', { class: 'fx-layer-title' }, def.name), sw.el);
+			const plus = TIMELINE_LAYERS.includes(def.id) ? iconButton({ icon: 'plus', title: 'Добавить блок на таймлайн там, где курсор времени', size: 14, cls: 'fx-layer-plus', onClick: () => timeline.addClip(def.id) }) : null;
+			const row = h('div', { class: 'fx-layer-head', role: 'button', tabindex: '0' }, prevCanvas, h('span', { class: 'fx-layer-title' }, def.name), plus, sw.el);
 			const card = h('div', { class: 'fx-layer' + (L.on ? ' is-on' : ''), 'data-layer': def.id, 'data-tip': def.hint, 'data-tip-pos': 'right', 'data-tip-delay': '1300' }, row);
 			const insp = h('div', { class: 'fx-insp', 'data-layer': def.id }, body);
 			insp.classList.toggle('is-off', !L.on);
 			row.addEventListener('click', (e) => {
-				if (!e.target.closest('.switch')) {
+				if (!e.target.closest('.switch, .fx-layer-plus')) {
 					select_(def.id);
 					fxTabHook();
 				}
 			});
 			row.addEventListener('keydown', (e) => {
-				if (e.key === 'Enter') {
+				if (e.key === 'Enter' && e.target === row) {
 					select_(def.id);
 					fxTabHook();
 				}
@@ -961,7 +952,7 @@ export function createEffectsPanel(app, root, engine) {
 			fbody.append(card);
 			attachPreview(prevCanvas, def.id, card, () => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim());
 			inspBox.append(insp);
-			cards.push({ folder, def, L, sw, amount, react, band, reactRow, modeSeg, thr, rel, audioUi: audioUiFull, syncHead: syncAudioHead, picker, extraCtl, applyWhen, card, insp, fhead });
+			cards.push({ folder, def, L, sw, amount, react, band, reactRow, modeSeg, thr, rel, audioUi: audioUiFull, syncHead: syncAudioHead, picker, extraCtl, applyWhen, card, insp, fhead, amountRow, amountNote });
 		}
 	}
 	const secInsp = section('Настройки эффекта', { key: 'fx-insp' }, inspBox);
@@ -1194,51 +1185,56 @@ export function createEffectsPanel(app, root, engine) {
 	const dofOn = switchRow('Глубина резкости (DoF)', { value: st.look.dofOn || false, onChange: (v) => { st.look.dofOn = v; syncDof(); save(); } });
 	const dofDist = slider({ noNorm: true, min: 1.5, max: 10, step: 0.1, value: st.look.dofDist || 5.2, digits: 1, unit: ' м', onInput: (v) => { st.look.dofDist = v; }, onChange: save });
 	const dofRange = slider({ noNorm: true, min: 0.2, max: 3, step: 0.1, value: st.look.dofRange || 1.4, digits: 1, unit: ' м', onInput: (v) => { st.look.dofRange = v; }, onChange: save });
-	const dofBody = h('div', { class: 'sec-body', style: { padding: 0 } }, field('Дистанция фокуса', dofDist.el), field('Глубина фокуса', dofRange.el));
+	const dofBody = h('div', { class: 'sec-body', style: { padding: 0 } }, params.keyed('look.dofDist', 'Дистанция фокуса', dofDist, { min: 1.5, max: 10, step: 0.1, unit: ' м' }), params.keyed('look.dofRange', 'Глубина фокуса', dofRange, { min: 0.2, max: 3, step: 0.1, unit: ' м' }));
 	const syncDof = () => { dofBody.hidden = !st.look.dofOn; };
 	syncDof();
 	const blend = segmented({ options: [{ value: 'normal', label: 'Плотные', title: 'Непрозрачные точки' }, { value: 'add', label: 'Свечение', title: 'Точки складывают свет: ярче в плотных местах' }], value: st.look.blend, onChange: (v) => { st.look.blend = v; glowRow.hidden = v !== 'add'; save(); } });
-	const glowRow = field('Сила свечения', glow.el);
+	const glowRow = params.keyed('look.glow', 'Сила свечения', glow, { min: 0, max: 1, step: 0.01 });
 	glowRow.hidden = st.look.blend !== 'add';
 	const rotate = switchRow('Вращать форму', { value: st.look.autoRotate, onChange: (v) => { st.look.autoRotate = v; save(); syncRotate(); } });
 	const rotSpeed = slider({ noNorm: true, unit: ' рад/с', min: 0.05, max: 1.5, step: 0.01, value: st.look.rotSpeed, digits: 2, onInput: (v) => { st.look.rotSpeed = v; }, onChange: save });
 	const rotSpeedRow = field('Скорость вращения', rotSpeed.el);
 	const syncRotate = () => { rotSpeedRow.hidden = !st.look.autoRotate; };
 	const animTimelineOpenBtn = button({
-		label: 'Открыть секвенсор анимации',
+		label: 'Открыть режим анимации',
 		icon: 'film-strip',
 		variant: 'primary',
 		cls: 'btn-block',
-		title: 'Открыть мультитрековый таймлайн анимации',
-		onClick: () => toggleAnim(true)
+		title: 'Таймлайн, где эффекты, камера и параметры меняются по времени',
+		onClick: () => timeline.toggle(true)
 	});
 	const fovFx = slider({ noNorm: true, min: 10, max: 100, step: 1, value: rset.fov, digits: 0, unit: '°', onInput: (v) => { rset.fov = v; app.nav.applyCamera(); }, onChange: () => app.saveSettings() });
 	const fpsFx = switchRow('Показывать FPS', { value: rset.fps, onChange: (v) => { rset.fps = v; app.ui.refreshFps(); app.saveSettings(); } });
 	const fxSub = (text) => h('div', { class: 'fx-sub' }, text);
+	const lookKey = (key, label, ctl, max = 1) => params.keyed(`look.${key}`, label, ctl, { min: 0, max, step: 0.01 });
 	const secLookColor = section('Цвет точек', { key: 'fx-look-color' }, field('Цвет из', colorBy.el), palettes, solidRow);
-	const secLookShape = section('Форма точек', { key: 'fx-look-pts' }, field('Форма точек и символы', shapeTiles, { wide: true }), field('Наложение', blend.el, { wide: true }), glowRow, attSw.el, field('Мягкость края', soft.el));
-	const secLookShine = section('Блеск точек', { key: 'fx-look-shine' }, field('Блик', spec.el), field('Контровый свет', rim.el), field('Перламутр', pearl.el), field('Мерцание', twinkle.el));
-	const secLookMerge = section('Слияние точек', { key: 'fx-look-merge' }, field('Слияние', merge.el), field('Радиус слияния', mergeR.el), field('Убрать ободок', rimOff.el), h('div', { class: 'field-hint' }, 'Близкие точки сливаются в гладкие капли, как жидкость.'));
-	const secLookLight = section('Свет и фон', { key: 'fx-look-light' }, fxSub('Освещение'), field('Яркость', bright.el), field('Насыщенность', sat.el), field('Объём (тень)', shade.el), field('Свечение', bloom.el), fxSub('Атмосфера'), field('Дымка вдали', fog.el), field('Хром. аберрация', aberration.el));
+	const secLookShape = section('Форма точек', { key: 'fx-look-pts' }, field('Форма точек и символы', shapeTiles, { wide: true }), field('Наложение', blend.el, { wide: true }), glowRow, attSw.el, lookKey('soft', 'Мягкость края', soft));
+	const secLookShine = section('Блеск точек', { key: 'fx-look-shine' }, lookKey('spec', 'Блик', spec), lookKey('rim', 'Контровый свет', rim), lookKey('pearl', 'Перламутр', pearl), lookKey('twinkle', 'Мерцание', twinkle));
+	const secLookMerge = section('Слияние точек', { key: 'fx-look-merge' }, lookKey('merge', 'Слияние', merge), lookKey('mergeR', 'Радиус слияния', mergeR), field('Убрать ободок', rimOff.el), h('div', { class: 'field-hint' }, 'Близкие точки сливаются в гладкие капли, как жидкость.'));
+	const secLookLight = section('Свет и фон', { key: 'fx-look-light' }, fxSub('Освещение'), lookKey('bright', 'Яркость', bright, 2), lookKey('sat', 'Насыщенность', sat, 2), lookKey('shade', 'Объём (тень)', shade), lookKey('bloom', 'Свечение', bloom), fxSub('Атмосфера'), lookKey('fog', 'Дымка вдали', fog), lookKey('aberration', 'Хром. аберрация', aberration));
 	const secLookCam = section('Камера', { key: 'fx-look-cam' }, field('Поле зрения', fovFx.el), dofOn.el, dofBody, rotate.el, rotSpeedRow);
 	const secLookShow = section('Отображение', { key: 'fx-look-show' }, hudSw.el, hudSpec.el);
 	const secLookPerf = section('Производительность', { key: 'fx-look-perf', open: false }, autoQ.el, field('Лимит кадров', capSeg.el, { wide: true }), field('Движок отрисовки', backendSeg.el, { wide: true }), backendHint, fpsFx.el, perfHint);
 	const secLookRec = section('Запись анимации', { key: 'fx-look-rec', open: false }, animTimelineOpenBtn, field('Формат', animFmt.el, { wide: true }), field('Длина', animSec.el), animBtn, animInfo);
 
 	const secMedia = createMediaPanel(app, null, { fx: true }).section;
-	const FX_TABS = [['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secSplatFx, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
+	const animInsp = createInspector({ app, engine, params, timeline: () => timeline, onOpenEffect: (id) => openEffect(id) });
+	const FX_TABS = [['anim', 'Время', 'film-strip', [animInsp.section]], ['insp', 'Эффект', 'sparkle', [secInsp]], ['source', 'Форма', 'cube', [secSource, secSplatFx, secMorph, secMedia]], ['zone', 'Звук', 'equalizer', [secAudio]], ['look', 'Вид', 'sliders-horizontal', [secLookColor, secLookShape, secLookShine, secLookMerge, secLookLight, secLookCam, secLookShow, secLookPerf, secLookRec]]];
 	const tabBar = h('div', { class: 'fx-tabs', role: 'tablist', 'aria-label': 'Разделы настроек' });
 	let curTab = 'insp';
 	try {
 		curTab = localStorage.getItem('objglb.fx.tab') || 'insp';
+		if (curTab === 'anim') curTab = 'insp';
 	} catch (_) {}
 	const tabBtns = new Map();
 	let splatsNow = false;
 	const showFxTab = (id) => {
-		curTab = FX_TABS.some((t) => t[0] === id) ? id : 'insp';
+		curTab = FX_TABS.some((t) => t[0] === id) && (id !== 'anim' || timeline?.isOpen()) ? id : 'insp';
+		if (curTab === 'anim') animInsp.render();
 		for (const [k, , , secs] of FX_TABS) {
 			secs.forEach((sec) => (sec.el.hidden = k !== curTab || (sec === secSplatFx && !splatsNow)));
 			tabBtns.get(k).setAttribute('aria-selected', String(k === curTab));
+			if (k === 'anim') tabBtns.get(k).hidden = !timeline?.isOpen();
 		}
 		try {
 			localStorage.setItem('objglb.fx.tab', curTab);
@@ -1253,6 +1249,10 @@ export function createEffectsPanel(app, root, engine) {
 	root.append(tabBar, ...FX_TABS.flatMap((t) => t[3].map((x) => x.el)));
 	showFxTab(curTab);
 	fxTabHook = () => showFxTab('insp');
+	const openEffect = (id) => {
+		select_(id);
+		showFxTab('insp');
+	};
 
 	const bar = $bar();
 	const playBtn = iconButton({ icon: 'speaker-high', title: 'Звук: включить или выключить (Пробел)', onClick: () => engine.toggle().catch(() => {}) });
@@ -1271,1838 +1271,49 @@ export function createEffectsPanel(app, root, engine) {
 	const barMeters = makeMeters(true);
 	const recBtn = iconButton({ icon: 'record', title: 'Параметры записи видео', cls: 'fx-rec' });
 	const recTime = h('span', { class: 'fx-rec-time' });
-	const animPanel = h('div', { class: 'fx-anim vp-pill', hidden: true, role: 'region', 'aria-label': 'Секвенсор анимации' });
-	const resizeHandle = h('div', { class: 'fx-anim-resize-handle', title: 'Потяните для изменения высоты таймлайна (двойной клик сбросит)' });
-	let curH = 245;
-	try {
-		const savedH = Number(localStorage.getItem('objglb.fx.anim.h'));
-		if (savedH >= 170 && savedH <= 480) curH = savedH;
-	} catch (_) {}
-	document.documentElement.style.setProperty('--fx-anim-h', curH + 'px');
-
-	function maxAnimH() {
-		const body = animPanel.querySelector('.fx-anim-body');
-		if (!body || animPanel.hidden) return 480;
-		const kids = [...body.children].filter((el) => !el.hidden && el.offsetHeight > 0);
-		const gap = parseFloat(getComputedStyle(body).rowGap) || 0;
-		const natural = kids.reduce((a, el) => a + el.offsetHeight, 0) + gap * Math.max(0, kids.length - 1);
-		const chrome = animPanel.offsetHeight - body.clientHeight;
-		return Math.max(150, Math.min(480, Math.ceil(chrome + Math.max(natural, inspNatural()))));
-	}
-	function inspNatural() {
-		const insp = animPanel.querySelector('.fx-clip-panel');
-		if (!insp || insp.classList.contains('is-shut')) return 0;
-		const bar = insp.querySelector('.fxf-bar');
-		const bd = insp.querySelector('.fx-clip-body');
-		return (bar ? bar.offsetHeight : 0) + (bd ? bd.scrollHeight : 0) + 2;
-	}
-	let shownH = curH;
-	const setShownH = (v) => {
-		shownH = v;
-		document.documentElement.style.setProperty('--fx-anim-h', v + 'px');
-	};
-	function clampAnimH() {
-		const m = maxAnimH();
-		if (curH > m) curH = m;
-		if (shownH > m) setShownH(m);
-	}
-	function growForInspector(open) {
-		if (!open) {
-			if (shownH !== curH) setShownH(curH);
-			return;
-		}
-		const main = animPanel.querySelector('.fx-anim-main');
-		const chrome = animPanel.offsetHeight - (main ? main.clientHeight : 0);
-		const want = Math.min(360, Math.round((window.innerHeight / uiZoom()) * 0.45), inspNatural() + chrome);
-		if (want > shownH) setShownH(want);
-	}
-	let isResizingH = false;
-	let resizeStartY = 0;
-	let resizeStartH = 245;
-	resizeHandle.addEventListener('pointerdown', (e) => {
-		e.preventDefault();
-		isResizingH = true;
-		resizeStartY = e.clientY;
-		resizeStartH = shownH;
-		resizeHandle.setPointerCapture(e.pointerId);
-		document.body.classList.add('is-resizing-h');
-		const onMove = (ev) => {
-			if (!isResizingH) return;
-			const dy = (resizeStartY - ev.clientY) / uiZoom();
-			curH = Math.max(150, Math.min(480, Math.round(resizeStartH + dy)));
-			curH = Math.min(curH, maxAnimH());
-			setShownH(curH);
-		};
-		const onUp = () => {
-			isResizingH = false;
-			document.body.classList.remove('is-resizing-h');
-			resizeHandle.removeEventListener('pointermove', onMove);
-			resizeHandle.removeEventListener('pointerup', onUp);
-			resizeHandle.removeEventListener('pointercancel', onUp);
-			try { localStorage.setItem('objglb.fx.anim.h', curH); } catch (_) {}
-		};
-		resizeHandle.addEventListener('pointermove', onMove);
-		resizeHandle.addEventListener('pointerup', onUp);
-		resizeHandle.addEventListener('pointercancel', onUp);
-	});
-	resizeHandle.addEventListener('dblclick', () => {
-		curH = 245;
-		setShownH(245);
-		try { localStorage.setItem('objglb.fx.anim.h', 245); } catch (_) {}
-	});
-
 	const keyAnimBtn = button({
 		label: 'Анимация',
 		icon: 'film-strip',
 		variant: 'secondary',
 		cls: 'fx-bar-anim-btn',
-		title: 'Секвенсор анимации: таймлайн эффектов и ключи камеры',
-		onClick: () => toggleAnim()
+		title: 'Режим анимации: эффекты, камера и параметры меняются по времени',
+		onClick: () => timeline.toggle()
 	});
 
-	let selKey = null;
-	let selClip = null;
-	const selSet = new Set();
-	const selList = () => (st.anim.clips || []).filter((c) => selSet.has(c.id));
-	const selectOnly = (c) => {
-		selSet.clear();
-		if (c) selSet.add(c.id);
-		selClip = c || null;
-		if (c) selKey = null;
-	};
-	const toggleSel = (c) => {
-		if (selSet.has(c.id)) {
-			selSet.delete(c.id);
-			if (selClip === c) selClip = selList()[0] || null;
-		} else {
-			selSet.add(c.id);
-			selClip = c;
-		}
-		selKey = null;
-	};
-	let clipboard = [];
-	const laneSt = (id) => (st.anim.lanes && st.anim.lanes[id]) || {};
-	const blockEls = new Map();
-	const keyEls = new Map();
-	let isScrubbing = false;
-	let isDraggingItem = false;
-	let lastRenderSig = '';
-
-	const formatTimecode = (sec) => {
-		const total = Math.round(Math.max(0, sec || 0) * 10);
-		const m = Math.floor(total / 600);
-		const rem = (total % 600) / 10;
-		const mm = String(m).padStart(2, '0');
-		const ss = (rem < 10 ? '0' : '') + rem.toFixed(1);
-		return `${mm}:${ss}`;
-	};
-
-	const aPlay = iconButton({
-		icon: 'play',
-		title: 'Воспроизведение / Пауза (Пробел)',
-		cls: 'fx-anim-play',
-		onClick: () => {
-			if (engine.animPlaying) engine.animPause();
-			else if (!engine.animPlay()) app.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
-		}
-	});
-	const aTimeCur = h('span', { class: 'fx-anim-t-cur' }, '00:00.0');
-	const aTimeSep = h('span', { class: 'fx-anim-t-sep' }, '/');
-	const aTimeTotal = h('span', { class: 'fx-anim-t-total' }, '00:08.0');
-	const aTimecode = h('div', { class: 'fx-anim-timecode' }, aTimeCur, aTimeSep, aTimeTotal);
-
-	let animZoom = 1;
-	const ZMIN = 1;
-	const ZMAX = 24;
-	const zoomBtnOut = iconButton({
-		icon: 'minus',
-		title: 'Уменьшить масштаб шкалы времени (Ctrl + колесо)',
-		size: 11,
-		cls: 'fx-anim-zoom-btn',
-		onClick: () => setZoom(animZoom / 1.6)
-	});
-	const zoomVal = h('span', { class: 'fx-anim-zoom-val' }, '1x');
-	const zoomBtnIn = iconButton({
-		icon: 'plus',
-		title: 'Увеличить масштаб шкалы времени (Ctrl + колесо)',
-		size: 11,
-		cls: 'fx-anim-zoom-btn',
-		onClick: () => setZoom(animZoom * 1.6)
-	});
-	const zoomBox = h('div', { class: 'fx-anim-zoom-box', title: 'Масштаб шкалы времени. Двойной клик возвращает 1x' }, zoomBtnOut, zoomVal, zoomBtnIn);
-	zoomVal.addEventListener('dblclick', () => setZoom(1));
-
-	function setZoom(z, anchor) {
-		z = Math.max(ZMIN, Math.min(ZMAX, z));
-		const dur = st.anim.dur || 8;
-		const viewW = scroller.clientWidth;
-		const t = anchor ? anchor.t : engine.animT;
-		const xInView = anchor ? anchor.x : Math.max(0, Math.min(viewW, (t / dur) * viewW * animZoom - scroller.scrollLeft));
-		animZoom = z;
-		zoomVal.textContent = (Math.round(z * 10) / 10) + 'x';
-		scroller.style.setProperty('--fx-anim-zoom', z);
-		stage.classList.toggle('is-zoomed', z > 1);
-		scroller.scrollLeft = Math.max(0, (t / dur) * viewW * z - xInView);
-		renderRuler();
-		animSync();
-	}
-
-	const SPEEDS_A = [0.5, 1, 1.5, 2];
-	const aSpeed = h('button', { type: 'button', class: 'fx-anim-speed', 'data-tip': 'Скорость воспроизведения: нажмите, чтобы переключить' }, '1×');
-	aSpeed.addEventListener('click', () => {
-		const i = SPEEDS_A.indexOf(st.anim.speed || 1);
-		st.anim.speed = SPEEDS_A[(i + 1) % SPEEDS_A.length];
-		engine.touch();
-		animSync();
-	});
-	const aTransport = h('div', { class: 'fx-anim-transport' }, aPlay, aTimecode, aSpeed, zoomBox);
-
-	const shelf = h('div', { class: 'fx-anim-shelf', hidden: true });
-	let currentShelf = null;
-
-	const closeShelf = () => {
-		shelf.hidden = true;
-		currentShelf = null;
-		addClipBtn.classList.remove('is-active');
-	};
-
-	function openEffectsShelf() {
-		if (currentShelf === 'effects' && !shelf.hidden) {
-			closeShelf();
-			return;
-		}
-		currentShelf = 'effects';
-		addClipBtn.classList.add('is-active');
-
-		const head = h('div', { class: 'fx-anim-shelf-head' },
-			h('span', { class: 'fx-anim-shelf-title' }, 'Добавить слой на таймлайн'),
-			h('span', { class: 'fx-anim-shelf-hint' }, 'Выберите эффект для добавления блока на шкалу времени:'),
-			iconButton({ icon: 'x', title: 'Закрыть панель (Esc)', size: 12, cls: 'fx-anim-shelf-close', onClick: closeShelf })
-		);
-
-		const chips = h('div', { class: 'fx-anim-shelf-chips' });
-		for (const id of ANIM_LAYERS) {
-			const l = getLayerDef(id);
-			const b = h('button', { type: 'button', class: 'fx-anim-shelf-chip', 'data-tip': l.hint },
-				h('span', { class: 'ic-wrap', html: icon(l.icon || 'sparkle', 14) }),
-				h('span', {}, l.name)
-			);
-			b.addEventListener('click', () => {
-				const clip = engine.animAddClip(l.id);
-				selClip = clip;
-				selKey = null;
-				closeShelf();
-				app.toast(`Добавлен блок: ${l.name}`, 'info');
-				animSync();
-			});
-			chips.append(b);
-		}
-
-		shelf.replaceChildren(head, chips);
-		shelf.hidden = false;
-	}
-
-	const addClipBtn = button({
-		label: 'Эффект',
-		icon: 'plus',
-		variant: 'primary',
-		cls: 'btn-sm fx-anim-add-btn',
-		title: 'Добавить блок эффекта на дорожку',
-		onClick: (e) => {
-			e.stopPropagation();
-			openEffectsShelf();
-		}
-	});
-
-	const addCamKey = () => {
-		selSet.clear();
-		selKey = engine.animAddKey();
-		selClip = null;
-		animSync();
-		app.toast('Ракурс камеры записан на ' + engine.animT.toFixed(1) + ' с', 'info', 1600);
-	};
-	const camKeyBtn = button({
-		label: 'Ракурс',
-		icon: 'video-camera',
-		variant: 'secondary',
-		cls: 'btn-sm fx-anim-cam-btn',
-		title: 'Запомнить текущий ракурс камеры в момент времени, где стоит курсор (C). Повернули сцену, нажали, и камера будет возвращаться сюда',
-		onClick: (e) => {
-			e.stopPropagation();
-			addCamKey();
-		}
-	});
-	const quickWrap = h('div', { class: 'fx-anim-quick' }, addClipBtn, camKeyBtn);
-
-	const aLoop = iconButton({
-		icon: 'repeat',
-		title: 'Повторять по кругу',
-		cls: 'fx-anim-loop' + (st.anim.loop ? ' is-active' : ''),
-		onClick: () => {
-			st.anim.loop = !st.anim.loop;
-			save();
-			animSync();
-		}
-	});
-	const aDur = h('input', {
-		type: 'number',
-		class: 'num-in fx-anim-dur',
-		min: 1,
-		max: 120,
-		step: 1,
-		value: st.anim.dur || 8,
-		'aria-label': 'Длина анимации, секунд',
-		'data-tip': 'Длина анимации, секунд'
-	});
-	aDur.addEventListener('change', () => {
-		engine.animSetDuration(Number(aDur.value) || 8);
-		animSync();
-	});
-	const aDurBox = h('div', { class: 'fx-anim-dur-box' }, aDur, h('span', { class: 'fx-anim-dur-unit' }, 'с'));
-	const stepDur = (dir, big) => {
-		const v = Math.max(1, Math.min(120, Math.round((Number(aDur.value) || 8) + dir * (big ? 5 : 1))));
-		aDur.value = v;
-		fitDur();
-		engine.animSetDuration(v);
-		animSync();
-	};
-	const mkStep = (dir, name) => {
-		const b = h('button', { type: 'button', class: 'fx-anim-step', 'aria-label': dir > 0 ? 'Длиннее на секунду' : 'Короче на секунду', 'data-tip': (dir > 0 ? 'Длиннее' : 'Короче') + ' на 1 с (Shift: на 5 с, удержание повторяет)', html: icon(name, 11) });
-		let t1 = 0;
-		let t2 = 0;
-		const stop = () => {
-			clearTimeout(t1);
-			clearInterval(t2);
-		};
-		b.addEventListener('pointerdown', (e) => {
-			e.preventDefault();
-			stop();
-			stepDur(dir, e.shiftKey);
-			t1 = setTimeout(() => {
-				t2 = setInterval(() => stepDur(dir, e.shiftKey), 70);
-			}, 380);
-		});
-		for (const ev of ['pointerup', 'pointerleave', 'pointercancel', 'blur']) b.addEventListener(ev, stop);
-		return b;
-	};
-	aDurBox.append(h('span', { class: 'fx-anim-stepper' }, mkStep(1, 'caret-up'), mkStep(-1, 'caret-down')));
-	const fitDur = () => aDurBox.style.setProperty('--dur-w', Math.max(1, String(aDur.value || '').length) + 'ch');
-	aDur.addEventListener('input', fitDur);
-	fitDur();
-	const aRec = button({
-		label: 'Записать',
-		icon: 'record',
-		variant: 'secondary',
-		cls: 'btn-sm fx-anim-rec-btn',
-		title: 'Проиграет анимацию один раз и запишет MP4. Разрешение, качество и покадровая запись берутся из параметров записи (кнопка записи внизу)',
-		size: 14,
-		onClick: () => {
-			if (!engine.animRecord()) app.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
-		}
-	});
-	const aSnap = iconButton({
-		icon: 'magnet',
-		title: 'Магнит: блоки прилипают к курсору, краям других блоков и целым секундам (Alt при перетаскивании отключает)',
-		cls: 'fx-anim-snap' + (st.anim.snap !== false ? ' is-active' : ''),
-		onClick: () => {
-			st.anim.snap = st.anim.snap === false;
-			aSnap.classList.toggle('is-active', st.anim.snap !== false);
-			save();
-		}
-	});
-	function snapTime(t, widthPx, ignoreId, ev) {
-		if (st.anim.snap === false || (ev && ev.altKey)) return t;
-		const dur = st.anim.dur || 8;
-		const thr = (9 / Math.max(1, widthPx)) * dur;
-		const pts = [0, dur, engine.animT];
-		for (let i = 1; i < dur; i++) pts.push(i);
-		for (const c of st.anim.clips || []) if (c.id !== ignoreId) pts.push(c.start, c.start + c.dur);
-		if (st.anim.work) pts.push(st.anim.work.a, st.anim.work.b);
-		for (const k of st.anim.keys || []) pts.push(k.t);
-		let best = t;
-		let bd = thr;
-		for (const q of pts) {
-			const d = Math.abs(q - t);
-			if (d < bd) {
-				bd = d;
-				best = q;
-			}
-		}
-		return best;
-	}
-	const aClear = iconButton({
-		icon: 'trash',
-		title: 'Очистить таймлайн: блоки и ключи камеры',
-		cls: 'fx-anim-clear',
-		onClick: async () => {
-			const A = st.anim;
-			if (!(A.clips || []).length && !(A.keys || []).length) return;
-			const ok = await app.ui.choose({ title: 'Очистить таймлайн?', text: 'Удалятся все блоки эффектов, ключи камеры и рабочая область. Отменить можно через Ctrl+Z.', buttons: [{ label: 'Не очищать', value: false }, { label: 'Очистить', variant: 'primary', value: true }] });
-			if (!ok) return;
-			engine.animClear();
-			selectOnly(null);
-			animSync();
-		}
-	});
-	const aSettings = h('div', { class: 'fx-anim-settings' }, aSnap, aLoop, aDurBox, aClear, aRec);
-
-	const topBar = h('div', { class: 'fx-anim-topbar' }, aTransport, quickWrap, aSettings);
-
-	const stage = h('div', { class: 'fx-anim-stage' });
-
-	const rulerTitle = h('div', { class: 'fx-anim-track-label fx-anim-ruler-title' }, 'Время');
-	const rulerTicks = h('div', { class: 'fx-anim-ruler-ticks' });
-	const rulerNeedle = h('div', { class: 'fx-anim-playhead-needle' });
-	const rulerWork = h('div', { class: 'fx-anim-work', hidden: true });
-	const rulerBody = h('div', { class: 'fx-anim-ruler-body' }, rulerWork, rulerTicks, rulerNeedle);
-	const rulerRow = h('div', { class: 'fx-anim-ruler-row' }, rulerBody);
-
-	const camMenu = (x, y) =>
-		openCtx(x, y, [
-			{ label: 'Облёт вокруг', icon: 'arrows-clockwise', onClick: () => camPreset('orbit') },
-			{ label: 'Наезд', icon: 'arrows-in', onClick: () => camPreset('push') },
-			{ label: 'Отъезд', icon: 'arrows-out-simple', onClick: () => camPreset('pull') },
-			{ label: 'Подъём над сценой', icon: 'arrows-vertical', onClick: () => camPreset('rise') },
-			{ label: 'Дуга', icon: 'path', onClick: () => camPreset('arc') },
-			'-',
-			{ label: 'Удалить ключи камеры', icon: 'trash', danger: true, disabled: !(st.anim.keys || []).length, onClick: () => { st.anim.keys = []; selKey = null; engine.touch(); animSync(); } },
-		]);
-	const camPreset = (id) => {
-		engine.animCamPreset(id);
-		selKey = null;
-		app.toast({ orbit: 'Облёт вокруг сцены расставлен от текущего ракурса', push: 'Наезд расставлен от текущего ракурса', pull: 'Отъезд расставлен от текущего ракурса', rise: 'Подъём над сценой расставлен от текущего ракурса', arc: 'Дуга расставлена от текущего ракурса' }[id], 'info', 1800);
-		animSync();
-	};
-	const camPresetBtn = iconButton({ icon: 'magic-wand', title: 'Готовые движения камеры', size: 13, cls: 'fx-anim-cam-preset', onClick: (e) => { e.stopPropagation(); const r = screenRect(e.currentTarget); camMenu(r.left, r.bottom + 4); } });
-	const camTitle = h('div', { class: 'fx-anim-track-label fx-anim-cam-label' },
-		h('span', { class: 'ic-wrap', html: icon('video-camera', 14) }),
-		h('span', { class: 'fx-anim-lane-name' }, 'Камера'),
-		camPresetBtn
-	);
-	camTitle.addEventListener('contextmenu', (e) => {
-		e.preventDefault();
-		camMenu(e.clientX, e.clientY);
-	});
-	const camKeysWrap = h('div', { class: 'fx-anim-keys' });
-	const camLine = h('div', { class: 'fx-anim-cam-line' });
-	const camTrackBody = h('div', { class: 'fx-anim-lane-body fx-anim-cam-body' }, camLine, camKeysWrap);
-	const camLane = h('div', { class: 'fx-anim-lane fx-anim-cam-lane' }, camTrackBody);
-
-	const charArrow = h('span', { class: 'ic-wrap fx-anim-char-arrow', html: icon('caret-right', 12) });
-	const charSub = h('span', { class: 'fx-anim-char-sub' });
-	const charTitle = h('div', { class: 'fx-anim-track-label fx-anim-char-label', role: 'button', tabindex: '0', 'data-tip': 'Яркость показывает, как сильно движется модель. Нажмите, чтобы увидеть отдельные кости и настройки анимации', 'data-tip-pos': 'right' }, charArrow, h('span', { class: 'fx-anim-char-names' }, h('span', { class: 'fx-anim-lane-name' }, 'Анимация'), charSub));
-	const charCanvas = h('canvas', { class: 'fx-anim-char-canvas' });
-	const charBody = h('div', { class: 'fx-anim-lane-body fx-anim-char-body', 'data-tip': 'Яркая полоса: кости движутся. Тёмная: модель почти стоит. Тонкие линии: начало нового повтора клипа', 'data-tip-pos': 'top' }, charCanvas);
-	const charSet = createAnimSettings(app);
-	const charSetRow = h('div', { class: 'fx-anim-char-set' }, charSet.el);
-	charSetRow.hidden = true;
-	const charLane = h('div', { class: 'fx-anim-lane fx-anim-char-lane' }, charBody);
-	charLane.hidden = true;
-	charTitle.hidden = true;
-	const charSetSpacer = h('div', { class: 'fx-anim-char-spacer' });
-	charSetSpacer.hidden = true;
-	const syncCharHeads = () => {
-		charTitle.style.height = charLane.offsetHeight ? charLane.offsetHeight + 'px' : '';
-		charSetSpacer.hidden = charSetRow.hidden;
-		charSetSpacer.style.height = charSetRow.offsetHeight + 'px';
-	};
-	let charOpen = false;
-	function drawChar() {
-		const A = app.anim;
-		charLane.hidden = !A.has;
-		charTitle.hidden = !A.has;
-		if (!A.has) return;
-		const clip = A.clips[A.clipIndex];
-		if (!clip) return;
-		charSub.textContent = (clip.name || 'Клип') + ' · ' + clip.duration.toFixed(1) + ' с';
-		let act;
-		try {
-			act = clipActivity(clip);
-		} catch (e) {
-			act = null;
-		}
-		if (!act || !act.bones.length) act = { n: 2, total: new Float32Array([0.35, 0.35]), bones: [] };
-		const rows = charOpen ? act.bones.slice(0, 12).map((b) => [b.name, b.vals]) : [['', act.total]];
-		const rh = charOpen ? 15 : 22;
-		const dpr = Math.min(2, window.devicePixelRatio || 1);
-		const W = Math.max(200, Math.round((charBody.clientWidth || 600) * dpr));
-		charCanvas.width = W;
-		charCanvas.height = Math.round(rows.length * rh * dpr);
-		charCanvas.style.height = rows.length * rh + 'px';
-		const g = charCanvas.getContext('2d');
-		const acc = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#e58a45';
-		const durTotal = st.anim.dur || 8;
-		const period = Math.max(0.05, clip.duration / Math.max(0.1, A.speed || 1));
-		g.clearRect(0, 0, charCanvas.width, charCanvas.height);
-		rows.forEach(([name, vals], r) => {
-			const y0 = Math.round(r * rh * dpr), hh = Math.round((rh - 3) * dpr);
-			g.save();
-			g.beginPath();
-			g.roundRect(0, y0, W, hh, Math.min(6 * dpr, hh / 2));
-			g.clip();
-			g.globalAlpha = 0.07;
-			g.fillStyle = '#fff';
-			g.fillRect(0, y0, W, hh);
-			g.fillStyle = acc;
-			for (let x = 0; x < W; x += 2) {
-				const t = (x / W) * durTotal;
-				const ph = (t % period) / period;
-				const v = Math.pow(vals[Math.min(act.n - 1, Math.floor(ph * (act.n - 1)))], 0.75);
-				if (v < 0.04) continue;
-				g.globalAlpha = 0.18 + 0.82 * v;
-				const bh = hh * (0.35 + 0.65 * v);
-				g.fillRect(x, y0 + (hh - bh) / 2, 2.2, bh);
-			}
-			g.globalAlpha = 0.28;
-			g.fillStyle = '#fff';
-			for (let k = 1; k * period < durTotal; k++) g.fillRect(Math.round((k * period / durTotal) * W), y0, Math.max(1, dpr * 0.8), hh);
-			g.restore();
-			if (name) {
-				g.globalAlpha = 0.95;
-				g.fillStyle = '#fff';
-				g.font = `${Math.round(9.5 * dpr)}px sans-serif`;
-				g.textBaseline = 'middle';
-				g.shadowColor = 'rgba(0,0,0,0.85)';
-				g.shadowBlur = 3;
-				g.fillText(name, 7 * dpr, y0 + hh / 2);
-				g.shadowBlur = 0;
-			}
-		});
-		g.globalAlpha = 1;
-	}
-	charTitle.addEventListener('click', () => {
-		charOpen = !charOpen;
-		charArrow.innerHTML = icon(charOpen ? 'caret-down' : 'caret-right', 12);
-		charLane.classList.toggle('is-open', charOpen);
-		charSetRow.hidden = !charOpen;
-		drawChar();
-		syncCharHeads();
-		clampAnimH();
-	});
-	let charDrag = false;
-	const charSeek = (e) => {
-		const r = screenRect(charBody);
-		const dur = st.anim.dur || 8;
-		engine.animT = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * dur;
-		engine.animApply(engine.animT);
-		app.bus.emit('fxanim');
-	};
-	charBody.addEventListener('pointerdown', (e) => {
-		charDrag = true;
-		charBody.setPointerCapture(e.pointerId);
-		engine.animPause();
-		charSeek(e);
-	});
-	charBody.addEventListener('pointermove', (e) => charDrag && charSeek(e));
-	for (const ev of ['pointerup', 'pointercancel']) charBody.addEventListener(ev, () => (charDrag = false));
-	app.anim.onChange(drawChar);
-	new ResizeObserver(() => drawChar()).observe(charBody);
-	let lastCharDur = 0;
-
-	const fxLanesWrap = h('div', { class: 'fx-anim-fx-lanes' });
-
-	const emptyHint = h('div', { class: 'fx-anim-empty-hint' },
-		h('span', { class: 'fx-anim-empty-text' }, 'На таймлайне пока нет блоков. Перетащите эффект из списка слева сюда или нажмите «Эффект».'),
-		h('div', { class: 'fx-anim-empty-actions' },
-			button({ label: 'Добавить эффект', icon: 'plus', variant: 'primary', cls: 'btn-sm', onClick: (e) => { e.stopPropagation(); openEffectsShelf(); } })
-		)
-	);
-
-	const lanesScroll = h('div', { class: 'fx-anim-lanes-scroll' }, camLane, charLane, charSetRow, fxLanesWrap, emptyHint);
-	const playheadLine = h('div', { class: 'fx-anim-playhead-line' });
-	const headsFx = h('div', { class: 'fx-anim-fx-heads' });
-	const headsCol = h('div', { class: 'fx-anim-heads' }, rulerTitle, camTitle, charTitle, charSetSpacer, headsFx);
-	const inner = h('div', { class: 'fx-anim-inner' }, rulerRow, lanesScroll, playheadLine);
-	const scroller = h('div', { class: 'fx-anim-scroller' }, inner);
-	stage.append(headsCol, scroller);
-	scroller.addEventListener('scroll', () => scroller.classList.toggle('is-scrolled', scroller.scrollLeft > 2), { passive: true });
-	new ResizeObserver(() => syncCharHeads()).observe(charLane);
-	new ResizeObserver(() => syncCharHeads()).observe(charSetRow);
-	let rulerRaf = 0;
-	new ResizeObserver(() => {
-		cancelAnimationFrame(rulerRaf);
-		rulerRaf = requestAnimationFrame(() => renderRuler());
-	}).observe(rulerBody);
-	stage.addEventListener(
-		'wheel',
-		(e) => {
-			if (!(e.ctrlKey || e.metaKey)) return;
-			e.preventDefault();
-			const dur = st.anim.dur || 8;
-			const r = screenRect(scroller);
-			const viewW = scroller.clientWidth;
-			const x = Math.max(0, Math.min(viewW, toCss(e.clientX - r.left)));
-			const t = Math.max(0, Math.min(dur, ((scroller.scrollLeft + x) / (viewW * animZoom)) * dur));
-			setZoom(animZoom * Math.exp(-e.deltaY * 0.0022), { t, x });
+	let tabBefore = 'insp';
+	timeline = createTimeline({
+		app,
+		engine,
+		params,
+		shell: appEl,
+		onToggle: (on) => {
+			keyAnimBtn.classList.toggle('is-active', on);
+			if (on) tabBefore = curTab;
+			else animInsp.reset();
+			showFxTab(on ? 'anim' : curTab === 'anim' ? tabBefore : curTab);
 		},
-		{ passive: false }
-	);
-
-	const inspector = h('div', { class: 'fx-clip-panel is-shut', inert: true });
-	Object.defineProperty(inspector, 'hidden', {
-		get() {
-			return this.classList.contains('is-shut');
+		onSync: () => {
+			markAnimated();
+			if (curTab === 'anim') animInsp.render();
 		},
-		set(v) {
-			this.classList.toggle('is-shut', !!v);
-			this.inert = !!v;
+		onSelect: (any) => {
+			if (any) showFxTab('anim');
+			else if (curTab === 'anim') animInsp.render();
 		},
+		onOpenEffect: openEffect,
 	});
-
-	const body = h('div', { class: 'fx-anim-body' }, shelf, stage);
-	const animMain = h('div', { class: 'fx-anim-main' }, inspector, body);
-	animPanel.append(resizeHandle, topBar, animMain);
-	document.getElementById('viewport').append(animPanel);
-
-	function timeFromPointer(e, targetEl, cachedRect) {
-		const r = cachedRect || screenRect(targetEl);
-		const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
-		return frac * (st.anim.dur || 8);
-	}
-
-	function startMarquee(e) {
-		e.preventDefault();
-		engine.animPause();
-		const x0 = e.clientX, y0 = e.clientY;
-		const base = new Set(selSet);
-		const q = h('div', { class: 'fx-marquee' });
-		document.body.append(q);
-		const hit = (ev) => {
-			const l = Math.min(x0, ev.clientX), t = Math.min(y0, ev.clientY), r = Math.max(x0, ev.clientX), b = Math.max(y0, ev.clientY);
-			q.style.cssText = `left:${toCss(l)}px;top:${toCss(t)}px;width:${toCss(r - l)}px;height:${toCss(b - t)}px`;
-			selSet.clear();
-			base.forEach((id) => selSet.add(id));
-			for (const [id, el2] of blockEls) {
-				const br = screenRect(el2);
-				if (br.right >= l && br.left <= r && br.bottom >= t && br.top <= b) selSet.add(id);
-				el2.classList.toggle('is-sel', selSet.has(id));
-			}
-		};
-		const mv = (ev) => hit(ev);
-		const up = () => {
-			window.removeEventListener('pointermove', mv);
-			window.removeEventListener('pointerup', up);
-			window.removeEventListener('pointercancel', up);
-			q.remove();
-			selClip = selList().slice(-1)[0] || null;
-			selKey = null;
-			animSync();
-		};
-		window.addEventListener('pointermove', mv);
-		window.addEventListener('pointerup', up);
-		window.addEventListener('pointercancel', up);
-	}
-
-	function bindScrubbing(el) {
-		el.addEventListener('contextmenu', (e) => {
-			if (e.target.closest('.fx-anim-block, .fx-anim-key')) return;
-			e.preventDefault();
-			const t = timeFromPointer(e, el);
-			if (el === rulerBody) rulerMenu(t, e.clientX, e.clientY);
-			else if (el.classList.contains('fx-anim-fx-body')) laneMenu(t, e.clientX, e.clientY);
-		});
-		el.addEventListener('pointerdown', (e) => {
-			if (e.target.closest('.fx-anim-key, .fx-anim-block, .fx-anim-work-h, button, input')) return;
-			if (e.button === 2) return;
-			if (e.shiftKey && el.classList.contains('fx-anim-fx-body')) {
-				startMarquee(e);
-				return;
-			}
-			e.preventDefault();
-			engine.animPause();
-			isScrubbing = true;
-			el.setPointerCapture(e.pointerId);
-			const rect = screenRect(el);
-			engine.animSeek(timeFromPointer(e, el, rect));
-			const onMove = (ev) => {
-				if (isScrubbing) engine.animSeek(timeFromPointer(ev, el, rect));
-			};
-			const onUp = () => {
-				isScrubbing = false;
-				el.removeEventListener('pointermove', onMove);
-				el.removeEventListener('pointerup', onUp);
-				el.removeEventListener('pointercancel', onUp);
-				animSync();
-			};
-			el.addEventListener('pointermove', onMove);
-			el.addEventListener('pointerup', onUp);
-			el.addEventListener('pointercancel', onUp);
-		});
-	}
-
-	bindScrubbing(rulerBody);
-	bindScrubbing(camTrackBody);
-
-	let animCloseT = 0;
-	toggleAnim = function (on = animPanel.hidden || animPanel.classList.contains('is-out')) {
-		on = !!on;
-		clearTimeout(animCloseT);
-		if (on) {
-			animPanel.classList.remove('is-out');
-			animPanel.hidden = false;
-		} else if (!animPanel.hidden && !animPanel.classList.contains('is-out')) {
-			if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) animPanel.hidden = true;
-			else {
-				animPanel.classList.add('is-out');
-				animCloseT = setTimeout(() => {
-					animPanel.hidden = true;
-					animPanel.classList.remove('is-out');
-				}, 540);
-			}
-		}
-		engine.timelineOpen = !!on;
-		if (!on) {
-			inspector.hidden = true;
-			inspRefs = null;
-			inspSig = null;
-			placeInspector();
-			engine.animCamRelease();
-		}
-		keyAnimBtn.classList.toggle('is-active', on);
-		animQuickBtn.classList.toggle('is-active', on);
-		appEl.classList.toggle('fx-anim-active', on);
-		if (!on) {
-			engine.animPause();
-			closeShelf();
-		} else {
-			if (!st.anim.keys?.length && !st.anim.clips?.length) {
-				selKey = engine.animAddKey(0);
-			}
-			animSync();
-		}
-	};
-
-	{
-		const MIME = 'application/x-fx-layer';
+	for (const c of cards) if (TIMELINE_LAYERS.includes(c.def.id)) timeline.draggable(c.card, c.def.id, c.def.name);
+	function markAnimated() {
+		const on = timeline.isOpen();
 		for (const c of cards) {
-			if (!ANIM_LAYERS.includes(c.def.id)) continue;
-			c.card.draggable = true;
-			c.card.addEventListener('dragstart', (e) => {
-				e.dataTransfer.setData(MIME, c.def.id);
-				e.dataTransfer.setData('text/plain', c.def.name);
-				e.dataTransfer.effectAllowed = 'copy';
-				appEl.classList.add('is-fx-dragging');
-			});
-			c.card.addEventListener('dragend', () => appEl.classList.remove('is-fx-dragging'));
-		}
-		const vp = document.getElementById('viewport');
-		const has = (e) => Array.from(e.dataTransfer?.types || []).includes(MIME);
-		vp.addEventListener('dragover', (e) => {
-			if (!has(e)) return;
-			e.preventDefault();
-			e.dataTransfer.dropEffect = 'copy';
-			animPanel.classList.toggle('is-drop', !animPanel.hidden && !!e.target.closest('.fx-anim'));
-		});
-		vp.addEventListener('dragleave', (e) => {
-			if (!e.relatedTarget || !vp.contains(e.relatedTarget)) animPanel.classList.remove('is-drop');
-		});
-		vp.addEventListener('drop', (e) => {
-			if (!has(e)) return;
-			e.preventDefault();
-			animPanel.classList.remove('is-drop');
-			appEl.classList.remove('is-fx-dragging');
-			const id = e.dataTransfer.getData(MIME);
-			if (!ANIM_LAYERS.includes(id)) return;
-			const wasHidden = animPanel.hidden;
-			let start;
-			if (!wasHidden && e.target.closest('.fx-anim')) {
-				const r = screenRect(rulerBody);
-				if (r.width > 0) start = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (st.anim.dur || 8) - 0.5;
-			}
-			if (wasHidden) toggleAnim(true);
-			const c = engine.animAddClip(id, start == null ? {} : { start: Math.max(0, start) });
-			selClip = c;
-			selKey = null;
-			animSync();
-			app.toast(`Блок «${getLayerDef(id).name}» добавлен на таймлайн`, 'info');
-		});
-	}
-
-	document.getElementById('viewport').addEventListener('pointerdown', (e) => {
-		if (engine.animPlaying && !engine.animRec && !e.target.closest('.fx-anim, .fx-bar, .popover')) {
-			engine.animPause();
-		}
-	}, true);
-
-	const jumpTo = (dir) => {
-		const A = st.anim;
-		const pts = [0, A.dur];
-		for (const c of A.clips || []) pts.push(c.start, c.start + c.dur);
-		const cur = engine.animT;
-		const cand = pts.filter((t) => (dir > 0 ? t > cur + 0.02 : t < cur - 0.02)).sort((a, b) => (dir > 0 ? a - b : b - a));
-		if (cand.length) {
-			engine.animPause();
-			engine.animSeek(cand[0]);
-			animSync();
-		}
-	};
-	const timelineShown = () => !animPanel.hidden && !animPanel.classList.contains('is-out');
-	function timelineKeys(e) {
-		const mod = e.ctrlKey || e.metaKey;
-		if (mod && e.code === 'KeyA') {
-			e.preventDefault();
-			const all = st.anim.clips || [];
-			selSet.clear();
-			all.forEach((c) => selSet.add(c.id));
-			selClip = all[all.length - 1] || null;
-			animSync();
-			return true;
-		}
-		if (mod && e.code === 'KeyC' && selSet.size) {
-			e.preventDefault();
-			copyClips();
-			return true;
-		}
-		if (mod && e.code === 'KeyV' && clipboard.length) {
-			e.preventDefault();
-			pasteClips(engine.animT);
-			return true;
-		}
-		if (mod && e.code === 'KeyD' && selSet.size) {
-			e.preventDefault();
-			dupClips();
-			return true;
-		}
-		if (e.code === 'Delete' || e.code === 'Backspace') {
-			if (!selSet.size && !selKey) return false;
-			e.preventDefault();
-			if (selSet.size) delClips();
-			else {
-				engine.animRemoveKey(selKey);
-				selKey = null;
-				animSync();
-			}
-			return true;
-		}
-		if (e.altKey && (e.code === 'ArrowLeft' || e.code === 'ArrowRight') && selSet.size) {
-			e.preventDefault();
-			const d = e.code === 'ArrowLeft' ? -0.1 : 0.1;
-			for (const c of selList()) if (!laneSt(c.layerId).lock) engine.animUpdateClip(c.id, { start: c.start + d });
-			animSync();
-			return true;
-		}
-		if (mod || e.altKey) return false;
-		if (e.code === 'KeyI' || e.code === 'KeyO') {
-			e.preventDefault();
-			const A = st.anim;
-			const t = engine.animT;
-			const w = A.work;
-			if (e.code === 'KeyI') engine.animSetWork(t, w && w.b > t + 0.2 ? w.b : A.dur);
-			else engine.animSetWork(w && w.a < t - 0.2 ? w.a : 0, t);
-			animSync();
-			return true;
-		}
-		if (e.code === 'KeyX' && st.anim.work) {
-			e.preventDefault();
-			engine.animSetWork(null);
-			animSync();
-			return true;
-		}
-		if (e.code === 'Comma' || e.code === 'Period') {
-			e.preventDefault();
-			jumpTo(e.code === 'Period' ? 1 : -1);
-			return true;
-		}
-		if (e.code === 'KeyC') {
-			e.preventDefault();
-			addCamKey();
-			return true;
-		}
-		if (e.code === 'KeyS') {
-			e.preventDefault();
-			splitSelected();
-			return true;
-		}
-		if (e.code === 'Home' || e.code === 'End') {
-			e.preventDefault();
-			engine.animPause();
-			engine.animSeek(e.code === 'Home' ? 0 : st.anim.dur || 8);
-			return true;
-		}
-		if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
-			e.preventDefault();
-			engine.animPause();
-			const step = e.shiftKey ? 1 : 0.1;
-			engine.animSeek(engine.animT + (e.code === 'ArrowLeft' ? -step : step));
-			return true;
-		}
-		return false;
-	}
-
-	const isInputTarget = (t) => t && (t.closest ? !!t.closest('input, textarea, select, .custom-select-wrap, .custom-select-pop, .select') : false);
-	window.addEventListener(
-		'keydown',
-		(e) => {
-			if (!timelineShown() || app.ui.workspace !== 'fx' || app.ui.dialog.open || isInputTarget(e.target)) return;
-			if (timelineKeys(e)) e.stopImmediatePropagation();
-		},
-		true
-	);
-
-	function splitSelected() {
-		if (!selClip) {
-			app.toast('Выберите блок на дорожке, потом поставьте курсор времени там, где резать', 'info');
-			return;
-		}
-		const part = engine.animSplitClip(selClip.id, engine.animT);
-		if (!part) {
-			app.toast('Курсор времени должен стоять внутри выбранного блока', 'info');
-			return;
-		}
-		selClip = part;
-		animSync();
-	}
-
-	let closeCtx = null;
-	function openCtx(x, y, items) {
-		closeCtx?.();
-		const m = h('div', { class: 'fx-ctx popover' });
-		for (const it of items) {
-			if (it === '-') {
-				m.append(h('div', { class: 'fx-ctx-sep' }));
-				continue;
-			}
-			const b = h('button', { type: 'button', class: 'fx-ctx-item' + (it.danger ? ' is-danger' : ''), disabled: it.disabled ? true : undefined }, h('span', { class: 'ic-wrap', html: it.icon ? icon(it.icon, 14) : '' }), h('span', {}, it.label), it.key ? h('kbd', { class: 'tip-key' }, it.key) : null);
-			b.addEventListener('click', () => {
-				closeCtx?.();
-				it.onClick && it.onClick();
-			});
-			m.append(b);
-		}
-		document.body.append(m);
-		const z = uiZoom();
-		const w = m.offsetWidth, hh = m.offsetHeight;
-		m.style.left = Math.max(8, Math.min(window.innerWidth / z - w - 8, x / z)) + 'px';
-		m.style.top = Math.max(8, Math.min(window.innerHeight / z - hh - 8, y / z)) + 'px';
-		const outside = (e) => !m.contains(e.target) && close();
-		const esc = (e) => {
-			if (e.code !== 'Escape') return;
-			e.preventDefault();
-			e.stopImmediatePropagation();
-			close();
-		};
-		const close = () => {
-			m.remove();
-			document.removeEventListener('pointerdown', outside, true);
-			window.removeEventListener('keydown', esc, true);
-			if (closeCtx === close) closeCtx = null;
-		};
-		closeCtx = close;
-		document.addEventListener('pointerdown', outside, true);
-		window.addEventListener('keydown', esc, true);
-	}
-	const setClipsOff = (list, off) => {
-		for (const c of list) engine.animUpdateClip(c.id, { off });
-		animSync();
-	};
-	const clipMenu = (clip, x, y) => {
-		if (!selSet.has(clip.id)) selectOnly(clip);
-		const many = selList().length > 1;
-		const lst = selList();
-		const allOff = lst.every((c) => c.off);
-		animSync();
-		openCtx(x, y, [
-			{ label: many ? 'Копировать выбранные' : 'Копировать', icon: 'copy', key: 'Ctrl+C', onClick: () => copyClips() },
-			{ label: many ? 'Дублировать выбранные' : 'Дублировать', icon: 'copy', key: 'Ctrl+D', onClick: () => dupClips() },
-			{ label: 'Разрезать по курсору', icon: 'scissors', key: 'S', disabled: many, onClick: () => splitSelected() },
-			'-',
-			{ label: allOff ? 'Включить блок' : 'Выключить блок', icon: allOff ? 'eye' : 'eye-slash', onClick: () => setClipsOff(lst, !allOff) },
-			'-',
-			{ label: many ? 'Удалить выбранные' : 'Удалить', icon: 'trash', danger: true, key: 'Del', onClick: () => delClips() },
-		]);
-	};
-	const rulerMenu = (t, x, y) =>
-		openCtx(x, y, [
-			{ label: 'Начало области здесь', icon: 'selection', key: 'I', onClick: () => { const w = st.anim.work; engine.animSetWork(t, w && w.b > t + 0.2 ? w.b : st.anim.dur); animSync(); } },
-			{ label: 'Конец области здесь', icon: 'selection', key: 'O', onClick: () => { const w = st.anim.work; engine.animSetWork(w && w.a < t - 0.2 ? w.a : 0, t); animSync(); } },
-			{ label: 'Снять рабочую область', icon: 'x', key: 'X', disabled: !st.anim.work, onClick: () => { engine.animSetWork(null); animSync(); } },
-		]);
-	const laneMenu = (t, x, y) =>
-		openCtx(x, y, [
-			{ label: 'Вставить сюда', icon: 'copy', key: 'Ctrl+V', disabled: !clipboard.length, onClick: () => { pasteClips(t); } },
-			{ label: 'Курсор сюда', icon: 'cursor', onClick: () => { engine.animPause(); engine.animSeek(t); animSync(); } },
-		]);
-
-	function copyClips() {
-		clipboard = selList().map((c) => ({ ...c }));
-		if (clipboard.length) app.toast(clipboard.length > 1 ? `Скопировано блоков: ${clipboard.length}` : 'Блок скопирован', 'info', 1400);
-	}
-	function pasteClips(t) {
-		if (!clipboard.length) return;
-		const made = engine.animPasteClips(clipboard, t ?? engine.animT);
-		selSet.clear();
-		made.forEach((c) => selSet.add(c.id));
-		selClip = made[made.length - 1] || null;
-		animSync();
-	}
-	function dupClips() {
-		const made = selList().map((c, i) => engine.animDuplicateClip(c.id, i > 0)).filter(Boolean);
-		if (!made.length) return;
-		selSet.clear();
-		made.forEach((c) => selSet.add(c.id));
-		selClip = made[made.length - 1];
-		animSync();
-	}
-	function delClips() {
-		const lst = selList().filter((c) => !laneSt(c.layerId).lock);
-		if (!lst.length) return;
-		lst.forEach((c) => engine.animRemoveClip(c.id));
-		selectOnly(null);
-		animSync();
-	}
-
-	let inspSig = '';
-	let inspFor = null;
-	let inspRefs = null;
-	const clipTitle = h('span', { class: 'fxf-title' }, 'Блок эффекта');
-	const clipIcon = h('span', { class: 'fx-clip-ic' });
-	const clipSideBtn = iconButton({ icon: 'arrows-left-right', title: 'Перенести панель на другую сторону таймлайна', cls: 'fx-clip-side', onClick: () => setClipSide(clipSide === 'left' ? 'right' : 'left') });
-	const clipBody = h('div', { class: 'fx-clip-body' });
-	const clipActs = h('div', { class: 'fx-clip-acts' });
-	const clipBar = h('div', { class: 'fxf-bar', 'data-tip': 'Потяните влево или вправо, чтобы перенести панель', 'data-tip-pos': 'top' }, clipIcon, clipTitle, clipActs, clipSideBtn);
-	inspector.append(clipBar, clipBody);
-	function renderInspector() {
-		const many = selSet.size > 1;
-		const target = many ? null : selClip || selKey;
-		const sig = many ? 'm:' + selList().map((c) => c.id + (c.off ? '-' : '+')).join(',') : selClip ? 'c:' + (selClip.off ? '-' : '+') : selKey ? 'k' : '';
-		if (sig === inspSig && target === inspFor && (inspRefs || !sig)) {
-			if (inspRefs?.update) inspRefs.update();
-			return;
-		}
-		inspSig = sig;
-		inspFor = target;
-		inspRefs = null;
-		buildInspector();
-		placeInspector();
-	}
-	const CLIP_SIDE_KEY = 'objglb.fx.clip.side';
-	const CLIP_W_KEY = 'objglb.fx.clip.w';
-	let clipSide = 'left';
-	let clipW = 300;
-	try {
-		clipSide = localStorage.getItem(CLIP_SIDE_KEY) === 'right' ? 'right' : 'left';
-		const w = Number(localStorage.getItem(CLIP_W_KEY));
-		if (w >= 240 && w <= 440) clipW = w;
-	} catch (_) {}
-	let growRaf = 0;
-	function placeInspector() {
-		animPanel.classList.toggle('insp-right', clipSide === 'right');
-		animPanel.style.setProperty('--fx-clip-w', clipW + 'px');
-		const open = !inspector.hidden;
-		appEl.classList.toggle('fx-clip-open', open);
-		cancelAnimationFrame(growRaf);
-		growRaf = requestAnimationFrame(() => growForInspector(open && !animPanel.hidden));
-	}
-	function setClipSide(side) {
-		if (side === clipSide) return;
-		clipSide = side;
-		try {
-			localStorage.setItem(CLIP_SIDE_KEY, side);
-		} catch (_) {}
-		inspector.classList.add('is-moving');
-		placeInspector();
-		requestAnimationFrame(() => requestAnimationFrame(() => inspector.classList.remove('is-moving')));
-	}
-	clipBar.addEventListener('pointerdown', (e) => {
-		if (e.button !== 0 || e.target.closest('button, input')) return;
-		e.preventDefault();
-		clipBar.setPointerCapture(e.pointerId);
-		const x0 = e.clientX;
-		let moved = false;
-		const target = (ev) => {
-			const r = screenRect(animMain);
-			return ev.clientX < r.left + r.width / 2 ? 'left' : 'right';
-		};
-		const mv = (ev) => {
-			if (!moved && Math.abs(ev.clientX - x0) < 6) return;
-			moved = true;
-			animPanel.classList.add('is-insp-drag');
-			const t = target(ev);
-			animPanel.classList.toggle('drop-left', t === 'left' && t !== clipSide);
-			animPanel.classList.toggle('drop-right', t === 'right' && t !== clipSide);
-		};
-		const up = (ev) => {
-			clipBar.removeEventListener('pointermove', mv);
-			clipBar.removeEventListener('pointerup', up);
-			clipBar.removeEventListener('pointercancel', up);
-			animPanel.classList.remove('is-insp-drag', 'drop-left', 'drop-right');
-			if (moved && ev.type === 'pointerup') setClipSide(target(ev));
-		};
-		clipBar.addEventListener('pointermove', mv);
-		clipBar.addEventListener('pointerup', up);
-		clipBar.addEventListener('pointercancel', up);
-	});
-	const clipWRes = h('div', { class: 'fx-clip-wres', title: 'Потяните, чтобы изменить ширину (двойной клик вернёт обычную)' });
-	inspector.append(clipWRes);
-	clipWRes.addEventListener('pointerdown', (e) => {
-		e.preventDefault();
-		clipWRes.setPointerCapture(e.pointerId);
-		const x0 = e.clientX;
-		const w0 = clipW;
-		const z = uiZoom();
-		inspector.classList.add('is-resizing');
-		const mv = (ev) => {
-			const dx = (ev.clientX - x0) / z;
-			clipW = Math.round(Math.max(240, Math.min(440, w0 + (clipSide === 'left' ? dx : -dx))));
-			placeInspector();
-		};
-		const up = () => {
-			clipWRes.removeEventListener('pointermove', mv);
-			clipWRes.removeEventListener('pointerup', up);
-			clipWRes.removeEventListener('pointercancel', up);
-			inspector.classList.remove('is-resizing');
-			try {
-				localStorage.setItem(CLIP_W_KEY, String(clipW));
-			} catch (_) {}
-		};
-		clipWRes.addEventListener('pointermove', mv);
-		clipWRes.addEventListener('pointerup', up);
-		clipWRes.addEventListener('pointercancel', up);
-	});
-	clipWRes.addEventListener('dblclick', () => {
-		clipW = 300;
-		try {
-			localStorage.removeItem(CLIP_W_KEY);
-		} catch (_) {}
-		placeInspector();
-	});
-	placeInspector();
-	function buildInspector() {
-		clipBody.textContent = '';
-		clipActs.textContent = '';
-		if (animPanel.hidden || animPanel.classList.contains('is-out')) {
-			inspector.hidden = true;
-			return;
-		}
-		const mkSlider = (label, min, max, step, value, fmt, onInput) => {
-			const inp = h('input', { type: 'range', class: 'range fx-anim-insp-range', min, max, step, value });
-			const val = h('span', { class: 'fx-anim-insp-val' }, fmt(value));
-			const fill = () => inp.style.setProperty('--p', (((Number(inp.value) - Number(inp.min)) / Math.max(1e-6, Number(inp.max) - Number(inp.min))) * 100).toFixed(1) + '%');
-			fill();
-			inp.addEventListener('input', () => {
-				val.textContent = fmt(Number(inp.value));
-				fill();
-				onInput(Number(inp.value));
-			});
-			return {
-				row: h('label', { class: 'fx-anim-insp-slider' }, h('span', { class: 'fx-anim-insp-lab' }, label), inp, val),
-				set: (v, mx) => {
-					if (mx !== undefined) inp.max = mx;
-					if (document.activeElement !== inp) inp.value = v;
-					val.textContent = fmt(Number(inp.value));
-					fill();
-				},
-			};
-		};
-		if (selSet.size > 1) {
-			const lst = selList();
-			const allOff = lst.every((c) => c.off);
-			inspector.hidden = false;
-			clipTitle.textContent = `Выбрано блоков: ${lst.length}`;
-			clipIcon.innerHTML = icon('stack', 14);
-			inspRefs = {};
-			clipBody.append(h('p', { class: 'fx-clip-note' }, 'Тяните любой из них, и сдвинется весь выбор.'));
-			clipActs.append(
-				iconButton({ icon: 'copy', title: 'Дублировать выбранные (Ctrl+D)', onClick: () => dupClips() }),
-				iconButton({ icon: allOff ? 'eye' : 'eye-slash', title: allOff ? 'Включить выбранные блоки' : 'Выключить выбранные блоки', onClick: () => setClipsOff(lst, !allOff) }),
-				iconButton({ icon: 'trash', title: 'Удалить выбранные (Delete)', cls: 'is-danger', onClick: () => delClips() }),
-				iconButton({ icon: 'x', title: 'Снять выбор', onClick: () => { selectOnly(null); animSync(); } })
-			);
-			return;
-		}
-		clipIcon.innerHTML = '';
-		if (selClip && selClip.layerId === 'morph') {
-			buildMorphInspector(selClip, mkSlider);
-			return;
-		}
-		if (selClip) {
-			const c = selClip;
-			const layerDef = getLayerDef(c.layerId);
-			inspector.hidden = false;
-			clipTitle.textContent = layerDef.name;
-			clipIcon.innerHTML = icon(layerDef.icon || 'sparkle', 14);
-
-			const secFmt = (v) => v.toFixed(2) + ' с';
-			const sFadeIn = mkSlider('Нарастание', 0, c.dur, 0.05, c.fadeIn, secFmt, (v) => engine.animUpdateClip(c.id, { fadeIn: v }));
-			const sFadeOut = mkSlider('Затухание', 0, c.dur, 0.05, c.fadeOut, secFmt, (v) => engine.animUpdateClip(c.id, { fadeOut: v }));
-			const sAmt = mkSlider('Сила', 0.05, 2, 0.05, c.amount, (v) => v.toFixed(2), (v) => engine.animUpdateClip(c.id, { amount: v }));
-			const sRep = mkSlider('Пульсации', 1, 12, 1, c.repeat || 1, (v) => '×' + v, (v) => engine.animUpdateClip(c.id, { repeat: v }));
-			sRep.row.dataset.tip = 'Сколько раз блок повторяет свою форму подряд: пульсация вместо одного плавного хода';
-			sFadeIn.row.dataset.tip = 'Сколько секунд сила эффекта растёт от нуля до полной';
-			sFadeOut.row.dataset.tip = 'Сколько секунд сила эффекта спадает до нуля в конце блока';
-			sAmt.row.dataset.tip = '1.00: как в настройках эффекта. Больше: сильнее, меньше: слабее';
-			const graphSvg = () => {
-				let d = '';
-				for (let i = 0; i <= 40; i++) {
-					const tt = c.start + (c.dur * Math.min(0.9999, i / 40));
-					const v = engine._clipEnv(c, tt);
-					d += (i ? 'L' : 'M') + ((i / 40) * 100).toFixed(1) + ' ' + (46 - Math.min(1, v) * 40).toFixed(1) + ' ';
-				}
-				return `<svg viewBox="0 0 100 50" preserveAspectRatio="none"><path class="fill" d="${d}L100 46 L0 46 Z" /><path class="line" d="${d}" /></svg>`;
-			};
-			const graph = h('div', { class: 'fx-clip-graph', html: graphSvg(), 'data-tip': 'Как сила эффекта меняется по ходу блока' });
-			let graphSig = '';
-			inspRefs = {
-				update: () => {
-					sFadeIn.set(c.fadeIn, c.dur);
-					sFadeOut.set(c.fadeOut, c.dur);
-					sAmt.set(c.amount);
-					sRep.set(c.repeat || 1);
-					const sg = `${c.dur}|${c.fadeIn}|${c.fadeOut}|${c.shape}|${c.ease}|${c.repeat}|${c.rev}`;
-					if (sg !== graphSig) {
-						graphSig = sg;
-						graph.innerHTML = graphSvg();
-					}
-				},
-			};
-
-			const miniPath = (spec) => {
-				const clipM = { start: 0, dur: 1, fadeIn: 0, fadeOut: 0, shape: 'plateau', ease: 'smooth', ...spec };
-				let d = '';
-				for (let i = 0; i <= 36; i++) {
-					const v = engine._clipEnv(clipM, Math.min(0.9999, i / 36));
-					d += (i ? 'L' : 'M') + (2 + (i / 36) * 36).toFixed(1) + ' ' + (19 - Math.min(1, v) * 15).toFixed(1) + ' ';
-				}
-				return `<svg viewBox="0 0 40 22" width="40" height="22"><path class="mf" d="${d}L38 19 L2 19 Z"/><path class="ml" d="${d}"/></svg>`;
-			};
-			const SPEC = {
-				plateau: { shape: 'plateau' },
-				ramp: { shape: 'ramp' },
-				fall: { shape: 'fall' },
-				peak: { shape: 'peak' },
-				smooth: { fadeIn: 0.5, fadeOut: 0.5, ease: 'smooth' },
-				linear: { fadeIn: 0.5, fadeOut: 0.5, ease: 'linear' },
-				sharp: { fadeIn: 0.5, fadeOut: 0.5, ease: 'sharp' },
-			};
-			const mkSeg = (label, opts, cur, onPick) => {
-				const wrap = h('div', { class: 'fx-anim-insp-seg is-icons' });
-				const btns = opts.map(([v, name, tip]) => {
-					const b = h('button', { type: 'button', class: 'fx-anim-insp-segbtn' + (cur === v ? ' is-on' : ''), 'data-tip': tip, 'aria-label': tip, html: miniPath(SPEC[v]) + `<span>${name}</span>` });
-					b.addEventListener('click', () => {
-						onPick(v);
-						btns.forEach(([vv, bb]) => bb.classList.toggle('is-on', vv === v));
-					});
-					wrap.append(b);
-					return [v, b];
-				});
-				return h('div', { class: 'fx-clip-group' }, h('span', { class: 'fx-anim-insp-lab' }, label), wrap);
-			};
-			const shapeRow = mkSeg('Профиль', [['plateau', 'Ровная', 'Сила держится на одном уровне весь блок'], ['ramp', 'Растёт', 'Сила растёт от нуля к концу блока'], ['fall', 'Спадает', 'Сила падает от максимума к концу блока'], ['peak', 'Пик', 'Сила растёт к середине блока и падает']], c.shape || 'plateau', (v) => engine.animUpdateClip(c.id, { shape: v }));
-			const easeRow = mkSeg('Кривая', [['smooth', 'Плавно', 'Мягкий вход и выход'], ['linear', 'Ровно', 'Линейное нарастание и спад'], ['sharp', 'Резко', 'Быстрый вход, резкий спад']], c.ease || 'smooth', (v) => engine.animUpdateClip(c.id, { ease: v }));
-			const revSw = switchRow('Задом наперёд', { value: !!c.rev, onChange: (v) => { engine.animUpdateClip(c.id, { rev: v }); } });
-			const openFx = button({ label: 'Настройки эффекта', icon: 'gear-six', variant: 'secondary', cls: 'btn-sm fx-clip-open-fx', title: 'Открыть параметры этого эффекта в правой панели', onClick: () => { select_(c.layerId); sync(); } });
-			clipActs.append(
-				iconButton({ icon: 'scissors', title: 'Разрезать блок по курсору времени (S)', onClick: () => splitSelected() }),
-				iconButton({ icon: 'copy', title: 'Дублировать блок (Ctrl+D)', onClick: () => { const cloned = engine.animDuplicateClip(c.id); if (cloned) selectOnly(cloned); animSync(); } }),
-				iconButton({ icon: c.off ? 'eye' : 'eye-slash', title: c.off ? 'Включить блок' : 'Выключить блок: он останется на дорожке, но не работает', onClick: () => { engine.animUpdateClip(c.id, { off: !c.off }); animSync(); } }),
-				iconButton({ icon: 'trash', title: 'Удалить блок (Delete)', cls: 'is-danger', onClick: () => { engine.animRemoveClip(c.id); selectOnly(null); animSync(); } }),
-				iconButton({ icon: 'x', title: 'Снять выбор (Esc)', onClick: () => { selectOnly(null); animSync(); } })
-			);
-			clipBody.append(graph, sAmt.row, sFadeIn.row, sFadeOut.row, sRep.row, shapeRow, easeRow, revSw.el, openFx);
-		} else if (selKey) {
-			buildKeyInspector(selKey, mkSlider);
-		} else {
-			inspector.hidden = true;
+			const { id } = c.def;
+			const blocks = on && engine.animClips.some((clip) => clip.layerId === id);
+			c.card.classList.toggle('has-blocks', blocks);
+			c.card.classList.toggle('is-animated', on && engine.animLayerUsed(id));
+			c.amountRow.hidden = blocks;
+			c.amountNote.hidden = !blocks;
 		}
 	}
-
-	function timeField(value, max, onSet) {
-		const inp = h('input', { type: 'number', class: 'num-in', min: 0, max, step: 0.1, value: Math.round(value * 100) / 100 });
-		inp.addEventListener('change', () => onSet(Math.max(0, Math.min(max, Number(inp.value) || 0))));
-		return { el: h('label', { class: 'fx-anim-insp-field' }, h('span', { class: 'fx-anim-insp-lab' }, 'Время'), inp, h('span', { class: 'fx-anim-insp-unit' }, 'с')), set: (v) => document.activeElement !== inp && (inp.value = Math.round(v * 100) / 100) };
-	}
-
-	const PASS_ICONS = {
-		smooth: 'M2 18 C 12 18, 14 4, 20 4 S 30 4, 38 2',
-		stop: 'M2 18 C 12 18, 14 6, 20 6 C 26 6, 28 6, 38 2',
-		linear: 'M2 18 L20 6 L38 2',
-		hold: 'M2 18 L20 18 L20 4 L38 4',
-	};
-	const passIcon = (k) => `<svg viewBox="0 0 40 22" width="40" height="22"><path class="ml" d="${PASS_ICONS[k]}"/><circle cx="20" cy="${k === 'hold' ? 4 : k === 'linear' ? 6 : k === 'stop' ? 6 : 4}" r="2.2" class="mk"/></svg>`;
-	const rampIcon = (ease) => {
-		let d = '';
-		for (let i = 0; i <= 30; i++) {
-			const u = i / 30;
-			const v = ease === 'linear' ? u : ease === 'sharp' ? Math.pow(u, 0.35) : u * u * (3 - 2 * u);
-			d += (i ? 'L' : 'M') + (2 + u * 36).toFixed(1) + ' ' + (19 - v * 15).toFixed(1) + ' ';
-		}
-		return `<svg viewBox="0 0 40 22" width="40" height="22"><path class="mf" d="${d}L38 19 L2 19 Z"/><path class="ml" d="${d}"/></svg>`;
-	};
-	function iconSeg(label, opts, cur, onPick) {
-		const wrap = h('div', { class: 'fx-anim-insp-seg is-icons' });
-		const btns = opts.map(([v, name, tip, art]) => {
-			const b = h('button', { type: 'button', class: 'fx-anim-insp-segbtn' + (cur === v ? ' is-on' : ''), 'data-tip': tip, 'aria-label': tip, html: art + `<span>${name}</span>` });
-			b.addEventListener('click', () => {
-				onPick(v);
-				btns.forEach(([vv, bb]) => bb.classList.toggle('is-on', vv === v));
-			});
-			wrap.append(b);
-			return [v, b];
-		});
-		return h('div', { class: 'fx-clip-group' }, h('span', { class: 'fx-anim-insp-lab' }, label), wrap);
-	}
-
-	function buildMorphInspector(c, mkSlider) {
-		inspector.hidden = false;
-		clipTitle.textContent = 'Морфинг';
-		clipIcon.innerHTML = icon('shapes', 14);
-		const forms = engine.animMorphForms();
-		const chain = engine._morphChain(st.anim.clips || []);
-		const idx = chain.indexOf(c);
-		const prev = idx > 0 ? chain[idx - 1] : null;
-		const nameOf = (key) => forms.find((f) => f.key === key)?.name || (key ? key : 'Исходная форма');
-		const fromEl = h('span', { class: 'fx-morph-from' }, prev ? nameOf(prev.form) : 'Исходная форма');
-		const toSel = select({ options: forms.map((f) => ({ value: f.key, label: f.name, icon: f.icon })), value: c.form, onChange: (v) => { engine.animUpdateClip(c.id, { form: v }); engine.animSeek(engine.animT); animSync(); } });
-		const route = h('div', { class: 'fx-morph-route' },
-			h('div', { class: 'fx-anim-insp-row' }, h('span', { class: 'fx-anim-insp-lab' }, 'Откуда'), fromEl),
-			h('div', { class: 'fx-anim-insp-row' }, h('span', { class: 'fx-anim-insp-lab' }, 'Куда'), toSel.el)
-		);
-		const styles = [{ value: '', label: 'Как в «Морфинге»', sub: 'Вид и настройки из раздела «Морфинг» на вкладке «Форма»', icon: 'sliders-horizontal' }, ...MORPH_STYLES.filter((s) => !s.hidden).map((s) => ({ value: s.id, label: s.name, sub: s.hint, icon: s.icon }))];
-		const stySel = select({ options: styles, value: c.style || '', onChange: (v) => { engine.animUpdateClip(c.id, { style: v }); animSync(); } });
-		const secFmt = (v) => v.toFixed(1) + ' с';
-		const sDur = mkSlider('Длина', 0.3, Math.max(0.5, (st.anim.dur || 8) - c.start), 0.1, c.dur, secFmt, (v) => engine.animUpdateClip(c.id, { dur: v }));
-		sDur.row.dataset.tip = 'Сколько секунд идёт переход: блок на дорожке растягивается вместе с ней';
-		const tf = timeField(c.start, st.anim.dur || 8, (v) => { engine.animUpdateClip(c.id, { start: v }); animSync(); });
-		const easeRow = iconSeg('Ход', [['smooth', 'Плавно', 'Мягко трогается и мягко собирается', rampIcon('smooth')], ['linear', 'Ровно', 'С одной скоростью от начала до конца', rampIcon('linear')], ['sharp', 'Рывком', 'Резко срывается и долго собирается', rampIcon('sharp')]], c.ease || 'smooth', (v) => { engine.animUpdateClip(c.id, { ease: v }); engine.animSeek(engine.animT); });
-		const revSw = switchRow('Задом наперёд', { value: !!c.rev, onChange: (v) => { engine.animUpdateClip(c.id, { rev: v }); engine.animSeek(engine.animT); } });
-		const quick = h('div', { class: 'fx-clip-quick is-one' },
-			button({ label: 'Следующий', icon: 'plus', variant: 'secondary', cls: 'btn-sm', title: 'Добавить следующий переход сразу после этого: форма пойдёт дальше по цепочке', onClick: () => { const n = engine.animAddClip('morph', { start: Math.min((st.anim.dur || 8) - 0.3, c.start + c.dur + 0.5), dur: c.dur, ease: c.ease, style: c.style }); selectOnly(n); animSync(); } })
-		);
-		inspRefs = { update: () => { sDur.set(c.dur, Math.max(0.5, (st.anim.dur || 8) - c.start)); tf.set(c.start); } };
-		clipActs.append(
-			iconButton({ icon: 'copy', title: 'Дублировать блок (Ctrl+D)', onClick: () => { const cloned = engine.animDuplicateClip(c.id); if (cloned) selectOnly(cloned); animSync(); } }),
-			iconButton({ icon: c.off ? 'eye' : 'eye-slash', title: c.off ? 'Включить блок' : 'Выключить блок: он останется на дорожке, но не работает', onClick: () => { engine.animUpdateClip(c.id, { off: !c.off }); animSync(); } }),
-			iconButton({ icon: 'trash', title: 'Удалить блок (Delete)', cls: 'is-danger', onClick: () => { engine.animRemoveClip(c.id); selectOnly(null); animSync(); } }),
-			iconButton({ icon: 'x', title: 'Снять выбор (Esc)', onClick: () => { selectOnly(null); animSync(); } })
-		);
-		clipBody.append(route, field('Вид перехода', stySel.el), tf.el, sDur.row, easeRow, revSw.el, quick);
-	}
-
-	function buildKeyInspector(k, mkSlider) {
-		inspector.hidden = false;
-		clipTitle.textContent = 'Ракурс камеры';
-		clipIcon.innerHTML = icon('video-camera', 14);
-		const D2R = Math.PI / 180;
-		const fov0 = app.settings.render.fov;
-		const tf = timeField(k.t, st.anim.dur || 8, (v) => { engine.animMoveKey(k, v); engine.animSeek(k.t); animSync(); });
-		const pass = iconSeg('Как проходит ключ', [['smooth', 'Плавно', 'Камера проходит ключ без остановки, путь гладкий', passIcon('smooth')], ['stop', 'Стоп', 'Камера мягко замирает в этом ракурсе и трогается дальше', passIcon('stop')], ['linear', 'Ровно', 'К ключу по прямой с постоянной скоростью', passIcon('linear')], ['hold', 'Скачок', 'Резкая смена ракурса в момент ключа, как монтажная склейка', passIcon('hold')]], k.ease || 'smooth', (v) => engine.animSetKey(k, { ease: v }));
-		const deg = (v) => Math.round(v) + '°';
-		const sYaw = mkSlider('Поворот', -360, 360, 1, k.cam.yaw / D2R, deg, (v) => engine.animSetKey(k, { yaw: v * D2R }));
-		const sPitch = mkSlider('Наклон', -85, 85, 1, -k.cam.pitch / D2R, deg, (v) => engine.animSetKey(k, { pitch: -v * D2R }));
-		const sDist = mkSlider('Дальность', -2, 2.5, 0.01, Math.log(k.cam.dist), (v) => Math.exp(v).toFixed(2), (v) => engine.animSetKey(k, { dist: Math.exp(v) }));
-		const sFov = mkSlider('Обзор', 10, 120, 1, k.fov ?? fov0, deg, (v) => engine.animSetKey(k, { fov: v }));
-		const sRoll = mkSlider('Крен', -45, 45, 1, (k.roll || 0) / D2R, deg, (v) => engine.animSetKey(k, { roll: v * D2R }));
-		sYaw.row.dataset.tip = 'Поворот камеры вокруг сцены';
-		sPitch.row.dataset.tip = 'Камера выше или ниже: плюс смотрит сверху';
-		sDist.row.dataset.tip = 'Расстояние до центра сцены';
-		sFov.row.dataset.tip = 'Угол обзора: меньше это телеобъектив (сжатая перспектива), больше это широкий угол';
-		sRoll.row.dataset.tip = 'Наклон горизонта';
-		const shake = mkSlider('Покачивание', 0, 1, 0.01, st.anim.camShake || 0, (v) => Math.round(v * 100) + '%', (v) => { st.anim.camShake = v; engine.touch(); engine.animSeek(engine.animT); });
-		shake.row.dataset.tip = 'Живая камера для всей анимации: лёгкое покачивание, как при съёмке с рук';
-		const acts = h('div', { class: 'fx-clip-quick is-two' },
-			button({ label: 'С камеры', icon: 'arrow-clockwise', variant: 'secondary', cls: 'btn-sm', title: 'Записать в ключ ракурс, который сейчас в сцене', onClick: () => { engine.animUpdateKey(k); app.toast('Ракурс записан в ключ', 'info', 1400); animSync(); } }),
-			button({ label: 'Показать', icon: 'eye', variant: 'secondary', cls: 'btn-sm', title: 'Поставить курсор времени на ключ и показать его ракурс', onClick: () => { engine.animPause(); engine.animSeek(k.t); animSync(); } })
-		);
-		inspRefs = { update: () => { tf.set(k.t); sYaw.set(k.cam.yaw / D2R); sPitch.set(-k.cam.pitch / D2R); sDist.set(Math.log(k.cam.dist)); sFov.set(k.fov ?? fov0); sRoll.set((k.roll || 0) / D2R); } };
-		clipActs.append(
-			iconButton({ icon: 'trash', title: 'Удалить ключ (Delete)', cls: 'is-danger', onClick: () => { engine.animRemoveKey(k); selKey = null; animSync(); } }),
-			iconButton({ icon: 'x', title: 'Снять выбор (Esc)', onClick: () => { selKey = null; animSync(); } })
-		);
-		clipBody.append(tf.el, pass, h('div', { class: 'fx-sub' }, 'Ракурс'), sYaw.row, sPitch.row, sDist.row, sFov.row, sRoll.row, acts, h('div', { class: 'fx-sub' }, 'Вся камера'), shake.row);
-	}
-
-	function renderKeys() {
-		const A = st.anim;
-		const durTotal = A.dur || 8;
-		camKeysWrap.textContent = '';
-		keyEls.clear();
-		if (!A.keys) A.keys = [];
-
-		for (const k of A.keys) {
-			const pass = k.ease || 'smooth';
-			const b = h('button', {
-				type: 'button',
-				class: 'fx-anim-key is-' + pass + (k === selKey ? ' is-sel' : ''),
-				style: { left: (k.t / durTotal) * 100 + '%' },
-				'data-tip': `Ключ камеры, ${k.t.toFixed(1)} с. Тяните для сдвига`,
-				'aria-label': 'Ключ камеры'
-			});
-
-			b.addEventListener('pointerdown', (e) => {
-				e.stopPropagation();
-				e.preventDefault();
-				engine.animPause();
-				selSet.clear();
-				selKey = k;
-				selClip = null;
-				isDraggingItem = true;
-				engine.animT = k.t;
-				b.setPointerCapture(e.pointerId);
-				animSync();
-
-				const mv = (ev) => {
-					const t = timeFromPointer(ev, camTrackBody);
-					engine.animMoveKey(k, t);
-					engine.animSeek(k.t);
-					b.style.left = (k.t / durTotal) * 100 + '%';
-				};
-
-				const up = () => {
-					b.removeEventListener('pointermove', mv);
-					b.removeEventListener('pointerup', up);
-					b.removeEventListener('pointercancel', up);
-					isDraggingItem = false;
-					animSync();
-				};
-
-				b.addEventListener('pointermove', mv);
-				b.addEventListener('pointerup', up);
-				b.addEventListener('pointercancel', up);
-			});
-
-			keyEls.set(k, b);
-			camKeysWrap.append(b);
-		}
-	}
-
-	function renderFxLanes() {
-		const A = st.anim;
-		const durTotal = A.dur || 8;
-		const clips = A.clips || [];
-		fxLanesWrap.textContent = '';
-		headsFx.textContent = '';
-		blockEls.clear();
-
-		if (!clips.length) {
-			emptyHint.hidden = false;
-			return;
-		}
-		emptyHint.hidden = true;
-
-		const uniqueLayers = [...new Set(clips.map((c) => c.layerId))];
-
-		for (const layerId of uniqueLayers) {
-			const layerDef = getLayerDef(layerId);
-			const layerClips = clips.filter((c) => c.layerId === layerId);
-
-			const ls = laneSt(layerId);
-			const toggleLane = (patch) => {
-				engine.animSetLane(layerId, patch);
-				animSync();
-			};
-			const addToLane = () => {
-				selectOnly(engine.animAddClip(layerId));
-				animSync();
-			};
-			const delLane = () => {
-				A.clips = A.clips.filter((c) => c.layerId !== layerId);
-				for (const id of [...selSet]) if (!A.clips.some((c) => c.id === id)) selSet.delete(id);
-				if (selClip && selClip.layerId === layerId) selClip = null;
-				engine.touch();
-				engine.emit();
-				animSync();
-			};
-			const laneTitle = h('div', { class: 'fx-anim-track-label fx-anim-fx-label' },
-				h('span', { class: 'ic-wrap', html: icon(layerDef.icon || 'sparkle', 14) }),
-				h('span', { class: 'fx-anim-lane-name' }, layerDef.name),
-				h('div', { class: 'fx-anim-lane-tools' },
-					ls.mute ? h('span', { class: 'fx-lane-flag', html: icon('eye-slash', 12), 'data-tip': 'Дорожка заглушена' }) : null,
-					ls.solo ? h('span', { class: 'fx-lane-flag', html: icon('target', 12), 'data-tip': 'Соло' }) : null,
-					ls.lock ? h('span', { class: 'fx-lane-flag', html: icon('lock-simple', 12), 'data-tip': 'Дорожка закреплена' }) : null
-				)
-			);
-			laneTitle.addEventListener('contextmenu', (e) => {
-				e.preventDefault();
-				openCtx(e.clientX, e.clientY, [
-					{ label: 'Добавить блок', icon: 'plus', onClick: addToLane },
-					'-',
-					{ label: ls.mute ? 'Включить дорожку' : 'Заглушить дорожку', icon: ls.mute ? 'eye' : 'eye-slash', onClick: () => toggleLane({ mute: !ls.mute }) },
-					{ label: ls.solo ? 'Выключить соло' : 'Соло', icon: 'target', onClick: () => toggleLane({ solo: !ls.solo }) },
-					{ label: ls.lock ? 'Открепить дорожку' : 'Закрепить дорожку', icon: ls.lock ? 'lock-simple-open' : 'lock-simple', onClick: () => toggleLane({ lock: !ls.lock }) },
-					'-',
-					{ label: 'Удалить дорожку', icon: 'trash', danger: true, onClick: delLane },
-				]);
-			});
-
-			const laneBody = h('div', { class: 'fx-anim-lane-body fx-anim-fx-body' });
-			bindScrubbing(laneBody);
-
-			for (const clip of layerClips) {
-				const isSel = selSet.has(clip.id);
-				const block = h('div', {
-					class: 'fx-anim-block' + (isSel ? ' is-sel' : '') + (clip.off ? ' is-off' : ''),
-					style: {
-						left: (clip.start / durTotal) * 100 + '%',
-						width: Math.max(2, (clip.dur / durTotal) * 100) + '%'
-					},
-					'data-tip': `${layerDef.name}: ${clip.start.toFixed(1)}с – ${(clip.start + clip.dur).toFixed(1)}с. Тяните для сдвига`,
-					'aria-label': `${layerDef.name} блок`
-				});
-
-				const fades = clip.layerId !== 'morph' && clip.dur > 0;
-				const fadeInPct = fades ? Math.min(50, (clip.fadeIn / clip.dur) * 100) : 0;
-				const fadeOutPct = fades ? Math.min(50, (clip.fadeOut / clip.dur) * 100) : 0;
-				const fadeInEl = h('div', { class: 'fx-anim-fade-in', style: { width: fadeInPct + '%' } });
-				const fadeOutEl = h('div', { class: 'fx-anim-fade-out', style: { width: fadeOutPct + '%' } });
-
-				const morphTo = clip.layerId === 'morph' ? engine.animMorphForms().find((f) => f.key === clip.form) : null;
-				const blockContent = h('div', { class: 'fx-anim-block-content' },
-					morphTo ? h('span', { class: 'fx-anim-block-title' }, h('span', { class: 'fx-anim-block-ic', html: icon(morphTo.icon || 'shapes', 12) }), morphTo.name) : h('span', { class: 'fx-anim-block-title' }, layerDef.name),
-					h('span', { class: 'fx-anim-block-time' }, `${clip.dur.toFixed(1)}с`)
-				);
-
-				const handleL = h('div', { class: 'fx-anim-handle is-left', title: 'Тяните, чтобы изменить начало блока' });
-				const handleR = h('div', { class: 'fx-anim-handle is-right', title: 'Тяните, чтобы изменить длину блока' });
-
-				const morphV = (u) => {
-					if (clip.rev) u = 1 - u;
-					return clip.ease === 'linear' ? u : clip.ease === 'sharp' ? Math.pow(u, 0.35) : u * u * (3 - 2 * u);
-				};
-				let envPath = '';
-				for (let i = 0; i <= 28; i++) {
-					const tt = clip.start + (clip.dur * i) / 28;
-					const v = clip.layerId === 'morph' ? morphV(i / 28) : engine._clipEnv(clip, Math.min(clip.start + clip.dur - 1e-4, tt));
-					envPath += (i ? 'L' : 'M') + ((i / 28) * 100).toFixed(1) + ' ' + (92 - v * 80).toFixed(1) + ' ';
-				}
-				const envEl = h('div', { class: 'fx-anim-env', html: `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${envPath}" /></svg>` });
-				block.append(envEl, fadeInEl, fadeOutEl, blockContent, handleL, handleR);
-				blockEls.set(clip.id, block);
-				block.addEventListener('contextmenu', (e) => {
-					e.preventDefault();
-					e.stopPropagation();
-					clipMenu(clip, e.clientX, e.clientY);
-				});
-
-				block.addEventListener('pointerdown', (e) => {
-					if (e.target.closest('.fx-anim-handle') || e.button === 2) return;
-					e.stopPropagation();
-					e.preventDefault();
-					engine.animPause();
-					if (e.shiftKey || e.ctrlKey || e.metaKey) toggleSel(clip);
-					else if (!selSet.has(clip.id)) selectOnly(clip);
-					else {
-						selClip = clip;
-						selKey = null;
-					}
-					isDraggingItem = true;
-					block.setPointerCapture(e.pointerId);
-					animSync();
-					isDraggingItem = true;
-					const moving = selList().filter((c) => !laneSt(c.layerId).lock);
-					if (!moving.includes(clip)) {
-						isDraggingItem = false;
-						return;
-					}
-					const startX = e.clientX;
-					const orig = new Map(moving.map((c) => [c.id, c.start]));
-					const minS = Math.min(...moving.map((c) => c.start));
-					const maxE = Math.max(...moving.map((c) => c.start + c.dur));
-					const r = screenRect(laneBody);
-					let moved = false;
-
-					const mv = (ev) => {
-						const dx = ev.clientX - startX;
-						if (!moved && Math.abs(dx) < 3) return;
-						moved = true;
-						const dt = (dx / Math.max(1, r.width)) * durTotal;
-						const base = orig.get(clip.id);
-						let newStart = base + dt;
-						const sS = snapTime(newStart, r.width, clip.id, ev);
-						const sE = snapTime(newStart + clip.dur, r.width, clip.id, ev) - clip.dur;
-						if (Math.abs(sS - newStart) <= Math.abs(sE - newStart) && sS !== newStart) newStart = sS;
-						else if (sE !== newStart) newStart = sE;
-						const d = Math.max(-minS, Math.min(durTotal - maxE, newStart - base));
-						for (const c of moving) {
-							c.start = orig.get(c.id) + d;
-							const el2 = blockEls.get(c.id);
-							if (el2) el2.style.left = (c.start / durTotal) * 100 + '%';
-						}
-					};
-
-					const up = () => {
-						block.removeEventListener('pointermove', mv);
-						block.removeEventListener('pointerup', up);
-						block.removeEventListener('pointercancel', up);
-						if (moved) for (const c of moving) engine.animUpdateClip(c.id, { start: Math.round(c.start * 10) / 10 });
-						isDraggingItem = false;
-						animSync();
-					};
-
-					block.addEventListener('pointermove', mv);
-					block.addEventListener('pointerup', up);
-					block.addEventListener('pointercancel', up);
-				});
-
-				handleL.addEventListener('pointerdown', (e) => {
-					e.stopPropagation();
-					e.preventDefault();
-					if (laneSt(layerId).lock) return;
-					engine.animPause();
-					selClip = clip;
-					selKey = null;
-					isDraggingItem = true;
-					handleL.setPointerCapture(e.pointerId);
-					animSync();
-
-					const startX = e.clientX;
-					const origStart = clip.start;
-					const origDur = clip.dur;
-					const origEnd = origStart + origDur;
-					const r = screenRect(laneBody);
-
-					const mv = (ev) => {
-						const dx = ev.clientX - startX;
-						const dt = (dx / Math.max(1, r.width)) * durTotal;
-						const newStart = Math.max(0, Math.min(origEnd - 0.1, snapTime(origStart + dt, r.width, clip.id, ev)));
-						const newDur = origEnd - newStart;
-						clip.start = newStart;
-						clip.dur = newDur;
-						block.style.left = (newStart / durTotal) * 100 + '%';
-						block.style.width = Math.max(1, (newDur / durTotal) * 100) + '%';
-						blockContent.querySelector('.fx-anim-block-time').textContent = `${newDur.toFixed(1)}с`;
-					};
-
-					const up = () => {
-						handleL.removeEventListener('pointermove', mv);
-						handleL.removeEventListener('pointerup', up);
-						handleL.removeEventListener('pointercancel', up);
-						engine.animUpdateClip(clip.id, {
-							start: Math.round(clip.start * 10) / 10,
-							dur: Math.round(clip.dur * 10) / 10
-						});
-						isDraggingItem = false;
-						animSync();
-					};
-
-					handleL.addEventListener('pointermove', mv);
-					handleL.addEventListener('pointerup', up);
-					handleL.addEventListener('pointercancel', up);
-				});
-
-				handleR.addEventListener('pointerdown', (e) => {
-					e.stopPropagation();
-					e.preventDefault();
-					if (laneSt(layerId).lock) return;
-					engine.animPause();
-					selClip = clip;
-					selKey = null;
-					isDraggingItem = true;
-					handleR.setPointerCapture(e.pointerId);
-					animSync();
-
-					const startX = e.clientX;
-					const origDur = clip.dur;
-					const r = screenRect(laneBody);
-
-					const mv = (ev) => {
-						const dx = ev.clientX - startX;
-						const dt = (dx / Math.max(1, r.width)) * durTotal;
-						const newEnd = Math.min(durTotal, snapTime(clip.start + origDur + dt, r.width, clip.id, ev));
-						const newDur = Math.max(0.1, Math.min(durTotal - clip.start, newEnd - clip.start));
-						clip.dur = newDur;
-						block.style.width = Math.max(1, (newDur / durTotal) * 100) + '%';
-						blockContent.querySelector('.fx-anim-block-time').textContent = `${newDur.toFixed(1)}с`;
-					};
-
-					const up = () => {
-						handleR.removeEventListener('pointermove', mv);
-						handleR.removeEventListener('pointerup', up);
-						handleR.removeEventListener('pointercancel', up);
-						engine.animUpdateClip(clip.id, {
-							dur: Math.round(clip.dur * 10) / 10
-						});
-						isDraggingItem = false;
-						animSync();
-					};
-
-					handleR.addEventListener('pointermove', mv);
-					handleR.addEventListener('pointerup', up);
-					handleR.addEventListener('pointercancel', up);
-				});
-
-				laneBody.append(block);
-			}
-
-			const lane = h('div', { class: 'fx-anim-lane fx-anim-fx-lane' + (laneSt(layerId).mute ? ' is-muted' : '') + (laneSt(layerId).solo ? ' is-solo' : '') + (laneSt(layerId).lock ? ' is-locked' : '') }, laneBody);
-			laneTitle.classList.toggle('is-muted', !!laneSt(layerId).mute);
-			laneTitle.classList.toggle('is-solo', !!laneSt(layerId).solo);
-			laneTitle.classList.toggle('is-locked', !!laneSt(layerId).lock);
-			headsFx.append(laneTitle);
-			fxLanesWrap.append(lane);
-		}
-	}
-
-	function fmtRuler(t, step) {
-		const m = Math.floor(t / 60);
-		const sec = t - m * 60;
-		if (step >= 1) return m + ':' + String(Math.round(sec)).padStart(2, '0');
-		const d = step >= 0.1 ? 1 : 2;
-		return m + ':' + sec.toFixed(d).padStart(d + 3, '0');
-	}
-	const RULER_STEPS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
-	const RULER_MINOR = { 0.05: 5, 0.1: 5, 0.2: 4, 0.5: 5, 1: 5, 2: 4, 5: 5, 10: 5, 15: 3, 30: 6, 60: 6, 120: 4 };
-	function renderRuler() {
-		const durTotal = st.anim.dur || 8;
-		rulerTicks.textContent = '';
-		const w = screenRect(rulerBody).width || 600;
-		const pxPerSec = w / durTotal;
-		const major = RULER_STEPS.find((x) => x * pxPerSec >= 84) || 120;
-		const div = RULER_MINOR[major];
-		const minor = major / div;
-		const frag = document.createDocumentFragment();
-		const eps = 1e-6;
-		const total = Math.floor(durTotal / minor + eps);
-		for (let i = 0; i <= total; i++) {
-			const t = Math.round(i * minor * 1000) / 1000;
-			const isMajor = i % div === 0;
-			if (!isMajor && minor * pxPerSec < 7) continue;
-			const mid = !isMajor && div % 2 === 0 && i % (div / 2) === 0;
-			const tick = h('div', { class: 'fx-anim-tick' + (isMajor ? ' is-major' : mid ? ' is-mid' : ''), style: { left: (t / durTotal) * 100 + '%' } });
-			if (isMajor) tick.append(h('span', { class: 'fx-anim-tick-label' }, fmtRuler(t, major)));
-			frag.append(tick);
-		}
-		const end = h('div', { class: 'fx-anim-tick is-end-mark', style: { left: '100%' } }, h('span', { class: 'fx-anim-tick-label is-end' }, fmtRuler(durTotal, Math.min(major, 1))));
-		frag.append(end);
-		rulerTicks.append(frag);
-	}
-
-	function renderWork() {
-		const A = st.anim;
-		const durTotal = A.dur || 8;
-		const w = A.work;
-		rulerWork.hidden = !w;
-		rulerWork.textContent = '';
-		if (w) {
-			rulerWork.style.left = (w.a / durTotal) * 100 + '%';
-			rulerWork.style.width = ((w.b - w.a) / durTotal) * 100 + '%';
-			for (const side of ['a', 'b']) {
-				const hd = h('div', { class: 'fx-anim-work-h is-' + side, 'data-tip': side === 'a' ? 'Начало рабочей области' : 'Конец рабочей области' });
-				hd.addEventListener('pointerdown', (e) => {
-					e.stopPropagation();
-					e.preventDefault();
-					isDraggingItem = true;
-					hd.setPointerCapture(e.pointerId);
-					const rect = screenRect(rulerBody);
-					const cur = { a: w.a, b: w.b };
-					const mv = (ev) => {
-						const t = Math.max(0, Math.min(durTotal, snapTime(timeFromPointer(ev, rulerBody, rect), rect.width, null, ev)));
-						if (side === 'a') cur.a = Math.min(t, cur.b - 0.2);
-						else cur.b = Math.max(t, cur.a + 0.2);
-						rulerWork.style.left = (cur.a / durTotal) * 100 + '%';
-						rulerWork.style.width = ((cur.b - cur.a) / durTotal) * 100 + '%';
-					};
-					const up = () => {
-						hd.removeEventListener('pointermove', mv);
-						hd.removeEventListener('pointerup', up);
-						hd.removeEventListener('pointercancel', up);
-						isDraggingItem = false;
-						engine.animSetWork(cur.a, cur.b);
-						animSync();
-					};
-					hd.addEventListener('pointermove', mv);
-					hd.addEventListener('pointerup', up);
-					hd.addEventListener('pointercancel', up);
-				});
-				rulerWork.append(hd);
-			}
-		}
-	}
-
-	const paintSelection = () => {
-		for (const [id, el] of blockEls) el.classList.toggle('is-sel', selSet.has(id));
-		for (const [k, el] of keyEls) el.classList.toggle('is-sel', k === selKey);
-	};
-	let shownPlaying = null;
-	let lastTimeStr = '';
-	function syncPlayhead() {
-		const durTotal = st.anim.dur || 8;
-		const frac = Math.min(1, Math.max(0, engine.animT / durTotal));
-		const pct = (frac * 100).toFixed(2) + '%';
-		let nextScroll = -1;
-		if (animZoom > 1 && !isScrubbing && !isDraggingItem && engine.animPlaying) {
-			const viewW = scroller.clientWidth;
-			const curLeft = scroller.scrollLeft;
-			const x = frac * viewW * animZoom;
-			if (x < curLeft + viewW * 0.04 || x > curLeft + viewW * 0.92) nextScroll = Math.max(0, x - viewW * 0.12);
-		}
-		rulerNeedle.style.left = pct;
-		playheadLine.style.left = pct;
-		if (nextScroll >= 0) scroller.scrollLeft = nextScroll;
-
-		const timeStr = formatTimecode(engine.animT);
-		if (timeStr !== lastTimeStr) {
-			lastTimeStr = timeStr;
-			aTimeCur.textContent = timeStr;
-		}
-		if (shownPlaying === engine.animPlaying) return;
-		shownPlaying = engine.animPlaying;
-		aPlay.replaceChildren(h('span', { class: 'ic-wrap', html: icon(shownPlaying ? 'pause' : 'play', 18) }));
-		aPlay.classList.toggle('is-active', shownPlaying);
-	}
-
-	const sameItems = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-	let drawnItems = [];
-	let rulerDur = 0;
-	function animSync() {
-		if (animPanel.hidden) return;
-		const A = st.anim;
-		const durTotal = A.dur || 8;
-		syncPlayhead();
-		aTimeTotal.textContent = formatTimecode(durTotal);
-		aSnap.classList.toggle('is-active', A.snap !== false);
-		aLoop.classList.toggle('is-active', !!A.loop);
-		aRec.disabled = engine.animRec;
-		if (document.activeElement !== aDur) aDur.value = durTotal;
-		fitDur();
-
-		if (selKey && !A.keys?.includes(selKey)) selKey = A.keys?.find((k) => k.t === selKey.t) || null;
-		if (selClip && !A.clips?.includes(selClip)) selClip = A.clips?.find((c) => c.id === selClip.id) || null;
-		{
-			const ids = new Set((A.clips || []).map((c) => c.id));
-			for (const id of [...selSet]) if (!ids.has(id)) selSet.delete(id);
-			if (selClip && !selSet.has(selClip.id)) {
-				selSet.clear();
-				selSet.add(selClip.id);
-			}
-			if (!selClip && selSet.size === 1) selSet.clear();
-			if (!selClip && selSet.size > 1) selClip = selList()[0];
-		}
-		aSpeed.textContent = (A.speed || 1) + '×';
-
-		renderInspector();
-		paintSelection();
-
-		if (lastCharDur !== durTotal) {
-			lastCharDur = durTotal;
-			drawChar();
-		}
-
-		if (isDraggingItem) return;
-
-		const keysStr = (A.keys || []).map((k) => `${k.t}:${k.ease || ''}`).join(',');
-		const clipsStr = (A.clips || []).map((c) => `${c.id}:${c.layerId}:${c.start}:${c.dur}:${c.fadeIn}:${c.fadeOut}:${c.amount}:${c.shape}:${c.ease}:${c.off ? 1 : 0}:${c.repeat || 1}:${c.rev ? 1 : 0}:${c.form || ''}:${c.style || ''}`).join(',');
-		const marksStr = (A.work ? `${A.work.a}-${A.work.b}` : '') + '|' + JSON.stringify(A.lanes || {});
-		const sig = `${durTotal}|${keysStr}|${clipsStr}|${marksStr}`;
-		const items = [...(A.keys || []), ...(A.clips || [])];
-		if (sig === lastRenderSig && sameItems(items, drawnItems)) return;
-		lastRenderSig = sig;
-		drawnItems = items;
-		if (rulerDur !== durTotal) {
-			rulerDur = durTotal;
-			renderRuler();
-		}
-		renderWork();
-		renderKeys();
-		renderFxLanes();
-		placeInspector();
-		clampAnimH();
-	}
-	app.bus.on('fxanim', () => {
-		if (animPanel.hidden) return;
-		if (engine.animPlaying && shownPlaying) syncPlayhead();
-		else animSync();
-	});
-	app.bus.on('fx', animSync);
 	const BGS = [['', 'Как в редакторе'], ['#0b0d11', 'Чёрный'], ['#14161b', 'Графит'], ['#0d1b2a', 'Ночь'], ['#1a0f2e', 'Сумерки'], ['#2a1208', 'Янтарь'], ['#0f2a1f', 'Хвоя'], ['#ffffff', 'Белый']];
 	const bgBtn = h('button', { type: 'button', class: 'btn btn-icon fx-bg-btn', 'aria-label': 'Цвет фона', 'data-tip': 'Цвет фона сцены', 'aria-expanded': 'false' }, h('span', { class: 'fx-bg-dot' }));
 	const bgPop = h('div', { class: 'fx-bg-pop popover', hidden: true });
@@ -3263,14 +1474,7 @@ export function createEffectsPanel(app, root, engine) {
 
 	function dismissTop() {
 		if (closeRecPop() || closeBgPop()) return true;
-		if (!timelineShown()) return false;
-		if (!shelf.hidden) closeShelf();
-		else if (selClip || selKey || selSet.size) {
-			selectOnly(null);
-			selKey = null;
-			animSync();
-		} else toggleAnim(false);
-		return true;
+		return timeline.dismiss();
 	}
 
 	let shownSound = null;
@@ -3329,6 +1533,7 @@ export function createEffectsPanel(app, root, engine) {
 			if (nm) nm.textContent = engine.pm.ready && !engine.videoLoaded ? 'Фото' : 'Видео';
 		}
 		for (const c of cards) if (c.def.group === 'Анимация') c.folder.hidden = !engine.animReady;
+		markAnimated();
 		special.hidden = !cards.some((c) => SPECIAL[c.def.group] && !c.folder.hidden);
 		const cur = cards.find((c) => c.def.id === selected);
 		if (cur && (cur.folder.hidden || cur.card.hidden)) select_((cards.find((c) => !c.folder.hidden && c.L.on) || cards.find((c) => !c.folder.hidden) || cards[0]).def.id);

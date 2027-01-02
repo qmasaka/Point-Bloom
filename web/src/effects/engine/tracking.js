@@ -235,9 +235,13 @@ st.delete(key);
 grabs.delete(key);
 }
 if (brushNow) this._brushHand = now;
+if (hands.length) {
 this._handGrav = grav;
 this._handSlice = sliceHand;
 this._handDis = wantDis;
+this._handPtrs = ptrs;
+this._handsT = now;
+}
 const hf = this._handFx || (this._handFx = new Map());
 for (const id of wantFx) {
 if (!hf.has(id) && this.state.layers[id]) {
@@ -265,7 +269,5 @@ this._stretchTarget = clamp(this._stretchBase.s * (d / Math.max(0.05, this._stre
 this._stretchBase = null;
 if (cfg.keep === 'off' || cfg.stretch !== 'on') this._stretchTarget = 1;
 }
-this._handPtrs = ptrs;
-if (hands.length) this._handsT = now;
 }
 }

@@ -16,13 +16,20 @@ export const SLIME_STYLES = {
 const shellOffsets = [];
 for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (dx || dy || dz) shellOffsets.push([dx, dy, dz]);
 
+function cellAt(x, y, z, w, h, d) {
+	if (x < -0.5 || y < -0.5 || z < -0.5) return -1;
+	const cx = (x + 0.5) | 0, cy = (y + 0.5) | 0, cz = (z + 0.5) | 0;
+	return cx >= w || cy >= h || cz >= d ? -1 : cx + w * (cy + h * cz);
+}
+
 export class SlimeMold {
-	constructor(geometry, flat) {
+	constructor(geometry, { position, normal }, flat) {
 		this.geometry = geometry;
 		this.flat = flat;
 		this.clock = 0;
-		const pos = geometry.attributes.aTarget.array;
-		const nrm = geometry.attributes.aNormal.array;
+		this.seed = (Math.random() * 0x7fffffff) | 1;
+		const pos = position.array;
+		const nrm = normal.array;
 		const vis = geometry.attributes.aVis;
 		const hide = geometry.attributes.aHide.array;
 		const count = pos.length / 3;
@@ -53,7 +60,7 @@ export class SlimeMold {
 		this.cells = [];
 		for (let i = 0; i < count; i++) {
 			if (!usable(i)) continue;
-			const id = this.cellOf((pos[i * 3] - this.origin[0]) * this.scale, (pos[i * 3 + 1] - this.origin[1]) * this.scale, (pos[i * 3 + 2] - this.origin[2]) * this.scale);
+			const id = cellAt((pos[i * 3] - this.origin[0]) * this.scale, (pos[i * 3 + 1] - this.origin[1]) * this.scale, (pos[i * 3 + 2] - this.origin[2]) * this.scale, nx, ny, nz);
 			if (this.trail[id] < 0) {
 				this.trail[id] = 0;
 				this.cells.push(id);
@@ -64,13 +71,6 @@ export class SlimeMold {
 		this._connect();
 		this.texture = new THREE.DataTexture(this.output, WIDTH, this.output.length / 4 / WIDTH, THREE.RGBAFormat, THREE.FloatType);
 		this.reset();
-	}
-
-	cellOf(x, y, z) {
-		const [nx, ny, nz] = this.dims;
-		const cx = Math.round(x), cy = Math.round(y), cz = Math.round(z);
-		if (cx < 0 || cy < 0 || cz < 0 || cx >= nx || cy >= ny || cz >= nz) return -1;
-		return cx + nx * (cy + ny * cz);
 	}
 
 	_settleNormals(lo, hi) {
@@ -113,46 +113,48 @@ export class SlimeMold {
 		const amount = clamp(Math.round(this.cells.length * 0.6), 300, 16000);
 		this.at = new Float32Array(amount * 3);
 		this.way = new Float32Array(amount * 3);
-		for (const id of this.cells) this.trail[id] = Math.random() * 0.2;
-		for (let a = 0; a < amount; a++) this._place(a, this.cells[Math.floor(Math.random() * this.cells.length)] ?? 0);
+		for (const id of this.cells) this.trail[id] = this._random() * 0.2;
+		for (let a = 0; a < amount; a++) this._replace(a);
 		this.mean = 0.3;
 		this.clock = 0;
 		for (let i = 0; i < 24; i++) this._advance(SLIME_STYLES.net, 1, 0.5);
 		this._write();
 	}
 
+	_random() {
+		let s = this.seed;
+		s ^= s << 13;
+		s ^= s >>> 17;
+		s ^= s << 5;
+		this.seed = s;
+		return (s >>> 0) / 4294967296;
+	}
+
 	_place(a, id) {
 		const [nx, ny] = this.dims;
 		const j = a * 3;
-		this.at[j] = (id % nx) + Math.random() * 0.8 - 0.4;
-		this.at[j + 1] = (Math.floor(id / nx) % ny) + Math.random() * 0.8 - 0.4;
-		this.at[j + 2] = Math.floor(id / (nx * ny)) + (this.flat ? 0 : Math.random() * 0.8 - 0.4);
+		this.at[j] = (id % nx) + this._random() * 0.8 - 0.4;
+		this.at[j + 1] = (Math.floor(id / nx) % ny) + this._random() * 0.8 - 0.4;
+		this.at[j + 2] = Math.floor(id / (nx * ny)) + (this.flat ? 0 : this._random() * 0.8 - 0.4);
 		this._randomWay(a, id);
 	}
 
 	_randomWay(a, id) {
 		const j = a * 3, m = id * 3;
 		const n = this.normals, w = this.way;
-		let x = Math.random() - 0.5, y = Math.random() - 0.5, z = Math.random() - 0.5;
+		let x = this._random() - 0.5, y = this._random() - 0.5, z = this._random() - 0.5;
 		const d = x * n[m] + y * n[m + 1] + z * n[m + 2];
 		x -= d * n[m];
 		y -= d * n[m + 1];
 		z -= d * n[m + 2];
-		const len = Math.hypot(x, y, z) || 1;
+		const len = Math.sqrt(x * x + y * y + z * z) || 1;
 		w[j] = x / len;
 		w[j + 1] = y / len;
 		w[j + 2] = z / len;
 	}
 
-	_sense(x, y, z, wx, wy, wz, nx, ny, nz, reach, crowd) {
-		let best = 0;
-		for (let lift = 0; lift < 3; lift++) {
-			const o = lift === 0 ? 0 : lift === 1 ? -1.1 : 1.1;
-			const id = this.cellOf(x + wx * reach + nx * o, y + wy * reach + ny * o, z + wz * reach + nz * o);
-			if (id >= 0 && this.trail[id] > best) best = this.trail[id];
-			if (this.flat) break;
-		}
-		return best > crowd ? crowd * 2 - best : best;
+	_replace(a) {
+		this._place(a, this.cells[Math.floor(this._random() * this.cells.length)] ?? 0);
 	}
 
 	feed(point, radius, dose) {
@@ -177,18 +179,34 @@ export class SlimeMold {
 		for (let i = 0; i < amount * 0.08; i++) this._place(Math.floor(Math.random() * amount), spot);
 	}
 
+	_sense(x, y, z, nx, ny, nz, crowd) {
+		const { trail } = this;
+		const [w, h, d] = this.dims;
+		let best = 0;
+		const here = cellAt(x, y, z, w, h, d);
+		if (here >= 0 && trail[here] > best) best = trail[here];
+		if (!this.flat) {
+			const below = cellAt(x - nx * 1.1, y - ny * 1.1, z - nz * 1.1, w, h, d);
+			if (below >= 0 && trail[below] > best) best = trail[below];
+			const above = cellAt(x + nx * 1.1, y + ny * 1.1, z + nz * 1.1, w, h, d);
+			if (above >= 0 && trail[above] > best) best = trail[above];
+		}
+		return best > crowd ? crowd * 2 - best : best;
+	}
+
 	_advance(style, pace, wander) {
 		const { at, way, normals, trail } = this;
-		const cos = Math.cos(style.angle), sin = Math.sin(style.angle);
+		const [w, h, d] = this.dims;
+		const cos = Math.cos(style.angle) * style.reach, sin = Math.sin(style.angle) * style.reach;
 		const turnC = Math.cos(style.turn), turnS = Math.sin(style.turn);
 		const amount = at.length / 3;
 		const crowd = style.crowd * Math.max(this.mean, 0.15);
 		for (let a = 0; a < amount; a++) {
 			const j = a * 3;
 			const x = at[j], y = at[j + 1], z = at[j + 2];
-			const here = this.cellOf(x, y, z);
-			if (here < 0 || trail[here] < 0 || Math.random() < RENEWAL) {
-				this._place(a, this.cells[Math.floor(Math.random() * this.cells.length)] ?? 0);
+			const here = cellAt(x, y, z, w, h, d);
+			if (here < 0 || trail[here] < 0 || this._random() < RENEWAL) {
+				this._replace(a);
 				continue;
 			}
 			const m = here * 3;
@@ -198,46 +216,49 @@ export class SlimeMold {
 			wx -= off * nx;
 			wy -= off * ny;
 			wz -= off * nz;
-			const len = Math.hypot(wx, wy, wz) || 1;
+			const len = Math.sqrt(wx * wx + wy * wy + wz * wz) || 1;
 			wx /= len;
 			wy /= len;
 			wz /= len;
 			const sx = ny * wz - nz * wy, sy = nz * wx - nx * wz, sz = nx * wy - ny * wx;
-			const front = this._sense(x, y, z, wx, wy, wz, nx, ny, nz, style.reach, crowd);
-			const left = this._sense(x, y, z, wx * cos + sx * sin, wy * cos + sy * sin, wz * cos + sz * sin, nx, ny, nz, style.reach, crowd);
-			const right = this._sense(x, y, z, wx * cos - sx * sin, wy * cos - sy * sin, wz * cos - sz * sin, nx, ny, nz, style.reach, crowd);
+			const front = this._sense(x + wx * style.reach, y + wy * style.reach, z + wz * style.reach, nx, ny, nz, crowd);
+			const left = this._sense(x + wx * cos + sx * sin, y + wy * cos + sy * sin, z + wz * cos + sz * sin, nx, ny, nz, crowd);
+			const right = this._sense(x + wx * cos - sx * sin, y + wy * cos - sy * sin, z + wz * cos - sz * sin, nx, ny, nz, crowd);
 			let side = 0;
-			if (front < left && front < right) side = Math.random() < 0.5 ? 1 : -1;
+			if (front < left && front < right) side = this._random() < 0.5 ? 1 : -1;
 			else if (left > front && left > right) side = 1;
 			else if (right > front && right > left) side = -1;
-			const s = side * turnS + (Math.random() - 0.5) * wander * 0.35;
+			const s = side * turnS + (this._random() - 0.5) * wander * 0.35;
 			const c = side ? turnC : 1;
 			wx = wx * c + sx * s;
 			wy = wy * c + sy * s;
 			wz = wz * c + sz * s;
-			const px = x + wx * pace, py = y + wy * pace, pz = z + wz * pace;
-			let moved = -1;
-			for (const lift of [0, -0.9, 0.9]) {
-				const id = this.cellOf(px + nx * lift, py + ny * lift, pz + nz * lift);
-				if (id >= 0 && trail[id] >= 0) {
-					at[j] = px + nx * lift;
-					at[j + 1] = py + ny * lift;
-					at[j + 2] = pz + nz * lift;
-					moved = id;
-					break;
-				}
+			let px = x + wx * pace, py = y + wy * pace, pz = z + wz * pace;
+			let moved = cellAt(px, py, pz, w, h, d);
+			for (let lift = -0.9; (moved < 0 || trail[moved] < 0) && lift < 1; lift += 1.8) {
+				px = x + wx * pace + nx * lift;
+				py = y + wy * pace + ny * lift;
+				pz = z + wz * pace + nz * lift;
+				moved = cellAt(px, py, pz, w, h, d);
 			}
-			if (moved < 0) {
+			if (moved < 0 || trail[moved] < 0) {
 				this._randomWay(a, here);
 				continue;
 			}
+			at[j] = px;
+			at[j + 1] = py;
+			at[j + 2] = pz;
 			way[j] = wx;
 			way[j + 1] = wy;
 			way[j + 2] = wz;
 			trail[moved] += 0.32;
 		}
+		this._spread(style.spread, style.fade);
+	}
+
+	_spread(spread, fade) {
+		const { trail, cells, links, next } = this;
 		let sum = 0;
-		const { cells, links, next } = this;
 		for (let i = 0; i < cells.length; i++) {
 			let around = 0, n = 0;
 			for (let k = i * 12; k < i * 12 + 12 && links[k] >= 0; k++) {
@@ -245,7 +266,7 @@ export class SlimeMold {
 				n++;
 			}
 			const own = trail[cells[i]];
-			next[i] = Math.min(12, (own + ((n ? around / n : own) - own) * style.spread) * style.fade);
+			next[i] = Math.min(12, (own + ((n ? around / n : own) - own) * spread) * fade);
 			sum += next[i];
 		}
 		for (let i = 0; i < cells.length; i++) trail[cells[i]] = next[i];

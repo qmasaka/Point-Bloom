@@ -8,18 +8,54 @@ const PIXEL = new THREE.Color();
 const PROJECTED = new THREE.Vector3();
 const vertex = (x, y, z) => [Math.fround(x), Math.fround(y), Math.fround(z)];
 
+class FloatList {
+	constructor() {
+		this.data = new Float32Array(1536);
+		this.length = 0;
+	}
+
+	room(count) {
+		const at = this.length;
+		this.length += count;
+		if (this.length > this.data.length) {
+			const wider = new Float32Array(this.data.length * 2);
+			wider.set(this.data);
+			this.data = wider;
+		}
+		return at;
+	}
+
+	get values() {
+		return this.data.subarray(0, this.length);
+	}
+}
+
+const floatLists = (count) => Array.from({ length: count }, () => new FloatList());
+
 export class MaterialDrawing {
 	constructor() {
-		this.lines = [[], [], []];
-		this.faces = [[], []];
-		this.points = [[], [], []];
-		this.nodes = [[], [], []];
+		this.lines = floatLists(3);
+		this.faces = floatLists(2);
+		this.points = floatLists(3);
+		this.nodes = floatLists(3);
 	}
 
 	vertex(kind, p, color, light = 1, t = 0, phase = 0, birth = 0) {
-		kind[0].push(...p);
-		kind[1].push(color.r * light, color.g * light, color.b * light);
-		if (kind[2]) kind[2].push(t, phase, birth, light);
+		const [places, colors, flow] = kind;
+		const at = places.room(3);
+		places.data[at] = p[0];
+		places.data[at + 1] = p[1];
+		places.data[at + 2] = p[2];
+		colors.room(3);
+		colors.data[at] = color.r * light;
+		colors.data[at + 1] = color.g * light;
+		colors.data[at + 2] = color.b * light;
+		if (!flow) return;
+		const k = flow.room(4);
+		flow.data[k] = t;
+		flow.data[k + 1] = phase;
+		flow.data[k + 2] = birth;
+		flow.data[k + 3] = light;
 	}
 
 	segment(a, b, color, light = 1, t = 0, tEnd = t, phase = 0, birth = 0, birthEnd = birth) {
@@ -28,7 +64,12 @@ export class MaterialDrawing {
 	}
 
 	quad(a, b, c, d, color, light) {
-		for (const p of [a, b, c, b, d, c]) this.vertex(this.faces, p, color, light);
+		this.vertex(this.faces, a, color, light);
+		this.vertex(this.faces, b, color, light);
+		this.vertex(this.faces, c, color, light);
+		this.vertex(this.faces, b, color, light);
+		this.vertex(this.faces, d, color, light);
+		this.vertex(this.faces, c, color, light);
 	}
 }
 
@@ -192,14 +233,13 @@ class PointGrid {
 	}
 }
 
-export function drawInners(draw, volume, layer, palette, removed, screen) {
+export function drawInners(draw, volume, layer, palette, screen) {
 	const random = seededRandom(0x517e51);
 	const { min, max, inside } = volume;
 	const span = max.map((v, i) => v - min[i]);
 	const complexity = layer.complexity;
 	const mode = layer.mode;
 	const space = Math.max(...span);
-	const open = removed ? (x, y, z) => inside(x, y, z) && !removed(x, y, z) : inside;
 	const o = {
 		roots: Math.round(layer.roots ?? 3),
 		reach: layer.reach ?? 0.5,
@@ -234,7 +274,7 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 	};
 
 	const link = (a, b, tone, light, t, tEnd, phase, birth = 0, birthEnd = birth) => {
-		if (!insideSegment(open, a, b) || (removed && removed(...a))) return false;
+		if (!insideSegment(inside, a, b)) return false;
 		const color = tint(palette, tone);
 		const shade = screen ? screen(b, color) : color;
 		const gain = light * o.glow;
@@ -324,7 +364,7 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 				const q = nodes[n].p;
 				const jitter = (random() - 0.5) * 0.35;
 				const b = vertex(q[0] + (pull[0] / m + jitter) * bite, q[1] + (pull[1] / m + jitter) * bite, q[2] + (pull[2] / m - jitter) * bite);
-				if (!insideSegment(open, q, b)) continue;
+				if (!insideSegment(inside, q, b)) continue;
 				if (branches.near(b, (k) => k !== n && distanceSq(nodes[k].p, b) < gap * gap)) continue;
 				addNode(b, n, round);
 			}
@@ -397,7 +437,7 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 				let clear = true;
 				for (let k = 1; k < 6 && clear; k++) {
 					const f = k / 6;
-					clear = open(points[a][0] + (points[b][0] - points[a][0]) * f, points[a][1] + (points[b][1] - points[a][1]) * f, points[a][2] + (points[b][2] - points[a][2]) * f);
+					clear = inside(points[a][0] + (points[b][0] - points[a][0]) * f, points[a][1] + (points[b][1] - points[a][1]) * f, points[a][2] + (points[b][2] - points[a][2]) * f);
 				}
 				if (!clear) continue;
 				edges.set(id, [a, b]);
@@ -468,7 +508,7 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 		const solid = new Uint8Array(total);
 		const dist = new Float32Array(total);
 		for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
-			const on = open(min[0] + (x - 0.5) * cell, min[1] + (y - 0.5) * cell, min[2] + (z - 0.5) * cell);
+			const on = inside(min[0] + (x - 0.5) * cell, min[1] + (y - 0.5) * cell, min[2] + (z - 0.5) * cell);
 			solid[at(x, y, z)] = on ? 1 : 0;
 			dist[at(x, y, z)] = on ? 1e9 : 0;
 		}
@@ -670,19 +710,23 @@ export function drawInners(draw, volume, layer, palette, removed, screen) {
 	growTree();
 }
 
-export function drawShell(draw, positions, colors, hide, palette, limit) {
-	const count = positions.length / 3;
+export function drawShell(draw, { aOrigin, aTarget, aColor, aColorB, aHide }, mix, depth, palette, limit) {
+	const from = aOrigin.array, to = aTarget.array;
+	const before = aColor.array, after = aColorB.array;
+	const count = aTarget.count;
 	const stride = Math.max(1, Math.floor(count / limit));
 	const color = new THREE.Color();
+	const blend = (a, b, j) => a[j] + (b[j] - a[j]) * mix;
 	for (let i = 0; i < count; i += stride) {
-		if (hide && hide[i] > 0.5) continue;
-		color.setRGB(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]).lerp(palette[0], 0.45);
-		draw.vertex(draw.points, [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]], color, 0.3);
+		if (aHide.array[i] > 0.5) continue;
+		const j = i * 3;
+		color.setRGB(blend(before, after, j), blend(before, after, j + 1), blend(before, after, j + 2)).lerp(palette[0], 0.45);
+		draw.vertex(draw.points, [blend(from, to, j), blend(from, to, j + 1), blend(from, to, j + 2) + (depth ? depth(i) : 0)], color, 0.3);
 	}
 }
 
 function distance(a, b) {
-	return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+	return Math.sqrt(distanceSq(a, b));
 }
 
 export class FabricHistory {
@@ -695,10 +739,10 @@ export class FabricHistory {
 		this.version = 0;
 	}
 
-	sample(positions, anim) {
+	sample(positions, anim, moving) {
 		const step = 1 / 19;
 		const gap = Math.abs(anim.time - this.time);
-		if (this.clip !== anim.clipIndex || (gap > 0.35 && (!anim.playing || gap < anim.duration - 0.22))) {
+		if (this.clip !== anim.clipIndex || (gap > 0.35 && (!moving || gap < anim.duration - 0.22))) {
 			this.frames.length = 0;
 			this.time = undefined;
 		}
@@ -730,6 +774,9 @@ export class FabricHistory {
 	}
 }
 
+const FABRIC_STILL = 0.0015 ** 2;
+const FABRIC_TORN = 0.42 ** 2;
+
 export function drawFabric(draw, fabric, layer, palette) {
 	const frames = fabric.frames.filter((f) => f.time >= fabric.clock - layer.history);
 	const count = Math.round(fabric.ids.length * (0.08 + layer.density * 0.92));
@@ -738,16 +785,17 @@ export function drawFabric(draw, fabric, layer, palette) {
 		const age = t / (frames.length - 1);
 		for (let i = 0; i < count; i++) {
 			const a = prev[i], c = cur[i];
-			if (distance(a, c) < 0.0015 || distance(a, c) > 0.42) continue;
+			const moved = distanceSq(a, c);
+			if (moved < FABRIC_STILL || moved > FABRIC_TORN) continue;
 			const color = tint(palette, (i % 23) / 22 * 0.59 + age * 0.41);
 			draw.segment(a, c, color, 0.34 + age * 0.65);
 			if (layer.mode === 'threads') continue;
 			const [j, k] = fabric.pairs[i];
-			if (j < 0 || distance(prev[j], cur[j]) > 0.42) continue;
+			if (j < 0 || distanceSq(prev[j], cur[j]) > FABRIC_TORN) continue;
 			draw.quad(a, prev[j], c, cur[j], color, (layer.mode === 'ribbons' ? 0.55 : 0.9) * age);
 			if (layer.mode === 'ribbons') {
 				draw.segment(prev[j], cur[j], color, 0.6);
-			} else if (k >= 0 && distance(prev[k], cur[k]) < 0.42) {
+			} else if (k >= 0 && distanceSq(prev[k], cur[k]) < FABRIC_TORN) {
 				draw.quad(a, prev[k], c, cur[k], color, 0.44 + age * 0.36);
 				if (t % 3 === 0) draw.segment(c, cur[j], color, 0.39 + age * 0.46);
 			}

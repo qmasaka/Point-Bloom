@@ -4,7 +4,8 @@ export class HistoryPart {
 	_snap() {
 		const st = this.state;
 		const { saved: gated = {}, ...anim } = st.anim;
-		if (!anim.keys?.length) this._driven = null;
+		anim.tracks = (anim.tracks || []).map(({ id, keys }) => ({ id, keys }));
+		if (!anim.tracks?.length) this._driven = null;
 		const layers = {};
 		for (const id of Object.keys(st.layers)) {
 			const l = { ...this._undriven(st.layers[id]), ...gated[id] };
@@ -112,10 +113,12 @@ export class HistoryPart {
 			Object.assign(st.mask, d.mask);
 			Object.assign(st.morphCfg, d.morphCfg);
 			Object.assign(this.app.settings.point, d.pt);
+			this._driven = null;
 			this.app.saveSettings();
 			this.touch();
 			if (d.count !== st.count) await this.setCount(d.count);
 			if (this.active && this._hist === h && d.source !== this._sourceKey()) await this.setSource(d.source);
+			if (this.timelineOpen) this.animApply(this.animT);
 		} finally {
 			h.last = this._hist === h ? this._snap() : snap;
 			if (this._hist === h) this._histBusy = false;

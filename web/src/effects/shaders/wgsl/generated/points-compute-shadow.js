@@ -1549,7 +1549,7 @@ fn fxDisplace(aOrigin_in: vec3f, aTarget_in: vec3f, aIdx_in: f32, base: ptr<func
 		}
 	}
 	if ((fr.uExp.x > 0.001)) {
-		var eg: f32 = max(1.0, floor((pow(fr.uExp.y, (1.0 / 3.0)) + 0.5)));
+		var eg: f32 = max(1.0, pow(fr.uExp.y, (1.0 / 3.0)));
 		var ecs: f32 = ((max((fr.uYR.y - fr.uYR.x), 0.5) * 1.15) / eg);
 		var eq: vec3f = ((((*base) - fr.uCen)) / ecs);
 		eq += (vec3f(sin(((eq.y * 2.1) + 1.3)), sin(((eq.z * 1.7) + 0.4)), sin(((eq.x * 2.3) + 2.1))) * 0.22);

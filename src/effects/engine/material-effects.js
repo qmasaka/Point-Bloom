@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { clamp } from '../../core/util.js';
 import { FabricHistory, MaterialDrawing, drawFabric, drawInners, drawShell, makeScreenColor, pulseMaterial } from './material-drawing.js';
+import { PoseRig } from './material-rig.js';
 import { MaterialVideo } from './material-video.js';
 import { makeVolume, mediaBounds } from './material-volume.js';
+import { sameCloud } from './shape-state.js';
 
 let glowSprite = null;
 
@@ -42,9 +44,11 @@ function makePart(group, id) {
 	return { parts, key: '', flow: null, base: null, wide: glowing };
 }
 
-function present(root, id, key, build, now = 0, stamp = '') {
+const REBUILD_PAUSE = 0.14;
+
+function present(root, id, key, build, { now = 0, pause = 0, stamp = '' } = {}) {
 	const part = root.userData[id] ||= makePart(root, id);
-	if (build && part.key && part.stamp === stamp && part.key !== key && now - (part.built ?? -1) < 0.14) return Object.values(part.parts).some((x) => x.visible);
+	if (build && part.key && part.stamp === stamp && part.key !== key && now - part.built < pause) return Object.values(part.parts).some((x) => x.visible);
 	if (!build || part.key !== key) {
 		if (build) part.built = now;
 		if (build && (part.stamp !== stamp || !part.key)) {
@@ -70,26 +74,26 @@ function present(root, id, key, build, now = 0, stamp = '') {
 					g.setAttribute('color', new THREE.BufferAttribute(new Float32Array((capacity / 3) * stride), stride).setUsage(THREE.DynamicDrawUsage));
 				}
 				const position = g.attributes.position;
-				position.array.set(data[0]);
+				position.array.set(data[0].values);
 				position.clearUpdateRanges();
 				position.addUpdateRange(0, n);
 				position.needsUpdate = true;
 				const color = g.attributes.color;
 				if (stride === 4) {
-					const source = data[1];
+					const source = data[1].values;
 					for (let i = 0; i < n / 3; i++) {
 						color.array[i * 4] = source[i * 3];
 						color.array[i * 4 + 1] = source[i * 3 + 1];
 						color.array[i * 4 + 2] = source[i * 3 + 2];
 						color.array[i * 4 + 3] = 1;
 					}
-				} else color.array.set(data[1]);
+				} else color.array.set(data[1].values);
 				color.clearUpdateRanges();
 				color.addUpdateRange(0, (n / 3) * stride);
 				color.needsUpdate = true;
 				if (data[2]) {
-					part.flow[kind] = Float32Array.from(data[2]);
-					part.base[kind] = Float32Array.from(data[1]);
+					part.flow[kind] = data[2].values.slice();
+					part.base[kind] = data[1].values.slice();
 				}
 			}
 			g.setDrawRange(0, n / 3);
@@ -118,17 +122,21 @@ export class MaterialPart {
 	}
 
 	_materialVolume(media) {
-		const key = this.cloudKey || 'sphere';
+		const cached = this._materialVolumes;
+		if (cached?.geo === this.geometry && this.morphing && this.morph < 0.5) return cached.volume;
+		const shown = this._shownSide().position.array;
+		const own = !this._mtActive || sameCloud(shown, this._mtB.pos);
+		const key = own ? this.cloudKey || 'sphere' : 'form:' + this._shape.id;
 		const attrs = this.geometry.attributes;
 		const D = this.shared.uDepth.value;
 		const DP = this.shared.uDepthP.value;
 		const zone = this.shared.uDepthQ.value.x;
 		const tag = media ? [key, media.cols, media.rows, media.aspect, D.x, D.y, D.w, DP.x, DP.y, zone].join(':') : key;
-		const cached = this._materialVolumes;
 		if (cached?.tag === tag && cached.geo === this.geometry) return cached.volume;
-		const norm = this._materialNorm;
+		const norm = own ? this._materialNorm : null;
 		const meshes = norm ? this.modelProvider?.volumeMeshes(key) || [] : [];
-		const cloud = { positions: attrs.aTarget.array, hide: attrs.aHide.array, norm };
+		const rig = own && norm && this._poseShown && this._animVer >= 0 ? new PoseRig(this._animCloud) : null;
+		const cloud = { positions: rig ? rig.rest : shown, hide: attrs.aHide.array, norm };
 		if (media && D.x > 0.001) {
 			cloud.depth = (i) => {
 				const dir = Math.sign(DP.y) || 1;
@@ -144,12 +152,38 @@ export class MaterialPart {
 		}
 		const volume = makeVolume(key, cloud, meshes, media);
 		volume.version = (this._materialVolumeVer = (this._materialVolumeVer || 0) + 1);
+		volume.key = key;
+		volume.depth = cloud.depth;
+		volume.rig = rig;
 		this._materialVolumes = { tag, volume, geo: this.geometry };
 		return volume;
 	}
 
-	_materialTick(layers, now, dt) {
+	_materialFollow(inner, volume) {
+		if (inner.rigKey !== inner.key) {
+			inner.rigKey = inner.key;
+			inner.rig = volume.rig;
+			inner.rigPose = -1;
+			inner.bound = {};
+			if (!inner.rig) return;
+			for (const [kind, flow] of Object.entries(inner.flow)) inner.bound[kind] = inner.rig.bind(inner.parts[kind].geometry.attributes.position.array.subarray(0, (flow.length / 4) * 3), volume);
+		}
+		if (!inner.rig || !this._poseShown || inner.rigPose === this._animVer) return;
+		inner.rigPose = this._animVer;
+		for (const [kind, bound] of Object.entries(inner.bound)) {
+			if (!bound) continue;
+			const { position } = inner.parts[kind].geometry.attributes;
+			inner.rig.move(bound, position.array);
+			position.clearUpdateRanges();
+			position.addUpdateRange(0, bound.bp.length);
+			position.needsUpdate = true;
+		}
+	}
+
+	_materialTick(layers, wall, dt) {
 		const { inners, temporalFabric, vscreen } = layers;
+		const now = (this._materialClock = (this._materialClock || 0) + (this._recOff ? dt : clamp(wall - (this._materialWall ?? wall), 0, 1)));
+		this._materialWall = wall;
 		const points = this.points;
 		this._materialHideSource = false;
 		if (!points || !(inners.on || temporalFabric.on)) {
@@ -172,7 +206,6 @@ export class MaterialPart {
 		const pal = this.state.look.palette;
 		const media = this.cloudKey?.startsWith('media') && this.pm?.ready && this.pm.count === this.geometry.attributes.aTarget.count ? this.pm : null;
 		const volume = inners.on ? this._materialVolume(media) : null;
-		const removed = null;
 
 		const activeScreen = inners.on && this.shared.uScr.value.x > 0.001 ? this._screenSource()?.media : null;
 		const screen = activeScreen ? (this._materialScreen ||= new MaterialVideo()) : null;
@@ -180,34 +213,36 @@ export class MaterialPart {
 		screen?.read(activeScreen, now);
 		const projection = screen && vscreen.mode === 'project' ? Math.floor(now * 12) : 0;
 		const ghost = inners.on && inners.shell === 'ghost';
-		const innerShape = [this.cloudKey, inners.mode].join(':');
+		const innerShape = [volume?.key, inners.mode].join(':');
 		const innerKey = [volume?.version, pal, inners.mode, inners.density, inners.complexity, inners.roots, inners.reach, inners.trunk, inners.tips, inners.links, inners.bow, inners.ribs, inners.strands, inners.twist, inners.spread, inners.prune, inners.hue, inners.tone,
 			screen?.version, screen && vscreen.mode, screen && vscreen.scale, screen && vscreen.rotate, screen && vscreen.bright, screen && vscreen.mix, projection].join(':');
 		const hasInner = present(root, 'inners', innerKey, inners.on
-			? (draw) => drawInners(draw, volume, inners, palette, removed, screen && makeScreenColor(screen, vscreen, points, viewport, this.shared))
-			: null, now, innerShape);
+			? (draw) => drawInners(draw, volume, inners, palette, screen && makeScreenColor(screen, vscreen, points, viewport, this.shared))
+			: null, { now, pause: REBUILD_PAUSE, stamp: innerShape });
 		const anim = this.app.anim;
 		const colorFeed = hasInner && inners.tone === 'video' && media && this.pm.el ? (this._materialInnerVideo ||= new MaterialVideo()) : null;
 		colorFeed?.read(this.pm.el, now);
 		if (!colorFeed) this._materialInnerVideo = null;
 		if (hasInner) {
 			const inner = root.userData.inners;
+			this._materialFollow(inner, volume);
 			inner.elapsed += dt * (inners.flow ?? 1);
 			inner.parts.points.material.size = 0.03 * (inners.bead ?? 1);
 			inner.parts.nodes.material.size = 0.075 * (inners.bead ?? 1);
 			const frame = colorFeed?.rgba ? { rgba: colorFeed.rgba, w: colorFeed.w, h: colorFeed.h, version: colorFeed.version, halfX: mediaBounds(colorFeed.aspect).x, halfY: mediaBounds(colorFeed.aspect).y } : null;
-			pulseMaterial(inner, this._time, inners, frame);
+			const leaving = this.morphing && this.morph < 0.5 ? clamp(1.25 - this.morph * 2.5, 0, 1) : 1;
+			pulseMaterial(inner, this._time, leaving < 1 ? { ...inners, glow: inners.glow * leaving } : inners, frame);
 		}
-		const attrs = this.geometry.attributes;
-		present(root, 'shell', [ghost, pal, volume?.version, this.cloudKey, attrs.aTarget.count, Math.round(this.morph * 50), anim.has ? Math.floor(anim.time * 12) : 0, media ? Math.floor(now * 4) : 0].join(':'), ghost
-			? (draw) => drawShell(draw, attrs.aTarget.array, attrs.aColor.array, attrs.aHide.array, palette, 16000)
+		const mix = this.morph * this.morph * (3 - 2 * this.morph);
+		present(root, 'shell', [ghost, pal, volume?.version, this._shape.tag, Math.round(this.morph * 50), this._poseShown ? this._animVer : 0, media ? Math.floor(now * 4) : 0].join(':'), ghost
+			? (draw) => drawShell(draw, this.geometry.attributes, mix, volume.depth, palette, 16000)
 			: null);
-		const cloud = this._animCloud;
+		const cloud = this._poseShown && this._animVer >= 0 ? this._animCloud : null;
 		let fabric = null;
 		if (temporalFabric.on && cloud && this._animBuf && anim.has) {
 			if (this._materialFabric?.cloud !== cloud) this._materialFabric = { cloud, history: new FabricHistory(cloud) };
 			fabric = this._materialFabric.history;
-			fabric.sample(this._animBuf, anim);
+			fabric.sample(this._animBuf, anim, anim.playing || !!(this._charSync && this.animPlaying));
 		} else this._materialFabric = null;
 		present(root, 'temporalFabric', [fabric?.version, pal, temporalFabric.mode, temporalFabric.history, temporalFabric.density].join(':'), fabric
 			? (draw) => drawFabric(draw, fabric, temporalFabric, palette)

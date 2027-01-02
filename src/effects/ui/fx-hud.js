@@ -138,8 +138,8 @@ export class TrackerHud {
 			}
 			const before = this._prev.copy(it.pos);
 			it.pos.lerp(it.target, 1 - Math.exp(-dt * Math.max(this.follow ? 20 : 0, 6.5 * sp)));
-			it.speed += (it.pos.distanceTo(before) / Math.max(dt, 1e-3) - it.speed) * 0.2;
-			it.touch += (1 - Math.min(1, it.pos.distanceTo(it.target) * 2.5) - it.touch) * 0.15;
+			it.speed += (it.pos.distanceTo(before) / Math.max(dt, 1e-3) - it.speed) * (1 - Math.exp(-dt * 13));
+			it.touch += (1 - Math.min(1, it.pos.distanceTo(it.target) * 2.5) - it.touch) * (1 - Math.exp(-dt * 10));
 		});
 	}
 

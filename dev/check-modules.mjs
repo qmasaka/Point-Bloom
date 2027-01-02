@@ -29,7 +29,7 @@ const GLOBALS = new Set(
 		'createImageBitmap matchMedia getComputedStyle alert confirm prompt open close focus blur ' +
 		'WebGLRenderingContext WebGL2RenderingContext WebGLTexture WebGLProgram AudioContext webkitAudioContext OfflineAudioContext AudioBuffer AudioNode GainNode AnalyserNode AudioWorkletNode MediaStream MediaStreamTrack MediaRecorder MediaDevices Audio ' +
 		'Worker SharedWorker ServiceWorker VideoFrame VideoEncoder VideoDecoder AudioData AudioEncoder ImageDecoder CompressionStream DecompressionStream ReadableStream WritableStream TransformStream ' +
-		'XMLHttpRequest WebSocket Notification speechSynthesis FontFace CSS CSSStyleSheet ' +
+		'WebAssembly XMLHttpRequest WebSocket Notification speechSynthesis FontFace CSS CSSStyleSheet ' +
 		'process require module exports __dirname __filename arguments'
 	).split(/\s+/)
 );

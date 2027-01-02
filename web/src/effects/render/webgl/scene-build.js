@@ -114,6 +114,7 @@ this.cloudKey = bKey;
 this._materialNorm = c.norm;
 this.morph = 1;
 this.morphing = false;
+this._shapeReset();
 this.app.viewport.scene.add(pts);
 this._applySplat(c);
 this._computeLinks();

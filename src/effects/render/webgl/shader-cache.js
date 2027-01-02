@@ -11,7 +11,23 @@ import { scopeVert } from '../../shaders/glsl/scope-vert.js';
 import { vert } from '../../shaders/glsl/vert.js';
 import { pickFrag } from '../../engine/track-pick.js';
 
+const TIMELINE_UNIFORMS = {
+	depth: ['uDepth'], pixelsort: ['uSort'], sculpt: ['uSculpt'], stream: ['uStream'], wall: ['uWall'], slitscan: ['uSlit'], tsplit: ['uTsplit'], mrelief: ['uMrel'],
+	curl: ['uCurl', 'uFlow'], gravity: ['uGrav'], attractor: ['uAttr'], ferro: ['uFerro'], twist: ['uTwist'], flow: ['uFlow'], jitter: ['uJitter'],
+	wave: ['uWave'], pulse: ['uPulse'], blast: ['uBlast', 'uPulse'], shoots: ['uShoot'], chladni: ['uCh'], scope: ['uScope'],
+	physics: ['uPhysics'], explode: ['uExp'], peel: ['uPeel'], voxel: ['uVoxel'], octree: ['uOct'], glitch: ['uGlitch'],
+	slice: ['uSlice'], rutt: ['uRutt'], arcs: ['uArc'], hyper: ['uHyp'], slime: ['uSlime'], vscreen: ['uScr'],
+};
+
 export class ShaderCachePart {
+	_timelineGuards() {
+		if (!this.timelineOpen) return null;
+		const names = new Set();
+		for (const clip of this.animClips) for (const name of TIMELINE_UNIFORMS[clip.layerId] || []) names.add(name);
+		for (const track of this.animTracks) for (const name of TIMELINE_UNIFORMS[this.animTrackLayer(track.id)] || []) names.add(name);
+		return names;
+	}
+
 	_fxSource(kind, on) {
 		const cache = this._fxCache || (this._fxCache = new Map());
 		const sig = [...on].sort().join(',');
@@ -32,10 +48,11 @@ export class ShaderCachePart {
 		const cur = this._fxCur || (this._fxCur = new Set());
 		const now = performance.now();
 		const seen = this._fxSeen || (this._fxSeen = new Map());
+		const planned = this._timelineGuards();
 		let add = null;
 		for (const [key, [name, comp, thr]] of FX_GUARDS) {
 			const v = this.shared[name]?.value?.[comp];
-			const on = v > thr * 0.5;
+			const on = v > thr * 0.5 || (comp === 'x' && !!planned?.has(name));
 			if (on) seen.set(key, now);
 			if (on && !cur.has(key)) (add || (add = new Set())).add(key);
 		}

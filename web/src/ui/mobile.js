@@ -18,7 +18,8 @@ const on = mq.matches && !root.classList.contains('fx-focus');
 if (!on && !frameActive) return;
 frameActive = on;
 const base = heights()[root.classList.contains('fx-mode') ? 'mid' : 'min'];
-app.viewport?.setViewFrame(on ? sheetPx / 2 : 0, on ? wsH - base : 0);
+const timeline = on && root.classList.contains('fx-anim-active') ? root.querySelector('.tl')?.offsetHeight || 0 : 0;
+app.viewport?.setViewFrame(on ? (sheetPx + timeline) / 2 : 0, on ? Math.max(wsH * 0.3, wsH - base - timeline) : 0);
 };
 const setH = (px) => {
 sheetPx = Math.round(px);
@@ -104,9 +105,23 @@ setMsheet('settings');
 if (state === 'min') setState('mid');
 }
 });
+let pressX = 0;
+root.addEventListener('pointerdown', (e) => (pressX = e.clientX), true);
+root.addEventListener('click', (e) => {
+if (!mq.matches || Math.abs(e.clientX - pressX) > 4 || !e.target.closest('.tl-clip, .tl-key, .tl-mark')) return;
+setMsheet('settings');
+if (state === 'min') setState('mid');
+});
 let wasFx = root.classList.contains('fx-mode');
+let wasAnim = false;
 new MutationObserver(() => {
 syncShift();
+const timed = root.classList.contains('fx-anim-active');
+if (timed !== wasAnim) {
+wasAnim = timed;
+if (timed && mq.matches) setState('min');
+else if (mq.matches) setMsheet('list');
+}
 const fx = root.classList.contains('fx-mode');
 if (fx === wasFx) return;
 wasFx = fx;

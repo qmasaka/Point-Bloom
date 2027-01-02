@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { skinWithKernel } from './skin-kernel.js';
 
 const SELECTION_BOUNDS_REST = 20;
 const _jointPos = new THREE.Vector3();
@@ -331,6 +332,8 @@ export function evalAnimPoints(anim, norm, out, outN = null) {
 	}
 	const cx = norm ? norm.cx : 0, cy = norm ? norm.cy : 0, cz = norm ? norm.cz : 0, k = norm ? norm.k : 1;
 	const doN = !!(outN && bn);
+	const bounds = skinWithKernel(anim, post, { cx, cy, cz, k }, out, doN ? outN : null);
+	if (bounds) return bounds;
 	for (let i = 0; i < n; i++) {
 		const P = post[part[i]];
 		const i3 = i * 3;
@@ -399,4 +402,5 @@ export function evalAnimPoints(anim, norm, out, outN = null) {
 			}
 		}
 	}
+	return null;
 }

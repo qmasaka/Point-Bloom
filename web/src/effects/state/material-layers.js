@@ -11,7 +11,7 @@ extras: [
 { key: 'mode', label: 'Рисунок', type: 'select', options: [['growth', 'Рост', 'Ветви прорастают из корней и заполняют объём'], ['network', 'Нейросеть', 'Узлы и связи, сигнал расходится по сети'], ['skeleton', 'Скелет', 'Ось формы с рёбрами и закрученными жгутами']] },
 { type: 'title', label: 'Структура', open: true },
 { key: 'density', label: 'Плотность', min: 0, max: 1, step: 0.01 },
-{ key: 'complexity', label: 'Сложность', min: 0, max: 1, step: 0.01, when: ['mode', ['growth', 'network']] },
+{ key: 'complexity', label: 'Сложность', min: 0, max: 1, step: 0.01, when: ['mode', ['growth']] },
 { key: 'roots', label: 'Корни', min: 1, max: 8, step: 1, int: true, noNorm: true, when: ['mode', ['growth']] },
 { key: 'reach', label: 'Дальность ветвей', min: 0, max: 1, step: 0.01, when: ['mode', ['growth']] },
 { key: 'trunk', label: 'Толщина стволов', min: 0, max: 1, step: 0.01, when: ['mode', ['growth']] },

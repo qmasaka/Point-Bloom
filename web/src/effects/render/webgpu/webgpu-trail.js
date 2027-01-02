@@ -58,7 +58,7 @@ this.format = canvasFormat;
 this.pipelines = {};
 this.started = false;
 this.key = null;
-this.ghosts = [];
+this.ghosts = new Map();
 this.colorBuf = null;
 }
 prepare() {
@@ -103,12 +103,12 @@ ready(rt = false) {
 return !!this.pipelines[rt ? 'rt' : 'screen'];
 }
 _free() {
-for (const g of this.ghosts) {
+for (const g of this.ghosts.values()) {
 g.pos.destroy();
 g.ubuf.destroy();
 }
 this.colorBuf?.destroy();
-this.ghosts = [];
+this.ghosts.clear();
 this.colorBuf = null;
 }
 sync(tr) {
@@ -117,27 +117,28 @@ const first = tr.ghosts[0];
 if (!first) return 0;
 const n = first.geometry.attributes.position.count;
 const colorAttr = first.geometry.attributes.color;
-if (this.key !== tr || this.count !== n || this.ghosts.length !== tr.ghosts.length || this.colorArr !== colorAttr.array) {
+if (this.key !== tr || this.count !== n) {
 this._free();
 this.key = tr;
 this.count = n;
-this.colorArr = colorAttr.array;
+this.colorVer = -1;
 this.colorBuf = D.createBuffer({ size: n * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-D.queue.writeBuffer(this.colorBuf, 0, colorAttr.array);
-this.ghosts = tr.ghosts.map(() => {
+for (const ghost of tr.ghosts) {
 const ubuf = D.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-return { pos: D.createBuffer({ size: n * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }), ubuf, group: D.createBindGroup({ layout: this.bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }] }), arr: null, ver: -1 };
-});
+this.ghosts.set(ghost, { pos: D.createBuffer({ size: n * 12, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST }), ubuf, group: D.createBindGroup({ layout: this.bgl, entries: [{ binding: 0, resource: { buffer: ubuf } }] }), ver: -1 });
 }
-tr.ghosts.forEach((p, k) => {
-const a = p.geometry.attributes.position;
-const g = this.ghosts[k];
-if (g.arr !== a.array || g.ver !== a.version) {
-g.arr = a.array;
+}
+if (this.colorVer !== colorAttr.version) {
+this.colorVer = colorAttr.version;
+D.queue.writeBuffer(this.colorBuf, 0, colorAttr.array);
+}
+for (const ghost of tr.ghosts) {
+const a = ghost.geometry.attributes.position;
+const g = this.ghosts.get(ghost);
+if (g.ver === a.version) continue;
 g.ver = a.version;
 D.queue.writeBuffer(g.pos, 0, a.array);
 }
-});
 return n;
 }
 draw(enc, view, depthView, rt, tr, ctx) {
@@ -152,7 +153,7 @@ rp.setPipeline(pipe);
 const data = this._data || (this._data = new Float32Array(44));
 for (let k = tr.ghosts.length - 1; k >= 0; k--) {
 const p = tr.ghosts[k];
-const g = this.ghosts[k];
+const g = this.ghosts.get(p);
 const mt = p.material.uniforms;
 if (!(mt.uAlpha.value > 0.001)) continue;
 ctx.mv.multiplyMatrices(ctx.camera.matrixWorldInverse, p.matrixWorld);

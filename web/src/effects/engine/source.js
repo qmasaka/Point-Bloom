@@ -1,8 +1,98 @@
 import * as THREE from 'three';
+import { clamp } from '../../core/util.js';
 import { fitCount, normalizeCloud, shuffleCloud } from '../shapes/cloud-utils.js';
 import { generateShapePoints } from '../shapes/shapes.js';
 import { depthToGrid, grabFrame, lumaDepth, normalizeDepth } from '../input/depth-ai.js';
+import { evalAnimPoints } from '../../animation/anim-controller.js';
+import { mixBounds, poseMark, sameCloud, shapeBounds, shapeMark } from './shape-state.js';
+const SIDES = [
+['aOrigin', 'aNormal', 'from'],
+['aTarget', 'aNormalB', 'to'],
+];
 export class SourcePart {
+_shapeReset() {
+const { min, max } = this.geometry.boundingBox;
+const box = [min.x, max.x, min.y, max.y, min.z, max.z];
+const id = this._animCloud ? poseMark(this._animCloud) : shapeMark(this.geometry.attributes.aTarget.array);
+this._shapeVer = 0;
+this._shape = { tag: '0:', id, fromId: id, toId: id, from: box, to: box, now: box, mix: 1 };
+}
+_sideMark(positions) {
+if (this._animIn && positions === this.geometry.attributes.aTarget.array) return poseMark(this._animIn);
+if (this._animCloud && (!this._mtActive || sameCloud(positions, this._mtB.pos))) return poseMark(this._animCloud);
+return shapeMark(positions);
+}
+_applyBounds(box) {
+const [x0, x1, y0, y1, z0, z1] = box;
+this._shape.now = box;
+this._yrBase = [y0, y1];
+this.shared.uYR.value.set(y0, y1);
+this.shared.uCen.value.set((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+this.geometry.boundingBox.min.set(x0, y0, z0);
+this.geometry.boundingBox.max.set(x1, y1, z1);
+}
+_shapeTick() {
+const S = this._shape;
+if (!S || !this.geometry || this.state.source === 'frames') return;
+const tag = this._shapeVer + ':' + (this._mtActive ? this._mtPair : '');
+if (S.tag !== tag) {
+const { aOrigin, aTarget } = this.geometry.attributes;
+S.tag = tag;
+S.from = this._mtActive ? shapeBounds(aOrigin.array) : S.now;
+S.fromId = this._mtActive ? this._sideMark(aOrigin.array) : S.id;
+S.to = shapeBounds(aTarget.array);
+S.toId = this._sideMark(aTarget.array);
+S.mix = -1;
+if (this.state.layers.links.on) this._syncLinks();
+this._scopeSyncLine();
+}
+const m = clamp(this.morph, 0, 1);
+const k = m * m * (3 - 2 * m);
+S.id = m < 0.5 ? S.fromId : S.toId;
+if (this._linksId !== S.id) this._linksStale = true;
+if (S.mix === k) return;
+S.mix = k;
+this._applyBounds(mixBounds(S.from, S.to, k));
+}
+_shownSide() {
+const { aOrigin, aNormal, aTarget, aNormalB } = this.geometry.attributes;
+return this._mtActive && this.morph < 0.5 ? { position: aOrigin, normal: aNormal } : { position: aTarget, normal: aNormalB };
+}
+get _poseShown() {
+return !!this._animCloud && (!this._mtActive || this._shape?.id === poseMark(this._animCloud));
+}
+_poseTick(cloud) {
+const size = cloud.count * 3;
+if (this._animBuf?.length !== size) {
+this._animBuf = new Float32Array(size);
+this._animBufN = new Float32Array(size);
+}
+const pose = this._animBuf;
+const normals = cloud.anim.bn ? this._animBufN : null;
+const box = evalAnimPoints(cloud.anim, cloud.norm, pose, normals) || shapeBounds(pose);
+const at = this.geometry.attributes;
+const base = this._mtActive ? this._mtB : null;
+const sides = base ? SIDES.filter(([name]) => sameCloud(at[name].array, base.pos)) : SIDES;
+for (const [name, normal, end] of sides) {
+at[name].array.set(pose);
+at[name].needsUpdate = true;
+if (normals) {
+at[normal].array.set(normals);
+at[normal].needsUpdate = true;
+}
+if (this._shape) this._shape[end] = box;
+}
+if (normals && sides.length) this.shared.uAnimN.value = 1;
+if (base) {
+base.pos.set(pose);
+if (normals) base.nrm.set(normals);
+this._shape.mix = -1;
+return;
+}
+at.position.array.set(pose);
+at.position.needsUpdate = true;
+this._applyBounds(box);
+}
 async useMedia() {
 this.state.look.colorBy = 'model';
 for (const id of ['curl', 'blast']) this.state.layers[id].on = false;
@@ -482,7 +572,7 @@ this.morphing = true;
 this._settleOn = false;
 this.shared.uSettle.value = -1;
 this.shared.uMorph.value = 0;
-this._computeLinks();
+this._shapeVer++;
 this.emit();
 }
 async setCount(n) {

@@ -9,6 +9,8 @@
 | `effects-inventory.mjs` | Собирает `docs/effects-inventory.md`: таблицу эффектов, значений кадра и размеров шейдеров (`node dev/effects-inventory.mjs > docs/effects-inventory.md`). |
 | `webgpu-proto.html` / `.js` | Стенд сравнения WebGL и WebGPU: сравнение картинок попиксельно (`__proto.compare`, `fuzz`, `postCompare` для пост-обработки, `moshCompare` для датамоша), скорость, холодная сборка шейдеров. Запуск и результаты: `docs/webgpu-prototype-report.md`. |
 | `gen-wgsl.mjs`, `glsl2wgsl.mjs` | Переводчик GLSL → WGSL и генератор `src/effects/shaders/wgsl/generated/*` из боевых GLSL-шейдеров. После любой правки GLSL: `node dev/gen-wgsl.mjs`. |
+| `build-wasm.mjs` | Собирает вычислительные ядра из `native/kernels.rs` (Rust, WebAssembly с SIMD) и пишет их в `src/core/kernels.generated.js`. Нужен `rustc` с целью `wasm32-unknown-unknown`, путь можно задать через `RUSTC`. Запускать после любой правки `native/`. |
+| `check-kernels.mjs` | Сравнивает ядра с обычным JS на одинаковых данных (поза скелета, карта движения видео) и печатает время обоих путей. Первый прогон идёт без WebAssembly, поэтому заодно проверяется запасной путь. |
 | `compare-backends.js` | Сравнение WebGPU и WebGL на одном кадре: каждый эффект рисуется обоими путями подряд из одного состояния, картинки сравниваются попиксельно; видно и то, не уходил ли кадр в WebGL. Запуск в консоли приложения с `?gpu=1` (в режиме «Эффекты»): подключить скрипт, затем `await __compare.run()`. |
 | `baseline.json` | Эталонные результаты дымового теста (с чем сравнивать после правок). |
 
@@ -31,6 +33,16 @@ node dev/check-modules.mjs
 
 Если `acorn` лежит не в проекте: `ACORN=/путь/к/acorn node dev/check-modules.mjs`.
 Ожидаемый результат: `Проверено модулей: N. Проблем нет.`
+
+## Вычислительные ядра
+
+```bash
+node dev/build-wasm.mjs      # после правки native/kernels.rs
+node dev/check-kernels.mjs   # совпадение с JS и скорость
+```
+
+Собранный файл хранится в репозитории, поэтому для обычной сборки сайта Rust не нужен.
+Ожидаемый результат проверки: `Результаты JS и WebAssembly совпадают.`
 
 ## Дымовой тест эффектов
 

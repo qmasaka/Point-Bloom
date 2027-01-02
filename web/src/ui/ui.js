@@ -416,7 +416,7 @@ this.refreshFps();
 buildSidebar() {
 const app = this.app;
 for (const name of ['scene', 'material', 'points', 'media', 'view']) this.tabs[name] = $(`#panel-${name}`);
-$$('.tab').forEach((t) => t.addEventListener('click', () => this.showTab(t.dataset.tab)));
+$$('#tabs .tab').forEach((t) => t.addEventListener('click', () => this.showTab(t.dataset.tab)));
 this.scenePanel = createScenePanel(app, this.tabs.scene);
 this.animBar = createAnimBar(app, $('#viewport'));
 this.materialPanel = createMaterialPanel(app, this.tabs.material);
@@ -513,7 +513,7 @@ $('#btnScaleReset')?.addEventListener('click', () => this.resetUiScale());
 }
 showTab(name) {
 if (this.workspace === 'fx') return;
-$$('.tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === name)));
+$$('#tabs .tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === name)));
 for (const [k, el] of Object.entries(this.tabs)) el.hidden = k !== name;
 if (name === 'scene') this.scenePanel.refresh();
 if (name === 'material') this.materialPanel.refresh();
@@ -544,7 +544,7 @@ const vpEl = $('#viewport');
 vpEl.classList.add('ws-out');
 await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 130)));
 if (ws === 'fx') {
-this.prevTab = $$('.tab').find((t) => t.getAttribute('aria-selected') === 'true')?.dataset.tab || 'scene';
+this.prevTab = $$('#tabs .tab').find((t) => t.getAttribute('aria-selected') === 'true')?.dataset.tab || 'scene';
 this.closeOverlayPop && this.closeOverlayPop();
 this.toggleExportPop(false);
 try {
@@ -772,8 +772,12 @@ y = r.top + (r.height - th) / 2;
 } else if (pos === 'left') {
 x = sr('.fx-left, .sidebar, .toolrail').left - tw - GAP;
 y = r.top + (r.height - th) / 2;
+} else if (pos === 'top') {
+x = r.left + (r.width - tw) / 2;
+y = r.top - th - GAP;
+if (y < EDGE) y = r.bottom + GAP;
 } else {
-const bar = sr('.topbar, .fx-bar, .vp-dock, .media-bar, .statusbar, .fx-anim');
+const bar = sr('.topbar, .fx-bar, .vp-dock, .media-bar, .statusbar, .tl-bar');
 x = r.left + (r.width - tw) / 2;
 y = bar.bottom + GAP;
 if (y + th > window.innerHeight / z - EDGE) y = bar.top - th - GAP;
@@ -929,22 +933,23 @@ row('Масштаб интерфейса', 'Ctrl++', 'Ctrl+−'),
 row('Сбросить масштаб', 'Ctrl+0'),
 row('Пуск / пауза', 'Пробел')
 ),
-group('Таймлайн анимации', 'film-strip',
+group('Режим анимации', 'film-strip',
 row('Играть, пауза', 'Пробел'),
 row('Сдвинуть курсор', '←', '→'),
 row('Курсор на секунду', 'Shift+← →'),
-row('К краю соседнего блока', ',', '.'),
+row('К соседнему блоку, ключу или метке', ',', '.'),
 row('В начало, в конец', 'Home', 'End'),
 row('Записать ракурс камеры', 'C'),
+row('Поставить метку', 'M'),
 row('Разрезать блок', 'S'),
 row('Дублировать блок', 'Ctrl+D'),
 row('Копировать, вставить', 'Ctrl+C', 'Ctrl+V'),
 row('Выбрать все блоки', 'Ctrl+A'),
 row('Добавить к выбору', 'Shift+клик'),
 row('Выбрать рамкой', 'Shift+протяжка'),
-row('Сдвинуть блок на 0,1 с', 'Alt+← →'),
-row('Рабочая область', 'I', 'O', 'X'),
-row('Удалить блок', 'Delete'),
+row('Сдвинуть выбранное на 0,1 с', 'Alt+← →'),
+row('Отрезок для проигрывания', 'I', 'O', 'X'),
+row('Удалить выбранное', 'Delete'),
 row('Без прилипания', 'Alt+протяжка'),
 row('Масштаб шкалы', 'Ctrl+колесо'),
 row('Меню блока и дорожки', 'ПКМ')
@@ -1238,7 +1243,7 @@ e.stopImmediatePropagation();
 const eng = this.effectsEngine;
 if (fx && animOn) {
 if (eng.animPlaying) eng.animPause();
-else if (!eng.animPlay()) this.toast('Добавьте минимум один блок эффекта или два ключа камеры', 'info');
+else if (!eng.animPlay()) this.toast('Пока нечего проигрывать: добавьте блок эффекта, два ключа или выберите сценарий', 'info');
 } else if (videoOn) bar.toggle();
 else if (rigged) app.anim.toggle();
 else eng.toggle().catch(() => {});

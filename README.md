@@ -115,7 +115,9 @@ Hand tracking through MediaPipe. Each gesture (palm, fist, pinch, index finger) 
 
 #### Timeline and recording
 
-- **Keyframe animation:** camera, size, brightness and effect strength change smoothly along a time track; effect blocks can be dragged, cut and repeated, and morph blocks run in a chain.
+- **Animation mode:** effect blocks that show their strength curve (drag, split, copy, repeat, mute), camera views with a smooth pass, a stop or a hard cut, morph chains, markers and a loop range.
+- **Animated settings:** the diamond next to any numeric effect or look slider sets a key, and the value then changes over time; 9 easings.
+- **Ready-made scenarios:** born from dust, digital glitch, scan, transformation, pulse, burst and rebuild, endless orbit, black hole. Video and model animation follow the playhead.
 - **Video recording** with sound: MP4 (H.264/AAC via WebCodecs), selectable quality, exact frame size with the scene background. The timeline is recorded frame by frame with no dropped frames.
 
 ## How it works
